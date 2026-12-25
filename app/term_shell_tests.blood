@@ -107,3 +107,16 @@ test "render_picker_overlay draws floating box prompt and ranked results" {
     assert dump.contains("> pkg/core/editor.blood")
     assert dump.contains("pkg/text/rope.blood")
 }
+
+test "render_editor applies distinct syntax styles for keywords strings and comments" {
+    let ed = bvim.core.Editor.from_str("fn hi() { \"ok\" } // doc", .Some("demo.blood"))
+    ed.set_viewport(4, 40)
+    let palette = dark_palette()
+    let g = terminal.new_grid(40, 6)
+    render_editor(mut g, ed, palette)
+
+    // Gutter is 5 cols -> 'f' of "fn" at col 5, '"' of "ok" at col 15, '/' of "//" at col 22
+    assert terminal.cell_style(g, 5, 0) == palette.syn_keyword
+    assert terminal.cell_style(g, 15, 0) == palette.syn_string
+    assert terminal.cell_style(g, 22, 0) == palette.syn_comment
+}

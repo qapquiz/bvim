@@ -1,0 +1,10 @@
+/// `bvim.highlight`: capability-free syntax highlighting built on Blood's
+/// zero-allocation `pkg/syntax` line lexer (13 languages).
+Package {
+    name: "bvim.highlight"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "syntax", source: .Blood }
+    ]
+}

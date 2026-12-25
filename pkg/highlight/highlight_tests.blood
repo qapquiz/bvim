@@ -1,0 +1,24 @@
+namespace bvim.highlight
+
+test "language_for_path detects blood rust python toml and fallback" {
+    assert language_for_path(.Some("pkg/core/editor.blood")) == "blood"
+    assert language_for_path(.Some("src/main.rs")) == "rs"
+    assert language_for_path(.Some("package.lock")) == "toml"
+    assert language_for_path(.Some("Makefile")) == "sh"
+    assert language_for_path(.None) == ""
+}
+
+test "blood syntax highlighting classifies keywords strings numbers and comments" {
+    let lexer = lexer_for_path(.Some("demo.blood"))
+    let spans: Vec<syntax.Span> = []
+    lex_line_into(mut lexer, "pub fn main() -> u64 { // note", mut spans)
+
+    assert tone_at_byte(spans, 0) == .Keyword
+    assert tone_at_byte(spans, 4) == .Keyword
+    assert tone_at_byte(spans, 23) == .Comment
+
+    lex_line_into(mut lexer, "    let s = \"hello\" + 42", mut spans)
+    assert tone_at_byte(spans, 4) == .Keyword
+    assert tone_at_byte(spans, 12) == .StringLit
+    assert tone_at_byte(spans, 22) == .Number
+}

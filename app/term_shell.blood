@@ -16,6 +16,17 @@ pub struct Palette {
     pub cmdline: terminal.Style,
     pub error_msg: terminal.Style,
     pub info_msg: terminal.Style,
+    pub syn_keyword: terminal.Style,
+    pub syn_string: terminal.Style,
+    pub syn_comment: terminal.Style,
+    pub syn_number: terminal.Style,
+    pub syn_type: terminal.Style,
+    pub syn_function: terminal.Style,
+    pub syn_constant: terminal.Style,
+    pub syn_operator: terminal.Style,
+    pub syn_property: terminal.Style,
+    pub syn_addition: terminal.Style,
+    pub syn_deletion: terminal.Style,
 }
 
 pub fn dark_palette() -> Palette {
@@ -29,6 +40,9 @@ pub fn dark_palette() -> Palette {
     let green = terminal.Color.Rgb { r: 166, g: 227, b: 161 }
     let mauve = terminal.Color.Rgb { r: 203, g: 166, b: 247 }
     let yellow = terminal.Color.Rgb { r: 249, g: 226, b: 175 }
+    let peach = terminal.Color.Rgb { r: 250, g: 179, b: 135 }
+    let sky = terminal.Color.Rgb { r: 137, g: 220, b: 235 }
+    let teal = terminal.Color.Rgb { r: 148, g: 226, b: 213 }
     let red = terminal.Color.Rgb { r: 243, g: 139, b: 168 }
     let sel_bg = terminal.Color.Rgb { r: 69, g: 71, b: 90 }
     let search_bg = terminal.Color.Rgb { r: 249, g: 226, b: 175 }
@@ -48,6 +62,17 @@ pub fn dark_palette() -> Palette {
         cmdline: terminal.style_fg_bg(fg, bg),
         error_msg: terminal.style_full(red, bg, terminal.ATTR_BOLD),
         info_msg: terminal.style_fg_bg(green, bg),
+        syn_keyword: terminal.style_fg_bg(mauve, bg),
+        syn_string: terminal.style_fg_bg(green, bg),
+        syn_comment: terminal.style_full(muted, bg, terminal.ATTR_ITALIC),
+        syn_number: terminal.style_fg_bg(peach, bg),
+        syn_type: terminal.style_fg_bg(yellow, bg),
+        syn_function: terminal.style_fg_bg(blue, bg),
+        syn_constant: terminal.style_fg_bg(peach, bg),
+        syn_operator: terminal.style_fg_bg(sky, bg),
+        syn_property: terminal.style_fg_bg(teal, bg),
+        syn_addition: terminal.style_fg_bg(green, bg),
+        syn_deletion: terminal.style_fg_bg(red, bg),
     }
 }
 

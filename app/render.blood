@@ -55,6 +55,23 @@ priv fn style_for_mode(mode: bvim.core.Mode, palette: Palette) -> terminal.Style
     }
 }
 
+priv fn style_for_syntax_tone(tone: syntax.Tone, palette: Palette) -> terminal.Style {
+    match tone {
+        .Keyword => palette.syn_keyword,
+        .StringLit => palette.syn_string,
+        .Comment => palette.syn_comment,
+        .Number => palette.syn_number,
+        .Type => palette.syn_type,
+        .Function => palette.syn_function,
+        .Constant => palette.syn_constant,
+        .Operator => palette.syn_operator,
+        .Property => palette.syn_property,
+        .Addition => palette.syn_addition,
+        .Deletion => palette.syn_deletion,
+        _ => palette.text,
+    }
+}
+
 priv fn byte_in_ranges(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> bool {
     for m in marks {
         if m.kind == .SearchMatch && byte_off >= m.start && byte_off < m.end {
@@ -248,6 +265,17 @@ priv fn render_pane(
     }
     let visible_marks = ed.buffers[buf_idx].buf.marks.marks_in_range(vis_start_byte, vis_end_byte)
 
+    // Warm up syntax lexer from a bounded lookback window so multiline strings/comments stay accurate.
+    let lexer = bvim.highlight.lexer_for_path(ed.buffers[buf_idx].path)
+    let syn_spans: Vec<syntax.Span> = []
+    let warmup_start: u64 = if win_top > 32 { win_top - 32 } else { 0 }
+    let wln = warmup_start
+    while wln < win_top && wln < total_lines {
+        let wl = ed.buffers[buf_idx].buf.rope.line_str(wln)
+        bvim.highlight.lex_line_into(mut lexer, wl, mut syn_spans)
+        wln += 1
+    }
+
     let screen_row: u64 = 0
     while screen_row < text_rows {
         let abs_y = rect.y + screen_row
@@ -270,9 +298,10 @@ priv fn render_pane(
             let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, g_width, label, num_style)
         }
 
-        // Line text with selection / search overlays
+        // Line text with syntax highlighting + selection / search overlays
         let line_start = ed.buffers[buf_idx].buf.rope.line_to_byte(line_idx)
         let line_text = ed.buffers[buf_idx].buf.rope.line_str(line_idx)
+        bvim.highlight.lex_line_into(mut lexer, line_text, mut syn_spans)
         let i: u64 = 0
         let col_offset: u64 = 0
         while i < line_text.len() && col_offset < text_w {
@@ -288,7 +317,8 @@ priv fn render_pane(
             } else if in_search {
                 palette.search
             } else {
-                palette.text
+                let tone = bvim.highlight.tone_at_byte(syn_spans, i)
+                style_for_syntax_tone(tone, palette)
             }
 
             if d.c == 9 {
