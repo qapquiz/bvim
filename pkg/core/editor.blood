@@ -44,6 +44,7 @@ priv enum Awaiting {
     RegName,
     MarkSet,
     MarkJump { linewise: bool },
+    WinCmd,
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -80,6 +81,10 @@ pub struct Editor {
     pub buffers: Vec<BufferSlot>,
     pub active_buf: u64,
     priv next_buf_id: u64,
+    pub windows: Vec<Window>,
+    pub active_win: u64,
+    pub layout: SplitLayout,
+    priv next_win_id: u64,
     pub mode: Mode,
     pub cursor: u64,
     pub desired_col: u64,
@@ -115,10 +120,16 @@ pub fn Editor.new() -> Editor {
 
 pub fn Editor.from_str(text: str, path: Option<str>) -> Editor {
     let slot = BufferSlot.new(BufId { id: 1 }, text, path)
+    let w0_id = WinId { id: 1 }
+    let w0 = Window { id: w0_id, buf_idx: 0, cursor: 0, desired_col: 0, top_line: 0, left_col: 0 }
     Editor {
         buffers: [move slot],
         active_buf: 0,
         next_buf_id: 2,
+        windows: [w0],
+        active_win: 0,
+        layout: SplitLayout.single(w0_id),
+        next_win_id: 2,
         mode: .Normal,
         cursor: 0,
         desired_col: 0,
@@ -174,6 +185,105 @@ pub fn Editor.buffer_count(ed: Editor) -> u64 {
     ed.buffers.len()
 }
 
+pub fn Editor.window_count(ed: Editor) -> u64 {
+    ed.windows.len()
+}
+
+pub fn Editor.active_win_id(ed: Editor) -> WinId {
+    ed.windows[ed.active_win].id
+}
+
+pub fn Editor.find_window_by_id(ed: Editor, id: WinId) -> Option<u64> {
+    let i: u64 = 0
+    while i < ed.windows.len() {
+        if ed.windows[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn Editor.window_rects(ed: Editor, total_w: u64, total_h: u64) -> Vec<PaneRect> {
+    ed.layout.compute_rects(total_w, total_h)
+}
+
+/// Split the active window vertically (`:vsplit`) or horizontally (`:split`), focusing the new pane.
+pub fn Editor.split_active_window(mut ed: Editor, dir: SplitDir) {
+    sync_active_window(mut ed)
+    let target_id = ed.windows[ed.active_win].id
+    let new_id = WinId { id: ed.next_win_id }
+    ed.next_win_id += 1
+    if ed.layout.split(target_id, new_id, dir) {
+        let new_win = Window {
+            id: new_id,
+            buf_idx: ed.active_buf,
+            cursor: ed.cursor,
+            desired_col: ed.desired_col,
+            top_line: ed.top_line,
+            left_col: ed.left_col,
+        }
+        ed.windows.push(new_win)
+        ed.active_win = ed.windows.len() - 1
+        sync_viewport_for_active_pane(mut ed)
+    }
+}
+
+/// Focus window by index in `ed.windows`.
+pub fn Editor.focus_window_idx(mut ed: Editor, idx: u64) {
+    if idx >= ed.windows.len() || idx == ed.active_win {
+        return
+    }
+    sync_active_window(mut ed)
+    ed.active_win = idx
+    let w = ed.windows[idx]
+    ed.active_buf = if w.buf_idx < ed.buffers.len() { w.buf_idx } else { 0 }
+    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, w.cursor)
+    ed.desired_col = w.desired_col
+    ed.top_line = w.top_line
+    ed.left_col = w.left_col
+    ed.mode = .Normal
+    clear_pending(mut ed)
+    refresh_search_marks(mut ed)
+    sync_viewport_for_active_pane(mut ed)
+}
+
+/// Close the active window if more than one pane is open. Returns `true` if closed.
+pub fn Editor.close_active_window(mut ed: Editor) -> bool {
+    if ed.windows.len() <= 1 {
+        return false
+    }
+    sync_active_window(mut ed)
+    let target_id = ed.windows[ed.active_win].id
+    let .Some(next_id) = ed.layout.close(target_id) else {
+        return false
+    }
+    let old = std.mem.replace(mut ed.windows, [])
+    let kept: Vec<Window> = []
+    for w in old {
+        if w.id != target_id {
+            kept.push(w)
+        }
+    }
+    ed.windows = move kept
+    let next_idx: u64 = match ed.find_window_by_id(next_id) {
+        .Some(i) => i,
+        .None => 0,
+    }
+    ed.active_win = next_idx
+    let w = ed.windows[next_idx]
+    ed.active_buf = if w.buf_idx < ed.buffers.len() { w.buf_idx } else { 0 }
+    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, w.cursor)
+    ed.desired_col = w.desired_col
+    ed.top_line = w.top_line
+    ed.left_col = w.left_col
+    ed.mode = .Normal
+    clear_pending(mut ed)
+    refresh_search_marks(mut ed)
+    sync_viewport_for_active_pane(mut ed)
+    true
+}
+
 pub fn Editor.find_buffer_by_path(ed: Editor, path: str) -> Option<u64> {
     let i: u64 = 0
     while i < ed.buffers.len() {
@@ -215,6 +325,7 @@ pub fn Editor.switch_buffer_idx(mut ed: Editor, idx: u64) {
     update_desired_col(mut ed)
     refresh_search_marks(mut ed)
     ed.sync_viewport()
+    sync_active_window(mut ed)
 }
 
 /// Open a new or existing buffer by path, reusing the initial untouched unnamed buffer if empty.
@@ -258,6 +369,7 @@ pub fn Editor.open_buffer(mut ed: Editor, text: str, path: Option<str>) -> BufId
     ed.mode = .Normal
     clear_pending(mut ed)
     refresh_search_marks(mut ed)
+    sync_active_window(mut ed)
     id
 }
 
@@ -297,6 +409,16 @@ pub fn Editor.close_active_buffer(mut ed: Editor, force: bool) -> bool {
     }
     ed.buffers = move kept
     ed.active_buf = if drop_idx >= ed.buffers.len() { ed.buffers.len() - 1 } else { drop_idx }
+    // Keep all windows pointing to valid buffer indices after slot removal.
+    for w in mut ed.windows {
+        if w.buf_idx == drop_idx {
+            w.buf_idx = ed.active_buf
+            w.cursor = 0
+            w.top_line = 0
+        } else if w.buf_idx > drop_idx {
+            w.buf_idx -= 1
+        }
+    }
     let saved = ed.buffers[ed.active_buf].saved_cursor
     ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, saved)
     ed.top_line = ed.buffers[ed.active_buf].saved_top_line
@@ -431,6 +553,7 @@ pub fn Editor.handle_key(mut ed: Editor, key: KeyEvent) -> IoRequest {
         .SearchBackward => handle_cmdline(mut ed, key),
     }
     ed.sync_viewport()
+    sync_active_window(mut ed)
     req
 }
 
@@ -624,12 +747,24 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
             clear_pending(mut ed)
             return .None
         },
+        .WinCmd => {
+            ed.awaiting = .None
+            clear_pending(mut ed)
+            handle_window_command(mut ed, key)
+            return .None
+        },
         .None => {},
     }
 
     // Ctrl bindings
     if key.ctrl {
         if key.code is .Char { ch } {
+            if ch == 119 {
+                // <C-w>: window command prefix
+                clear_pending(mut ed)
+                ed.awaiting = .WinCmd
+                return .None
+            }
             if ch == 111 {
                 // <C-o>: jump backward
                 clear_pending(mut ed)
@@ -1543,11 +1678,51 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
         return .None
     }
     if cmd == "q" || cmd == "quit" {
+        if ed.windows.len() > 1 {
+            let _ = ed.close_active_window()
+            return .None
+        }
         if ed.any_dirty() {
             ed.set_message("No write since last change (add ! to override)", true)
             return .None
         }
         return .Quit
+    }
+    if cmd == "vsplit" || cmd == "vs" {
+        ed.split_active_window(.Vertical)
+        return .None
+    }
+    if cmd.starts_with("vsplit ") || cmd.starts_with("vs ") {
+        let off: u64 = if cmd.starts_with("vsplit ") { 7 } else { 3 }
+        let rest_v: view str = cmd[off..cmd.len()]
+        let p = rest_v.to_owned().trim()
+        ed.split_active_window(.Vertical)
+        if !p.is_empty() {
+            if ed.find_buffer_by_path(p) is .Some(existing) {
+                ed.switch_buffer_idx(existing)
+                return .None
+            }
+            return .Open { path: p }
+        }
+        return .None
+    }
+    if cmd == "split" || cmd == "sp" {
+        ed.split_active_window(.Horizontal)
+        return .None
+    }
+    if cmd.starts_with("split ") || cmd.starts_with("sp ") {
+        let off: u64 = if cmd.starts_with("split ") { 6 } else { 3 }
+        let rest_v: view str = cmd[off..cmd.len()]
+        let p = rest_v.to_owned().trim()
+        ed.split_active_window(.Horizontal)
+        if !p.is_empty() {
+            if ed.find_buffer_by_path(p) is .Some(existing) {
+                ed.switch_buffer_idx(existing)
+                return .None
+            }
+            return .Open { path: p }
+        }
+        return .None
     }
     if cmd == "q!" || cmd == "quit!" || cmd == "qa!" {
         return .Quit
@@ -1910,6 +2085,93 @@ priv fn strip_trailing_newline(s: str) -> str {
         v.to_owned()
     } else {
         s.clone()
+    }
+}
+
+priv fn sync_active_window(mut ed: Editor) {
+    if ed.active_win < ed.windows.len() {
+        ed.windows[ed.active_win].buf_idx = ed.active_buf
+        ed.windows[ed.active_win].cursor = ed.cursor
+        ed.windows[ed.active_win].desired_col = ed.desired_col
+        ed.windows[ed.active_win].top_line = ed.top_line
+        ed.windows[ed.active_win].left_col = ed.left_col
+    }
+}
+
+priv fn sync_viewport_for_active_pane(mut ed: Editor) {
+    let rects = ed.window_rects(ed.viewport_cols, ed.viewport_rows + 1)
+    let cur_id = ed.active_win_id()
+    for r in rects {
+        if r.win_id == cur_id {
+            let text_h: u64 = if r.h > 1 { r.h - 1 } else { 1 }
+            let pos = ed.buffers[ed.active_buf].buf.rope.byte_to_position(ed.cursor)
+            let eff_off = if ed.options.scrolloff * 2 >= text_h {
+                (text_h - 1) / 2
+            } else {
+                ed.options.scrolloff
+            }
+            if pos.line < ed.top_line + eff_off {
+                ed.top_line = if pos.line > eff_off { pos.line - eff_off } else { 0 }
+            } else if pos.line + eff_off >= ed.top_line + text_h {
+                let want = pos.line + eff_off + 1
+                ed.top_line = if want > text_h { want - text_h } else { 0 }
+            }
+            break
+        }
+    }
+    sync_active_window(mut ed)
+}
+
+priv fn handle_window_command(mut ed: Editor, key: KeyEvent) {
+    let .Char { ch } = key.code else {
+        return
+    }
+    if ch == 118 {
+        // v: vertical split
+        ed.split_active_window(.Vertical)
+        return
+    }
+    if ch == 115 {
+        // s: horizontal split
+        ed.split_active_window(.Horizontal)
+        return
+    }
+    if ch == 113 || ch == 99 {
+        // q / c: close split
+        let _ = ed.close_active_window()
+        return
+    }
+    if ch == 61 {
+        // =: equalize splits
+        ed.layout.equalize()
+        return
+    }
+    if ch == 119 {
+        // w: cycle next window
+        let n = ed.windows.len()
+        if n > 1 {
+            ed.focus_window_idx((ed.active_win + 1) % n)
+        }
+        return
+    }
+    let dir_opt: Option<NavDir> = if ch == 104 {
+        .Some(.Left)
+    } else if ch == 108 {
+        .Some(.Right)
+    } else if ch == 107 {
+        .Some(.Up)
+    } else if ch == 106 {
+        .Some(.Down)
+    } else {
+        .None
+    }
+    if dir_opt is .Some(dir) {
+        let rects = ed.window_rects(ed.viewport_cols, ed.viewport_rows + 1)
+        if find_neighbor(rects, ed.active_win_id(), dir) is .Some(target_id) {
+            if ed.find_window_by_id(target_id) is .Some(target_idx) {
+                ed.focus_window_idx(target_idx)
+            }
+        }
     }
 }
 

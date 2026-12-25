@@ -148,3 +148,37 @@ test "jump list and buffer-local marks navigate within and across buffers" {
     let _ = ed.feed_keys("<C-i>")
     assert ed.display_name() == "two.blood"
 }
+
+test "split windows support independent cursors navigation and closing" {
+    let ed = Editor.from_str("line 1\nline 2\nline 3", .Some("main.blood"))
+    ed.set_viewport(20, 80)
+    assert ed.window_count() == 1
+
+    // Vertical split (:vsplit) -> 2 panes side-by-side
+    let _ = ed.feed_keys(":vsplit<CR>")
+    assert ed.window_count() == 2
+    let _ = ed.feed_keys("G")
+    assert ed.cursor_position().line == 2
+
+    // Move left with <C-w>h -> original pane still at line 0
+    let _ = ed.feed_keys("<C-w>h")
+    assert ed.cursor_position().line == 0
+
+    // Open a second file in the left pane; right pane still shows main.blood
+    ed.load_file_contents("other content", "other.blood")
+    assert ed.display_name() == "other.blood"
+    let _ = ed.feed_keys("<C-w>l")
+    assert ed.display_name() == "main.blood"
+    assert ed.cursor_position().line == 2
+
+    // Horizontal split in right pane, then close with :q (closes pane, does not quit editor)
+    let _ = ed.feed_keys("<C-w>s")
+    assert ed.window_count() == 3
+    let req = ed.feed_keys(":q<CR>")
+    assert req == .None
+    assert ed.window_count() == 2
+
+    // Close second split with <C-w>q
+    let _ = ed.feed_keys("<C-w>q")
+    assert ed.window_count() == 1
+}

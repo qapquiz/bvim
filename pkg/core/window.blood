@@ -1,0 +1,272 @@
+namespace bvim.core
+
+/// Generational handle identifying a window pane.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct WinId {
+    pub id: u64,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SplitDir {
+    Vertical,
+    Horizontal,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum NavDir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Per-window viewport and cursor state referencing an open buffer slot.
+@derive(std.Eq, std.Show, Copy)
+pub struct Window {
+    pub id: WinId,
+    pub buf_idx: u64,
+    pub cursor: u64,
+    pub desired_col: u64,
+    pub top_line: u64,
+    pub left_col: u64,
+}
+
+/// Computed screen rectangle for one window pane (including its bottom statusline row).
+@derive(std.Eq, std.Show, Copy)
+pub struct PaneRect {
+    pub win_id: WinId,
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+}
+
+@derive(Copy)
+priv enum SplitNode {
+    Leaf { win_id: WinId },
+    Branch { dir: SplitDir, left: u64, right: u64, ratio_pct: u64 },
+}
+
+/// Arena-backed binary split tree for window panes.
+pub struct SplitLayout {
+    priv nodes: Vec<SplitNode>,
+    priv root: u64,
+}
+
+pub fn SplitLayout.single(win_id: WinId) -> SplitLayout {
+    SplitLayout {
+        nodes: [.Leaf { win_id }],
+        root: 0,
+    }
+}
+
+pub fn SplitLayout.split(mut layout: SplitLayout, target: WinId, new_win: WinId, dir: SplitDir) -> bool {
+    let i: u64 = 0
+    while i < layout.nodes.len() {
+        if layout.nodes[i] is .Leaf { win_id } {
+            if win_id == target {
+                let left_idx = layout.nodes.len()
+                let right_idx = left_idx + 1
+                layout.nodes.push(.Leaf { win_id: target })
+                layout.nodes.push(.Leaf { win_id: new_win })
+                layout.nodes[i] = .Branch { dir, left: left_idx, right: right_idx, ratio_pct: 50 }
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Close `target` window and collapse its parent branch, returning the surviving focus window.
+pub fn SplitLayout.close(mut layout: SplitLayout, target: WinId) -> Option<WinId> {
+    if layout.nodes[layout.root] is .Leaf { win_id } {
+        if win_id == target {
+            return .None
+        }
+    }
+    let parent_idx: Option<u64> = .None
+    let sibling_idx: u64 = 0
+    let i: u64 = 0
+    while i < layout.nodes.len() {
+        if layout.nodes[i] is .Branch { left, right, .. } {
+            if layout.nodes[left] is .Leaf { win_id } {
+                if win_id == target {
+                    parent_idx = .Some(i)
+                    sibling_idx = right
+                    break
+                }
+            }
+            if layout.nodes[right] is .Leaf { win_id } {
+                if win_id == target {
+                    parent_idx = .Some(i)
+                    sibling_idx = left
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    let .Some(p) = parent_idx else {
+        return .None
+    }
+    let surviving = layout.nodes[sibling_idx]
+    layout.nodes[p] = surviving
+    first_leaf(layout, p)
+}
+
+pub fn SplitLayout.equalize(mut layout: SplitLayout) {
+    let i: u64 = 0
+    while i < layout.nodes.len() {
+        if layout.nodes[i] is .Branch { dir, left, right, .. } {
+            layout.nodes[i] = .Branch { dir, left, right, ratio_pct: 50 }
+        }
+        i += 1
+    }
+}
+
+priv fn first_leaf(layout: SplitLayout, idx: u64) -> Option<WinId> {
+    let cur = idx
+    let guard: u64 = 0
+    while guard < 128 {
+        match layout.nodes[cur] {
+            .Leaf { win_id } => return .Some(win_id),
+            .Branch { left, .. } => cur = left,
+        }
+        guard += 1
+    }
+    .None
+}
+
+/// Compute screen rectangles for all live panes within `(total_w, total_h)`.
+/// Vertical splits reserve 1 column between siblings for the `│` divider.
+pub fn SplitLayout.compute_rects(layout: SplitLayout, total_w: u64, total_h: u64) -> Vec<PaneRect> {
+    let out: Vec<PaneRect> = []
+    if total_w == 0 || total_h == 0 || layout.nodes.is_empty() {
+        return out
+    }
+    // Iterative stack traversal (bounded depth, no recursion).
+    let stack_node: Vec<u64> = [layout.root]
+    let stack_x: Vec<u64> = [0]
+    let stack_y: Vec<u64> = [0]
+    let stack_w: Vec<u64> = [total_w]
+    let stack_h: Vec<u64> = [total_h]
+
+    while !stack_node.is_empty() {
+        let top = stack_node.len() - 1
+        let idx = stack_node[top]
+        let x = stack_x[top]
+        let y = stack_y[top]
+        let w = stack_w[top]
+        let h = stack_h[top]
+        stack_node.truncate(top)
+        stack_x.truncate(top)
+        stack_y.truncate(top)
+        stack_w.truncate(top)
+        stack_h.truncate(top)
+
+        match layout.nodes[idx] {
+            .Leaf { win_id } => {
+                out.push(PaneRect { win_id, x, y, w, h })
+            },
+            .Branch { dir, left, right, ratio_pct } => {
+                match dir {
+                    .Vertical => {
+                        let sep: u64 = if w >= 3 { 1 } else { 0 }
+                        let avail = if w > sep { w - sep } else { w }
+                        let lw0 = (avail * ratio_pct) / 100
+                        let lw: u64 = if lw0 == 0 && avail > 1 { 1 } else if lw0 >= avail && avail > 1 { avail - 1 } else { lw0 }
+                        let rw = if avail > lw { avail - lw } else { 0 }
+                        // Push right first so left is emitted first
+                        stack_node.push(right)
+                        stack_x.push(x + lw + sep)
+                        stack_y.push(y)
+                        stack_w.push(rw)
+                        stack_h.push(h)
+
+                        stack_node.push(left)
+                        stack_x.push(x)
+                        stack_y.push(y)
+                        stack_w.push(lw)
+                        stack_h.push(h)
+                    },
+                    .Horizontal => {
+                        let lh0 = (h * ratio_pct) / 100
+                        let lh: u64 = if lh0 < 2 && h >= 4 { 2 } else if lh0 + 2 > h && h >= 4 { h - 2 } else { lh0 }
+                        let rh = if h > lh { h - lh } else { 0 }
+                        stack_node.push(right)
+                        stack_x.push(x)
+                        stack_y.push(y + lh)
+                        stack_w.push(w)
+                        stack_h.push(rh)
+
+                        stack_node.push(left)
+                        stack_x.push(x)
+                        stack_y.push(y)
+                        stack_w.push(w)
+                        stack_h.push(lh)
+                    },
+                }
+            },
+        }
+    }
+    out
+}
+
+/// Find the closest neighbor window in direction `dir` (for `<C-w>h/j/k/l`).
+pub fn find_neighbor(rects: Vec<PaneRect>, current: WinId, dir: NavDir) -> Option<WinId> {
+    let cur_opt: Option<PaneRect> = .None
+    for r in rects {
+        if r.win_id == current {
+            cur_opt = .Some(r)
+            break
+        }
+    }
+    let .Some(cur) = cur_opt else {
+        return .None
+    }
+    let best: Option<WinId> = .None
+    let best_dist: u64 = 1_000_000_000
+    for r in rects {
+        if r.win_id == current {
+            continue
+        }
+        let matches: bool = false
+        let dist: u64 = 0
+        match dir {
+            .Left => {
+                let v_overlap = r.y < cur.y + cur.h && r.y + r.h > cur.y
+                if v_overlap && r.x + r.w <= cur.x {
+                    matches = true
+                    dist = cur.x - (r.x + r.w)
+                }
+            },
+            .Right => {
+                let v_overlap = r.y < cur.y + cur.h && r.y + r.h > cur.y
+                if v_overlap && r.x >= cur.x + cur.w {
+                    matches = true
+                    dist = r.x - (cur.x + cur.w)
+                }
+            },
+            .Up => {
+                let h_overlap = r.x < cur.x + cur.w && r.x + r.w > cur.x
+                if h_overlap && r.y + r.h <= cur.y {
+                    matches = true
+                    dist = cur.y - (r.y + r.h)
+                }
+            },
+            .Down => {
+                let h_overlap = r.x < cur.x + cur.w && r.x + r.w > cur.x
+                if h_overlap && r.y >= cur.y + cur.h {
+                    matches = true
+                    dist = r.y - (cur.y + cur.h)
+                }
+            },
+        }
+        if matches && dist < best_dist {
+            best_dist = dist
+            best = .Some(r.win_id)
+        }
+    }
+    best
+}

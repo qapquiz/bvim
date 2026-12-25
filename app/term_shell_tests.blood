@@ -67,3 +67,21 @@ test "MemFs integration opens edits writes and quits cleanly" {
         assert saved == "hello blood\nsecond line"
     }
 }
+
+test "render_editor draws side-by-side split panes with vertical divider" {
+    let ed = bvim.core.Editor.from_str("left buffer", .Some("left.blood"))
+    ed.set_viewport(6, 41)
+    let _ = ed.feed_keys(":vsplit<CR>")
+    ed.load_file_contents("right buffer", "right.blood")
+
+    let g = terminal.new_grid(41, 8)
+    render_editor(mut g, ed, dark_palette())
+
+    let row0 = grid_row_text(g, 0)
+    assert row0.contains("left buffer")
+    assert row0.contains("│")
+    assert row0.contains("right buffer")
+    let status = grid_row_text(g, 6)
+    assert status.contains("left.blood")
+    assert status.contains("right.blood")
+}
