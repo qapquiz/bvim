@@ -9,6 +9,7 @@ Package {
     deps: [
         Dep { name: "bvim.text" }
         Dep { name: "bvim.core" }
+        Dep { name: "bvim.picker", caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
     ]

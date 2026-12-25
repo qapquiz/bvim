@@ -136,6 +136,82 @@ pub fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palett
     }
 }
 
+/// Render a centered floating picker overlay (Files / Buffers / Live Grep) on top of `g`.
+pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, palette: Palette) {
+    let cols = g.cols
+    let rows = g.rows
+    if cols < 16 || rows < 8 {
+        return
+    }
+    let box_w: u64 = (cols * 4) / 5
+    let w: u64 = if box_w > 96 { 96 } else if box_w < 20 { cols - 2 } else { box_w }
+    let box_h: u64 = (rows * 3) / 4
+    let h: u64 = if box_h > 22 { 22 } else if box_h < 6 { rows - 2 } else { box_h }
+    let x0: u64 = (cols - w) / 2
+    let y0: u64 = (rows - h) / 2
+
+    let area = ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), w.to_u16(), h.to_u16())
+    terminal.clear_rect(mut g, area, palette.text)
+
+    // Borders
+    let _ = terminal.put_str_clipped(mut g, x0, y0, 1, "┌", palette.gutter_active)
+    let _ = terminal.put_str_clipped(mut g, x0 + w - 1, y0, 1, "┐", palette.gutter_active)
+    let _ = terminal.put_str_clipped(mut g, x0, y0 + h - 1, 1, "└", palette.gutter_active)
+    let _ = terminal.put_str_clipped(mut g, x0 + w - 1, y0 + h - 1, 1, "┘", palette.gutter_active)
+    let cx: u64 = x0 + 1
+    while cx + 1 < x0 + w {
+        let _ = terminal.put_str_clipped(mut g, cx, y0, 1, "─", palette.gutter_active)
+        let _ = terminal.put_str_clipped(mut g, cx, y0 + 2, 1, "─", palette.gutter)
+        let _ = terminal.put_str_clipped(mut g, cx, y0 + h - 1, 1, "─", palette.gutter_active)
+        cx += 1
+    }
+    let cy: u64 = y0 + 1
+    while cy + 1 < y0 + h {
+        let _ = terminal.put_str_clipped(mut g, x0, cy, 1, "│", palette.gutter_active)
+        let _ = terminal.put_str_clipped(mut g, x0 + w - 1, cy, 1, "│", palette.gutter_active)
+        cy += 1
+    }
+    let _ = terminal.put_str_clipped(mut g, x0, y0 + 2, 1, "├", palette.gutter_active)
+    let _ = terminal.put_str_clipped(mut g, x0 + w - 1, y0 + 2, 1, "┤", palette.gutter_active)
+
+    // Title & match count
+    let title = " ${picker.kind.title()} (${picker.filtered.len()}) "
+    let _ = terminal.put_str_clipped(mut g, x0 + 2, y0, if w > 4 { w - 4 } else { 0 }, title, palette.gutter_active)
+
+    // Prompt row
+    let inner_w: u64 = if w > 4 { w - 4 } else { 1 }
+    let prompt = "> ${picker.query}"
+    let _ = terminal.put_str_clipped(mut g, x0 + 2, y0 + 1, inner_w, prompt, palette.cmdline)
+
+    // Results list
+    let list_rows: u64 = if h > 4 { h - 4 } else { 0 }
+    let scroll_top: u64 = if picker.selected >= list_rows && list_rows > 0 {
+        picker.selected + 1 - list_rows
+    } else {
+        0
+    }
+    let row_i: u64 = 0
+    while row_i < list_rows {
+        let idx = scroll_top + row_i
+        if idx >= picker.filtered.len() {
+            break
+        }
+        let is_sel = idx == picker.selected
+        let st = if is_sel { palette.selection } else { palette.text }
+        let row_y = y0 + 3 + row_i
+        let row_area = ui.tokens.Area.new((x0 + 1).to_u16(), row_y.to_u16(), (w - 2).to_u16(), 1)
+        terminal.clear_rect(mut g, row_area, st)
+        let prefix = if is_sel { "> " } else { "  " }
+        let line_label = "$prefix${picker.filtered[idx].label}"
+        let _ = terminal.put_str_clipped(mut g, x0 + 1, row_y, w - 2, line_label, st)
+        row_i += 1
+    }
+
+    let cursor_x = x0 + 2 + prompt.len()
+    let max_cx = x0 + w - 2
+    terminal.set_cursor(mut g, if cursor_x < max_cx { cursor_x } else { max_cx }, y0 + 1, true)
+}
+
 priv fn render_pane(
     mut g: terminal.Grid,
     ed: bvim.core.Editor,

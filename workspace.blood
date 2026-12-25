@@ -4,5 +4,6 @@ Workspace {
         "app"
         "pkg/text"
         "pkg/core"
+        "pkg/picker"
     ]
 }

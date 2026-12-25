@@ -85,3 +85,25 @@ test "render_editor draws side-by-side split panes with vertical divider" {
     assert status.contains("left.blood")
     assert status.contains("right.blood")
 }
+
+test "render_picker_overlay draws floating box prompt and ranked results" {
+    let ed = bvim.core.Editor.from_str("hello", .Some("main.blood"))
+    let items: Vec<bvim.picker.Item> = [
+        bvim.picker.Item { label: "pkg/core/editor.blood", path: "pkg/core/editor.blood", line: 0, buf_idx: .None },
+        bvim.picker.Item { label: "pkg/text/rope.blood", path: "pkg/text/rope.blood", line: 0, buf_idx: .None },
+    ]
+    let pst = bvim.picker.State.open_buffers(move items)
+    let g = terminal.new_grid(50, 12)
+    render_editor(mut g, ed, dark_palette())
+    render_picker_overlay(mut g, pst, dark_palette())
+
+    let all_rows = std.bytes.Bytes.new()
+    for r in 0u64..12u64 {
+        all_rows.push_str(grid_row_text(g, r))
+        all_rows.push_byte(10)
+    }
+    let dump = all_rows.to_str() ?? ""
+    assert dump.contains("Buffers (2)")
+    assert dump.contains("> pkg/core/editor.blood")
+    assert dump.contains("pkg/text/rope.blood")
+}

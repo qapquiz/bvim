@@ -29,6 +29,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         let rev: u64 = 1
         let read_buf: Vec<u8> = Vec.filled<u8>(4096, 0)
         let running: bool = true
+        let picker: Option<bvim.picker.State> = .None
         let last_shape = cursor_shape_for_mode(ed.mode)
         let _ = host.set_cursor_shape(last_shape)
 
@@ -36,12 +37,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         ed.set_viewport(text_rows, cols.to_u64())
 
         while running {
-            let cur_shape = cursor_shape_for_mode(ed.mode)
+            let cur_shape = if picker is .Some(_) {
+                terminal.CursorShape.Bar
+            } else {
+                cursor_shape_for_mode(ed.mode)
+            }
             if cur_shape != last_shape {
                 let _ = host.set_cursor_shape(cur_shape)
                 last_shape = cur_shape
             }
             render_editor(mut scr.grid, ed, palette)
+            if picker is .Some(pst) {
+                render_picker_overlay(mut scr.grid, pst, palette)
+            }
             let bytes = scr.present(rev)
             if !host.show(mut scr, bytes) {
                 break
@@ -64,17 +72,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                             continue
                         }
                         if translate_terminal_key(code, mods) is .Some(ke) {
-                            let req = ed.handle_key(ke)
                             rev += 1
                             scr.dirty = true
-                            if execute_io_request(mut ed, req) {
-                                running = false
-                                break
+                            if picker is .Some(_) {
+                                picker = handle_picker_key(mut ed, move picker, ke)
+                            } else {
+                                let req = ed.handle_key(ke)
+                                match req {
+                                    .OpenPicker { kind: pk } => {
+                                        picker = .Some(open_picker_by_kind(ed, pk))
+                                    },
+                                    _ => {
+                                        if execute_io_request(mut ed, req) {
+                                            running = false
+                                            break
+                                        }
+                                    },
+                                }
                             }
                         }
                     },
                     .Paste { span } => {
-                        if ed.mode == .Insert && span.len > 0 && span.off + span.len <= scr.rx.len() {
+                        if picker is .None && ed.mode == .Insert && span.len > 0 && span.off + span.len <= scr.rx.len() {
                             let raw_bytes = scr.rx.view_of()[span.off..(span.off + span.len)]
                             if (try std.text.from_utf8_slice(raw_bytes)).ok() is .Some(pasted) {
                                 let next = ed.cursor + pasted.len()
@@ -100,4 +119,61 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         let _ = host.close()
         0
     }
+}
+
+priv fn open_picker_by_kind(ed: bvim.core.Editor, kind: u8) -> bvim.picker.State needs { std.sys.Fs } {
+    if kind == 1 {
+        bvim.picker.State.open_buffers(buffer_picker_items(ed))
+    } else if kind == 2 {
+        bvim.picker.State.open_grep(".")
+    } else {
+        bvim.picker.State.open_files(".")
+    }
+}
+
+priv fn handle_picker_key(
+    mut ed: bvim.core.Editor,
+    move picker: Option<bvim.picker.State>,
+    key: bvim.core.KeyEvent,
+) -> Option<bvim.picker.State> needs { std.sys.Fs } {
+    let .Some(st) = picker else {
+        return .None
+    }
+    if key.code == .Escape || (key.ctrl && key.code == .Char { ch: 99 }) {
+        return .None
+    }
+    if key.code == .Down || (key.ctrl && (key.code == .Char { ch: 106 } || key.code == .Char { ch: 110 })) {
+        st.move_down()
+        return .Some(move st)
+    }
+    if key.code == .Up || (key.ctrl && (key.code == .Char { ch: 107 } || key.code == .Char { ch: 112 })) {
+        st.move_up()
+        return .Some(move st)
+    }
+    if key.code == .Enter {
+        if st.selected_item() is .Some(item) {
+            if item.buf_idx is .Some(bidx) {
+                ed.switch_buffer_idx(bidx)
+            } else {
+                open_file_into(mut ed, item.path)
+                if item.line > 0 {
+                    ed.goto_line(item.line)
+                }
+            }
+        }
+        return .None
+    }
+    if key.code == .Backspace {
+        if !st.query.is_empty() {
+            let cut = st.query.floor_char_boundary(st.query.len() - 1)
+            let v: view str = st.query[0..cut]
+            st.set_query(v.to_owned())
+        }
+        return .Some(move st)
+    }
+    if key.code is .Char { ch } && !key.ctrl && !key.alt {
+        let next_q = "${st.query}${bvim.core.scalar_to_str(ch)}"
+        st.set_query(next_q)
+    }
+    .Some(move st)
 }

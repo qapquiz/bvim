@@ -1,0 +1,200 @@
+namespace bvim.picker
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Kind {
+    Files,
+    Buffers,
+    Grep,
+}
+
+pub fn Kind.title(k: Kind) -> str {
+    match k {
+        .Files => "Files",
+        .Buffers => "Buffers",
+        .Grep => "Live Grep",
+    }
+}
+
+/// One selectable candidate in the fuzzy/grep picker.
+pub struct Item {
+    pub label: str,
+    pub path: str,
+    pub line: u64,
+    pub buf_idx: Option<u64>,
+}
+
+/// Active picker modal state.
+pub struct State {
+    pub kind: Kind,
+    pub query: str,
+    pub items: Vec<Item>,
+    pub filtered: Vec<Item>,
+    pub selected: u64,
+    pub root: str,
+}
+
+/// Walk `root` honoring `.gitignore` and collect up to `limit` regular files.
+pub fn collect_files(root: str, limit: u64) -> Vec<Item> needs { std.sys.Fs } {
+    let opts = walk.Options.new([root.clone()])
+    let w = walk.Walk.new(opts)
+    let out: Vec<Item> = []
+    while out.len() < limit {
+        let .Some(entry) = w.next() else {
+            break
+        }
+        if entry.kind != .File {
+            continue
+        }
+        if entry.rel.starts_with(".git/") || entry.rel.starts_with(".blood/") {
+            continue
+        }
+        let label = if entry.rel.is_empty() { entry.name.clone() } else { entry.rel.clone() }
+        out.push(Item {
+            label,
+            path: entry.path.clone(),
+            line: 0,
+            buf_idx: .None,
+        })
+    }
+    out
+}
+
+/// Rank `items` against `query` using `pkg/fuzzy` smart-case subsequence matching.
+pub fn rank_items(query: str, items: Vec<Item>, limit: u64) -> Vec<Item> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        let out: Vec<Item> = []
+        let n = if items.len() < limit { items.len() } else { limit }
+        let i: u64 = 0
+        while i < n {
+            out.push(items[i].clone())
+            i += 1
+        }
+        return out
+    }
+    let labels: Vec<str> = []
+    for item in items {
+        labels.push(item.label.clone())
+    }
+    let m = fuzzy.Matcher.new(.Smart)
+    let ranked = m.rank_lines(trimmed, labels.view_of(), limit, .Fuzzy)
+    let out: Vec<Item> = []
+    for r in ranked {
+        if r.index < items.len() {
+            out.push(items[r.index].clone())
+        }
+    }
+    out
+}
+
+/// Search `files` for lines matching regex (or literal fallback) `pattern`, up to `limit` hits.
+pub fn grep_files(pattern: str, files: Vec<Item>, limit: u64) -> Vec<Item> needs { std.sys.Fs } {
+    let pat = pattern.trim()
+    if pat.is_empty() {
+        return []
+    }
+    let compiled = try regex.Matcher.compile(pat, regex.CompileOptions {})
+    let out: Vec<Item> = []
+
+    for f in files {
+        if out.len() >= limit {
+            break
+        }
+        let text_opt: Option<str> = try std.sys.Fs.read_text(f.path)
+        let .Some(content) = text_opt else {
+            continue
+        }
+        let lines = content.lines()
+        let ln: u64 = 0
+        while ln < lines.len() && out.len() < limit {
+            let line_str = lines[ln]
+            let matched: bool = match compiled {
+                .Ok(m) => regex.find(m, line_str) is .Some(_),
+                .Err(_) => line_str.contains(pat),
+            }
+            if matched {
+                let snippet = line_str.trim()
+                let label = "${f.label}:${ln + 1}: $snippet"
+                out.push(Item {
+                    label,
+                    path: f.path.clone(),
+                    line: ln,
+                    buf_idx: .None,
+                })
+            }
+            ln += 1
+        }
+    }
+    out
+}
+
+pub fn State.open_files(root: str) -> State needs { std.sys.Fs } {
+    let items = collect_files(root, 4000)
+    let filtered = rank_items("", items, 100)
+    State {
+        kind: .Files,
+        query: "",
+        items: move items,
+        filtered: move filtered,
+        selected: 0,
+        root: root.clone(),
+    }
+}
+
+pub fn State.open_buffers(move items: Vec<Item>) -> State {
+    let filtered = rank_items("", items, 100)
+    State {
+        kind: .Buffers,
+        query: "",
+        items: move items,
+        filtered: move filtered,
+        selected: 0,
+        root: ".",
+    }
+}
+
+pub fn State.open_grep(root: str) -> State needs { std.sys.Fs } {
+    let items = collect_files(root, 2000)
+    State {
+        kind: .Grep,
+        query: "",
+        items: move items,
+        filtered: [],
+        selected: 0,
+        root: root.clone(),
+    }
+}
+
+pub fn State.set_query(mut st: State, query: str) needs { std.sys.Fs } {
+    st.query = query.clone()
+    st.filtered = match st.kind {
+        .Files => rank_items(query, st.items, 100),
+        .Buffers => rank_items(query, st.items, 100),
+        .Grep => grep_files(query, st.items, 100),
+    }
+    if st.filtered.is_empty() {
+        st.selected = 0
+    } else if st.selected >= st.filtered.len() {
+        st.selected = st.filtered.len() - 1
+    }
+}
+
+pub fn State.move_down(mut st: State) {
+    if !st.filtered.is_empty() && st.selected + 1 < st.filtered.len() {
+        st.selected += 1
+    }
+}
+
+pub fn State.move_up(mut st: State) {
+    if st.selected > 0 {
+        st.selected -= 1
+    }
+}
+
+pub fn State.selected_item(st: State) -> Option<Item> {
+    if st.selected < st.filtered.len() {
+        .Some(st.filtered[st.selected].clone())
+    } else {
+        .None
+    }
+}

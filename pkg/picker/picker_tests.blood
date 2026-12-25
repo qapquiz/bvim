@@ -1,0 +1,31 @@
+namespace bvim.picker
+
+test "rank_items scores fuzzy file matches accurately" {
+    let items: Vec<Item> = [
+        Item { label: "README.md", path: "README.md", line: 0, buf_idx: .None },
+        Item { label: "pkg/core/editor.blood", path: "pkg/core/editor.blood", line: 0, buf_idx: .None },
+        Item { label: "pkg/text/rope.blood", path: "pkg/text/rope.blood", line: 0, buf_idx: .None },
+    ]
+    let ranked = rank_items("edbl", items, 10)
+    assert !ranked.is_empty()
+    assert ranked[0].label == "pkg/core/editor.blood"
+}
+
+test "MemFs file discovery and live regex grep picker" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/src")?
+        std.sys.write_text("repo/src/main.blood", "fn main() {\n    let answer = 42\n}\n")?
+        std.sys.write_text("repo/src/util.blood", "fn helper() -> u64 { 42 }\n")?
+
+        let st = State.open_files("repo")
+        assert st.items.len() == 2
+        st.set_query("util")
+        assert st.filtered.len() == 1
+        assert st.selected_item() is .Some(it) && it.label.ends_with("util.blood")
+
+        let gst = State.open_grep("repo")
+        gst.set_query("42")
+        assert gst.filtered.len() == 2
+        assert gst.filtered[0].label.contains("42")
+    }
+}

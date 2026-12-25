@@ -80,5 +80,25 @@ pub fn execute_io_request(mut ed: bvim.core.Editor, req: bvim.core.IoRequest) ->
                 },
             }
         },
+        .OpenPicker { .. } => false,
     }
+}
+
+/// Build picker items representing all open editor buffers.
+pub fn buffer_picker_items(ed: bvim.core.Editor) -> Vec<bvim.picker.Item> {
+    let out: Vec<bvim.picker.Item> = []
+    let i: u64 = 0
+    while i < ed.buffers.len() {
+        let dirty = if ed.buffers[i].buf.is_dirty() { " [+]" } else { "" }
+        let name = ed.buffers[i].display_name()
+        let label = "${i + 1}: $name$dirty"
+        out.push(bvim.picker.Item {
+            label,
+            path: name,
+            line: 0,
+            buf_idx: .Some(i),
+        })
+        i += 1
+    }
+    out
 }
