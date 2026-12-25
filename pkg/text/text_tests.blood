@@ -56,6 +56,8 @@ test "rope basic insert delete lines and utf16 positions" {
     assert pos.char_col == 6
     assert pos.utf16_col == 7
     assert r.line_char_to_byte(1, 5) == l1_start + 6
+    assert r.line_utf16_to_byte(1, 5) == l1_start + 6
+    assert r.line_utf16_to_byte(1, 7) == l1_end
 }
 
 test "rope large multiline edits across chunk and block splits" {

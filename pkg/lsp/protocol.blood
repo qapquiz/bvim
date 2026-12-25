@@ -1,0 +1,321 @@
+namespace bvim.lsp
+
+/// Zero-based LSP UTF-16 position.
+@derive(std.Eq, std.Show, Copy)
+pub struct Position {
+    pub line: u64,
+    pub character: u64,
+}
+
+/// Zero-based half-open LSP range.
+@derive(std.Eq, std.Show, Copy)
+pub struct Range {
+    pub start: Position,
+    pub end: Position,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Location {
+    pub uri: str,
+    pub range: Range,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Severity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Diagnostic {
+    pub range: Range,
+    pub severity: Severity,
+    pub message: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CompletionItem {
+    pub label: str,
+    pub detail: str,
+    pub insert_text: str,
+}
+
+/// Typed events emitted by `Session.handle_message`.
+@derive(std.Eq, std.Show)
+pub enum Event {
+    Initialized,
+    Diagnostics { uri: str, items: Vec<Diagnostic> },
+    Hover { text: str },
+    Definition { locations: Vec<Location> },
+    Completion { items: Vec<CompletionItem> },
+    ServerMessage { text: str },
+    Error { text: str },
+    ReplyJson { payload: str },
+}
+
+/// Convert an absolute filesystem path into a `file://` URI.
+pub fn path_to_uri(abs_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(abs_path.len() + 16)
+    out.push_str("file://")
+    let i: u64 = 0
+    while i < abs_path.len() {
+        let b = abs_path.byte(i)
+        if b == 32 {
+            out.push_str("%20")
+        } else if b == 37 {
+            out.push_str("%25")
+        } else if b == 35 {
+            out.push_str("%23")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {
+        .Some(b - 48)
+    } else if b >= 65 && b <= 70 {
+        .Some(b - 55)
+    } else if b >= 97 && b <= 102 {
+        .Some(b - 87)
+    } else {
+        .None
+    }
+}
+
+/// Decode a `file://` URI back into a local path.
+pub fn uri_to_path(uri: str) -> Option<str> {
+    if !uri.starts_with("file://") {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(uri.len())
+    let i: u64 = 7
+    while i < uri.len() {
+        let b = uri.byte(i)
+        if b == 37 && i + 2 < uri.len() {
+            if hex_val(uri.byte(i + 1)) is .Some(hi) {
+                if hex_val(uri.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(hi * 16 + lo)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    let decoded: Option<str> = try out.to_str()
+    decoded
+}
+
+/// Append a JSON-escaped string literal (with surrounding quotes) into `out`.
+pub fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+/// Parse an LSP `Position` object from a `std.json.Cursor`.
+pub fn parse_position(c: std.json.Cursor) -> Option<Position> {
+    let line_opt: Option<u64> = try c.u64_or("line", 0)
+    let char_opt: Option<u64> = try c.u64_or("character", 0)
+    let .Some(line) = line_opt else { return .None }
+    let .Some(character) = char_opt else { return .None }
+    .Some(Position { line, character })
+}
+
+/// Parse an LSP `Range` object from a `std.json.Cursor`.
+pub fn parse_range(c: std.json.Cursor) -> Option<Range> {
+    let start_c_opt: Option<Option<std.json.Cursor>> = try c.opt_field("start")
+    let end_c_opt: Option<Option<std.json.Cursor>> = try c.opt_field("end")
+    let .Some(.Some(sc)) = start_c_opt else { return .None }
+    let .Some(.Some(ec)) = end_c_opt else { return .None }
+    let .Some(start) = parse_position(sc) else { return .None }
+    let .Some(end) = parse_position(ec) else { return .None }
+    .Some(Range { start, end })
+}
+
+/// Parse `textDocument/publishDiagnostics` params JSON into `(uri, Vec<Diagnostic>)`.
+pub fn parse_publish_diagnostics(params_json: str) -> Option<(str, Vec<Diagnostic>)> {
+    let bytes = std.bytes.of_str(params_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let uri_opt: Option<Option<str>> = try root.opt_str("uri")
+    let .Some(.Some(uri)) = uri_opt else { return .None }
+    let diags_opt: Option<Option<std.json.Cursor>> = try root.opt_field("diagnostics")
+    let out: Vec<Diagnostic> = []
+    if diags_opt is .Some(.Some(arr)) {
+        let cur = arr
+        loop {
+            let elem_opt: Option<Option<std.json.Cursor>> = try cur.next_elem()
+            let .Some(.Some(dc)) = elem_opt else { break }
+            let range_c_opt: Option<Option<std.json.Cursor>> = try dc.opt_field("range")
+            let rng: Range = match range_c_opt {
+                .Some(.Some(rc)) => match parse_range(rc) {
+                    .Some(r) => r,
+                    .None => Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 0 } },
+                },
+                _ => Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 0 } },
+            }
+            let sev_num: u64 = (try dc.u64_or("severity", 1)).ok() ?? 1
+            let severity: Severity = match sev_num {
+                1 => .Error,
+                2 => .Warning,
+                3 => .Info,
+                _ => .Hint,
+            }
+            let message: str = (try dc.str_or("message", "")).ok() ?? ""
+            out.push(Diagnostic { range: rng, severity, message })
+        }
+    }
+    .Some((uri, move out))
+}
+
+/// Parse a `textDocument/hover` result JSON into plain display text.
+pub fn parse_hover_result(raw_json: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let contents_opt: Option<Option<std.json.Cursor>> = try root.opt_field("contents")
+    let .Some(.Some(cc)) = contents_opt else {
+        return .None
+    }
+    let kind_opt: Option<std.json.Kind> = try cc.kind()
+    let .Some(kind) = kind_opt else {
+        return .None
+    }
+    match kind {
+        .Str => {
+            let s_opt: Option<str> = try cc.as_str()
+            s_opt
+        },
+        .Object => {
+            let val_opt: Option<Option<str>> = try cc.opt_str("value")
+            match val_opt {
+                .Some(.Some(v)) => if v.is_empty() { .None } else { .Some(v) },
+                _ => .None,
+            }
+        },
+        .Array => {
+            let parts = std.bytes.Bytes.new()
+            let cur = cc
+            loop {
+                let elem_opt: Option<Option<std.json.Cursor>> = try cur.next_elem()
+                let .Some(.Some(ec)) = elem_opt else { break }
+                let ek_opt: Option<std.json.Kind> = try ec.kind()
+                if ek_opt is .Some(.Str) {
+                    if (try ec.as_str()).ok() is .Some(piece) {
+                        if !parts.is_empty() {
+                            parts.push_byte(10)
+                        }
+                        parts.push_str(piece)
+                    }
+                } else if ek_opt is .Some(.Object) {
+                    if (try ec.opt_str("value")).ok() is .Some(.Some(piece)) {
+                        if !parts.is_empty() {
+                            parts.push_byte(10)
+                        }
+                        parts.push_str(piece)
+                    }
+                }
+            }
+            if parts.is_empty() { .None } else { .Some(parts.to_str() ?? "") }
+        },
+        _ => .None,
+    }
+}
+
+priv fn parse_location_cursor(c: std.json.Cursor) -> Option<Location> {
+    // Handle both Location { uri, range } and LocationLink { targetUri, targetSelectionRange | targetRange }
+    let uri_opt: Option<Option<str>> = try c.opt_str("uri")
+    if uri_opt is .Some(.Some(uri)) {
+        let rc_opt: Option<Option<std.json.Cursor>> = try c.opt_field("range")
+        if rc_opt is .Some(.Some(rc)) {
+            if parse_range(rc) is .Some(range) {
+                return .Some(Location { uri, range })
+            }
+        }
+    }
+    let turi_opt: Option<Option<str>> = try c.opt_str("targetUri")
+    if turi_opt is .Some(.Some(turi)) {
+        let sel_opt: Option<Option<std.json.Cursor>> = try c.opt_field("targetSelectionRange")
+        if sel_opt is .Some(.Some(rc)) {
+            if parse_range(rc) is .Some(range) {
+                return .Some(Location { uri: turi, range })
+            }
+        }
+        let rng_opt: Option<Option<std.json.Cursor>> = try c.opt_field("targetRange")
+        if rng_opt is .Some(.Some(rc)) {
+            if parse_range(rc) is .Some(range) {
+                return .Some(Location { uri: turi, range })
+            }
+        }
+    }
+    .None
+}
+
+/// Parse a `textDocument/definition` result (`Location | Location[] | LocationLink[] | null`).
+pub fn parse_definition_result(raw_json: str) -> Vec<Location> {
+    let out: Vec<Location> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind_opt: Option<std.json.Kind> = try root.kind()
+    match kind_opt {
+        .Some(.Object) => {
+            if parse_location_cursor(root) is .Some(loc) {
+                out.push(move loc)
+            }
+        },
+        .Some(.Array) => {
+            let cur = root
+            loop {
+                let elem_opt: Option<Option<std.json.Cursor>> = try cur.next_elem()
+                let .Some(.Some(ec)) = elem_opt else { break }
+                if parse_location_cursor(ec) is .Some(loc) {
+                    out.push(move loc)
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn parse_completion_array(arr: std.json.Cursor, mut out: Vec<CompletionItem>) {
+    let cur = arr
+    loop {
+        let elem_opt: Option<Option<std.json.Cursor>> = try cur.next_elem()
+        let .Some(.Some(ec)) = elem_opt else { break }
+        let label: str = (try ec.str_or("label", "")).ok() ?? ""
+        if label.is_empty() {
+            continue
+        }
+        let detail: str = (try ec.str_or("detail", "")).ok() ?? ""
+        let ins: str = (try ec.str_or("insertText", "")).ok() ?? ""
+        let insert_text = if ins.is_empty() { label.clone() } else { ins }
+        out.push(CompletionItem { label, detail, insert_text })
+    }
+}
+
+/// Parse a `textDocument/completion` result (`CompletionItem[] | CompletionList | null`).
+pub fn parse_completion_result(raw_json: str) -> Vec<CompletionItem> {
+    let out: Vec<CompletionItem> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind_opt: Option<std.json.Kind> = try root.kind()
+    match kind_opt {
+        .Some(.Array) => {
+            parse_completion_array(root, mut out)
+        },
+        .Some(.Object) => {
+            let items_opt: Option<Option<std.json.Cursor>> = try root.opt_field("items")
+            if items_opt is .Some(.Some(arr)) {
+                parse_completion_array(arr, mut out)
+            }
+        },
+        _ => {},
+    }
+    out
+}

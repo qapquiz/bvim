@@ -371,6 +371,27 @@ pub fn Rope.line_char_to_byte(r: Rope, line: u64, char_col: u64) -> u64 {
     start + i
 }
 
+/// Convert `(line, utf16_col)` (LSP UTF-16 code units) into a valid UTF-8 byte offset clamped to line end.
+pub fn Rope.line_utf16_to_byte(r: Rope, line: u64, utf16_col: u64) -> u64 {
+    let lc = r.line_count()
+    let clamped_line = if line >= lc { lc - 1 } else { line }
+    let start = r.line_to_byte(clamped_line)
+    let line_text = r.line_str(clamped_line)
+    let n = line_text.len()
+    let i: u64 = 0
+    let u16_acc: u64 = 0
+    while i < n && u16_acc < utf16_col {
+        let d = std.text.decode_char(line_text, i)
+        let units: u64 = if d.c >= 65536 { 2 } else { 1 }
+        if u16_acc + units > utf16_col {
+            break
+        }
+        i += d.len
+        u16_acc += units
+    }
+    start + i
+}
+
 /// Check whether `byte_pos` sits on a valid UTF-8 scalar boundary.
 pub fn Rope.is_char_boundary(r: Rope, byte_pos: u64) -> bool {
     if byte_pos == 0 || byte_pos == r.summary.bytes {

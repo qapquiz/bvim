@@ -1,0 +1,93 @@
+namespace bvim.lsp
+
+test "framer decodes split and coalesced Content-Length messages" {
+    let f = Framer.new()
+    let m1 = encode_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}")
+    let m2 = encode_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+
+    // Feed first message split mid-header and mid-body
+    f.push(m1.view_of()[0..10])
+    assert f.next_message() is .None
+    f.push(m1.view_of()[10..25])
+    assert f.next_message() is .None
+    f.push(m1.view_of()[25..m1.len()])
+    f.push(m2.view_of())
+
+    assert f.next_message() == .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}")
+    assert f.next_message() == .Some("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    assert f.next_message() is .None
+    assert f.buffered_len() == 0
+}
+
+test "path_to_uri and uri_to_path roundtrip spaces and nested paths" {
+    let p = "/tmp/my project/src/main.blood"
+    let u = path_to_uri(p)
+    assert u == "file:///tmp/my%20project/src/main.blood"
+    assert uri_to_path(u) == .Some(p)
+    assert uri_to_path("https://example.com") is .None
+}
+
+test "session handles initialize diagnostics hover definition and completion" {
+    let s = Session.new()
+    let init_req = s.build_initialize("file:///repo")
+    assert init_req.contains("\"method\":\"initialize\"")
+    assert !s.initialized
+
+    // Simulate server initialize response (id=1)
+    let ev1 = s.handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}")
+    assert s.initialized
+    assert ev1.len() == 1 && ev1[0] == .Initialized
+
+    // Open doc + simulate publishDiagnostics
+    let open_msg = s.build_did_open("file:///repo/a.blood", "blood", "fn f() {}")
+    assert open_msg.contains("textDocument/didOpen")
+    assert s.is_doc_open("file:///repo/a.blood")
+
+    let diag_json = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///repo/a.blood\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":2,\"character\":4},\"end\":{\"line\":2,\"character\":9}},\"severity\":1,\"message\":\"unbound name\"}]}}"
+    let ev2 = s.handle_message(diag_json)
+    assert ev2.len() == 1
+    let diags = s.diagnostics_for("file:///repo/a.blood")
+    assert diags.len() == 1
+    assert diags[0].severity == .Error
+    assert diags[0].message == "unbound name"
+    assert diags[0].range.start == Position { line: 2, character: 4 }
+
+    // Hover request (id=2)
+    let _ = s.build_hover("file:///repo/a.blood", Position { line: 0, character: 3 })
+    let ev3 = s.handle_message("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"fn f() -> ()\"}}}")
+    assert ev3.len() == 1 && ev3[0] == .Hover { text: "fn f() -> ()" }
+
+    // Definition request (id=3)
+    let _ = s.build_definition("file:///repo/a.blood", Position { line: 0, character: 3 })
+    let ev4 = s.handle_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[{\"uri\":\"file:///repo/b.blood\",\"range\":{\"start\":{\"line\":10,\"character\":0},\"end\":{\"line\":10,\"character\":5}}}]}")
+    assert ev4.len() == 1
+    if ev4[0] is .Definition { locations } {
+        assert locations.len() == 1
+        assert locations[0].uri == "file:///repo/b.blood"
+        assert locations[0].range.start.line == 10
+    } else {
+        assert false
+    }
+
+    // Completion request (id=4)
+    let _ = s.build_completion("file:///repo/a.blood", Position { line: 0, character: 3 })
+    let ev5 = s.handle_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"println\",\"detail\":\"fn(str)\"}]}}")
+    assert ev5.len() == 1
+    if ev5[0] is .Completion { items } {
+        assert items.len() == 1
+        assert items[0].label == "println"
+        assert items[0].insert_text == "println"
+    } else {
+        assert false
+    }
+
+    // Server-to-client request gets automatic null reply
+    let ev6 = s.handle_message("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"window/workDoneProgress/create\",\"params\":{\"token\":\"t\"}}")
+    assert ev6.len() == 1
+    if ev6[0] is .ReplyJson { payload } {
+        assert payload.contains("\"id\":99")
+        assert payload.contains("\"result\":null")
+    } else {
+        assert false
+    }
+}

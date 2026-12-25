@@ -1,0 +1,231 @@
+namespace bvim.lsp
+
+@derive(std.Eq, std.Show, Copy)
+priv enum PendingKind {
+    Initialize,
+    Hover,
+    Definition,
+    Completion,
+    Shutdown,
+}
+
+/// Pure LSP client protocol state machine (`caps: []` — no I/O).
+/// Tracks request IDs, open document versions, initialization state, and cached diagnostics.
+pub struct Session {
+    pub initialized: bool,
+    pub diagnostics: Map<str, Vec<Diagnostic>>,
+    priv next_id: i64,
+    priv pending: Map<i64, PendingKind>,
+    priv doc_versions: Map<str, i64>,
+}
+
+pub fn Session.new() -> Session {
+    Session {
+        initialized: false,
+        diagnostics: Map.new<str, Vec<Diagnostic>>(),
+        next_id: 1,
+        pending: Map.new<i64, PendingKind>(),
+        doc_versions: Map.new<str, i64>(),
+    }
+}
+
+pub fn Session.is_doc_open(s: Session, uri: str) -> bool {
+    s.doc_versions.contains(uri)
+}
+
+pub fn Session.diagnostics_for(s: Session, uri: str) -> Vec<Diagnostic> {
+    s.diagnostics.lookup(uri) ?? []
+}
+
+priv fn alloc_request(mut s: Session, kind: PendingKind, method: str, params_json: Option<str>) -> str {
+    let id_val = s.next_id
+    s.next_id += 1
+    s.pending.insert(id_val, kind)
+    let out = std.bytes.Bytes.with_capacity(256)
+    let id = jsonrpc.Id.Int { value: id_val }
+    let encoded: Option<()> = try jsonrpc.encode_request_raw_into(id, method, params_json, mut out)
+    let _ = encoded
+    out.to_str() ?? ""
+}
+
+priv fn build_notification(method: str, params_json: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let encoded: Option<()> = try jsonrpc.encode_notification_raw_into(method, params_json, mut out)
+    let _ = encoded
+    out.to_str() ?? ""
+}
+
+pub fn Session.build_initialize(mut s: Session, root_uri: str) -> str {
+    let p = std.bytes.Bytes.with_capacity(256)
+    p.push_str("{\"processId\":null,\"clientInfo\":{\"name\":\"bvim\",\"version\":\"0.1.0\"},\"rootUri\":")
+    push_json_string(mut p, root_uri)
+    p.push_str(",\"capabilities\":{\"textDocument\":{\"hover\":{\"contentFormat\":[\"plaintext\",\"markdown\"]},\"completion\":{\"completionItem\":{\"snippetSupport\":false}},\"publishDiagnostics\":{}}}}")
+    let params = p.to_str() ?? "{}"
+    alloc_request(mut s, .Initialize, "initialize", .Some(params))
+}
+
+pub fn build_initialized_notification() -> str {
+    build_notification("initialized", .Some("{}"))
+}
+
+pub fn Session.build_did_open(mut s: Session, uri: str, language_id: str, text: str) -> str {
+    let ver: i64 = 1
+    s.doc_versions.insert(uri.clone(), ver)
+    let p = std.bytes.Bytes.with_capacity(text.len() + 128)
+    p.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut p, uri)
+    p.push_str(",\"languageId\":")
+    push_json_string(mut p, language_id)
+    p.push_str(",\"version\":1,\"text\":")
+    push_json_string(mut p, text)
+    p.push_str("}}")
+    build_notification("textDocument/didOpen", .Some(p.to_str() ?? "{}"))
+}
+
+pub fn Session.build_did_change(mut s: Session, uri: str, full_text: str) -> Option<str> {
+    let prev: i64 = match s.doc_versions.lookup(uri) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let next_ver = prev + 1
+    s.doc_versions.insert(uri.clone(), next_ver)
+    let p = std.bytes.Bytes.with_capacity(full_text.len() + 128)
+    p.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut p, uri)
+    p.push_str(",\"version\":")
+    p.push_i64(next_ver)
+    p.push_str("},\"contentChanges\":[{\"text\":")
+    push_json_string(mut p, full_text)
+    p.push_str("}]}")
+    .Some(build_notification("textDocument/didChange", .Some(p.to_str() ?? "{}")))
+}
+
+pub fn Session.build_did_save(s: Session, uri: str) -> Option<str> {
+    if !s.doc_versions.contains(uri) {
+        return .None
+    }
+    let p = std.bytes.Bytes.with_capacity(uri.len() + 64)
+    p.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut p, uri)
+    p.push_str("}}")
+    .Some(build_notification("textDocument/didSave", .Some(p.to_str() ?? "{}")))
+}
+
+pub fn Session.build_did_close(mut s: Session, uri: str) -> Option<str> {
+    if s.doc_versions.remove(uri) is .None {
+        return .None
+    }
+    let _ = s.diagnostics.remove(uri)
+    let p = std.bytes.Bytes.with_capacity(uri.len() + 64)
+    p.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut p, uri)
+    p.push_str("}}")
+    .Some(build_notification("textDocument/didClose", .Some(p.to_str() ?? "{}")))
+}
+
+priv fn text_doc_pos_params(uri: str, pos: Position) -> str {
+    let p = std.bytes.Bytes.with_capacity(uri.len() + 96)
+    p.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut p, uri)
+    p.push_str("},\"position\":{\"line\":")
+    p.push_u64(pos.line)
+    p.push_str(",\"character\":")
+    p.push_u64(pos.character)
+    p.push_str("}}")
+    p.to_str() ?? "{}"
+}
+
+pub fn Session.build_hover(mut s: Session, uri: str, pos: Position) -> str {
+    alloc_request(mut s, .Hover, "textDocument/hover", .Some(text_doc_pos_params(uri, pos)))
+}
+
+pub fn Session.build_definition(mut s: Session, uri: str, pos: Position) -> str {
+    alloc_request(mut s, .Definition, "textDocument/definition", .Some(text_doc_pos_params(uri, pos)))
+}
+
+pub fn Session.build_completion(mut s: Session, uri: str, pos: Position) -> str {
+    alloc_request(mut s, .Completion, "textDocument/completion", .Some(text_doc_pos_params(uri, pos)))
+}
+
+pub fn Session.build_shutdown(mut s: Session) -> str {
+    alloc_request(mut s, .Shutdown, "shutdown", .None)
+}
+
+pub fn build_exit_notification() -> str {
+    build_notification("exit", .None)
+}
+
+/// Process one decoded JSON-RPC message from the server and emit typed `Event`s.
+pub fn Session.handle_message(mut s: Session, json_text: str) -> Vec<Event> {
+    let events: Vec<Event> = []
+    let bytes = std.bytes.of_str(json_text)
+    let parsed: Option<jsonrpc.Message> = try jsonrpc.parse_message_bytes(bytes.view_of())
+    let .Some(msg) = parsed else {
+        return events
+    }
+
+    match msg {
+        .Response { response } => {
+            let .Int { value: id_num } = response.id else {
+                return events
+            }
+            let .Some(kind) = s.pending.remove(id_num) else {
+                return events
+            }
+            match response.outcome {
+                .Error { error } => {
+                    events.push(.Error { text: error.message.clone() })
+                },
+                .Result { raw } => {
+                    match kind {
+                        .Initialize => {
+                            s.initialized = true
+                            events.push(.Initialized)
+                        },
+                        .Hover => {
+                            if parse_hover_result(raw) is .Some(txt) {
+                                events.push(.Hover { text: txt })
+                            } else {
+                                events.push(.Hover { text: "" })
+                            }
+                        },
+                        .Definition => {
+                            let locs = parse_definition_result(raw)
+                            events.push(.Definition { locations: move locs })
+                        },
+                        .Completion => {
+                            let items = parse_completion_result(raw)
+                            events.push(.Completion { items: move items })
+                        },
+                        .Shutdown => {},
+                    }
+                },
+            }
+        },
+        .Notification { notification } => {
+            if notification.method == "textDocument/publishDiagnostics" {
+                if notification.params is .Some(pjson) {
+                    if parse_publish_diagnostics(pjson) is .Some((uri, items)) {
+                        s.diagnostics.insert(uri.clone(), items.clone())
+                        events.push(.Diagnostics { uri, items: move items })
+                    }
+                }
+            } else if notification.method == "window/showMessage" || notification.method == "window/logMessage" {
+                if notification.params is .Some(pjson) {
+                    let pb = std.bytes.of_str(pjson)
+                    let c = std.json.Cursor.new(pb.view_of())
+                    if (try c.opt_str("message")).ok() is .Some(.Some(m)) {
+                        events.push(.ServerMessage { text: m })
+                    }
+                }
+            }
+        },
+        .Request { request } => {
+            // Acknowledge server-to-client requests (e.g. window/workDoneProgress/create) with `null`.
+            let reply = std.bytes.Bytes.with_capacity(64)
+            jsonrpc.encode_result_null_into(request.id, mut reply)
+            events.push(.ReplyJson { payload: reply.to_str() ?? "" })
+        },
+    }
+    events
+}

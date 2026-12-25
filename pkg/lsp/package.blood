@@ -1,0 +1,12 @@
+/// `bvim.lsp`: async Language Server Protocol client built on Blood's `pkg/jsonrpc`
+/// and `std.sys.Process` (`PipeChild`). Protocol framing and state machine are pure;
+/// child-process stdio transport declares `needs { std.sys.Process }`.
+Package {
+    name: "bvim.lsp"
+    version: "0.1.0"
+    caps: [.Process, .Fs, .Env]
+    test_caps: [.Process, .Fs, .Env]
+    deps: [
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}
