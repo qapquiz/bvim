@@ -1,6 +1,7 @@
 namespace bvim.core
 
 pub const SEARCH_MARK_NS: u32 = 1
+pub const DIAG_MARK_NS: u32 = 2
 
 @derive(std.Eq, std.Show, Copy)
 pub enum Mode {
@@ -46,6 +47,8 @@ priv enum Awaiting {
     MarkJump { linewise: bool },
     WinCmd,
     Leader,
+    BracketNext,
+    BracketPrev,
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -67,6 +70,11 @@ pub enum IoRequest {
     Write { path: str, quit_after: bool },
     Open { path: str },
     OpenPicker { kind: u8 },
+    LspHover,
+    LspDefinition,
+    LspCompletion,
+    LspNextDiag,
+    LspPrevDiag,
 }
 
 @derive(Copy)
@@ -442,6 +450,40 @@ pub fn Editor.goto_line(mut ed: Editor, line_0: u64) {
     sync_active_window(mut ed)
 }
 
+/// Jump to a 0-based `(line, utf16_col)` position (used by LSP go-to-definition and diagnostics).
+pub fn Editor.goto_position(mut ed: Editor, line_0: u64, utf16_col: u64) {
+    record_current_jump(mut ed)
+    let byte_off = ed.buffers[ed.active_buf].buf.rope.line_utf16_to_byte(line_0, utf16_col)
+    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, byte_off)
+    update_desired_col(mut ed)
+    ed.sync_viewport()
+    sync_active_window(mut ed)
+}
+
+/// Apply an accepted LSP completion item in Insert mode by replacing the identifier prefix before cursor.
+pub fn Editor.apply_completion(mut ed: Editor, insert_text: str) {
+    if insert_text.is_empty() {
+        return
+    }
+    let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+    let line_start = ed.buffers[ed.active_buf].buf.rope.line_to_byte(line)
+    let word_start = ed.cursor
+    while word_start > line_start {
+        let prev = ed.buffers[ed.active_buf].buf.rope.prev_char_boundary(word_start)
+        if ed.buffers[ed.active_buf].buf.rope.char_at_byte(prev) is .Some(c) && is_word_scalar(c) {
+            word_start = prev
+        } else {
+            break
+        }
+    }
+    let next = word_start + insert_text.len()
+    let _ = ed.buffers[ed.active_buf].buf.replace_range(word_start, ed.cursor, insert_text, ed.cursor, next)
+    ed.cursor = next
+    update_desired_col(mut ed)
+    ed.sync_viewport()
+    sync_active_window(mut ed)
+}
+
 pub fn Editor.buffer_list_summary(ed: Editor) -> str {
     let out = std.bytes.Bytes.new()
     let i: u64 = 0
@@ -715,15 +757,22 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         },
         .GPrefix => {
             ed.awaiting = .None
-            if key.code is .Char { ch } && ch == 103 && !key.ctrl {
-                record_current_jump(mut ed)
-                let target_line: u64 = if ed.pending_count > 0 { ed.pending_count - 1 } else { 0 }
-                let lc = ed.buffers[ed.active_buf].buf.rope.line_count()
-                let clamped = if target_line >= lc { lc - 1 } else { target_line }
-                let dest = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, clamped)
-                push_edit_recording(mut ed, key)
-                apply_motion(mut ed, dest, false, true)
-                return .None
+            if key.code is .Char { ch } && !key.ctrl {
+                if ch == 103 {
+                    record_current_jump(mut ed)
+                    let target_line: u64 = if ed.pending_count > 0 { ed.pending_count - 1 } else { 0 }
+                    let lc = ed.buffers[ed.active_buf].buf.rope.line_count()
+                    let clamped = if target_line >= lc { lc - 1 } else { target_line }
+                    let dest = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, clamped)
+                    push_edit_recording(mut ed, key)
+                    apply_motion(mut ed, dest, false, true)
+                    return .None
+                }
+                if ch == 100 && ed.pending_op is .None {
+                    // gd: LSP go-to-definition
+                    clear_pending(mut ed)
+                    return .LspDefinition
+                }
             }
             clear_pending(mut ed)
             return .None
@@ -781,6 +830,22 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                     // <Space>g: live grep
                     return .OpenPicker { kind: 2 }
                 }
+            }
+            return .None
+        },
+        .BracketNext => {
+            ed.awaiting = .None
+            clear_pending(mut ed)
+            if key.code is .Char { ch } && ch == 100 && !key.ctrl {
+                return .LspNextDiag
+            }
+            return .None
+        },
+        .BracketPrev => {
+            ed.awaiting = .None
+            clear_pending(mut ed)
+            if key.code is .Char { ch } && ch == 100 && !key.ctrl {
+                return .LspPrevDiag
             }
             return .None
         },
@@ -1419,6 +1484,23 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         ed.awaiting = .MarkJump { linewise: ch == 39 }
         return .None
     }
+    if ch == 75 {
+        // K: LSP hover
+        clear_pending(mut ed)
+        return .LspHover
+    }
+    if ch == 93 {
+        // ] prefix (]d next diagnostic)
+        clear_pending(mut ed)
+        ed.awaiting = .BracketNext
+        return .None
+    }
+    if ch == 91 {
+        // [ prefix ([d prev diagnostic)
+        clear_pending(mut ed)
+        ed.awaiting = .BracketPrev
+        return .None
+    }
     if ch == 32 && ed.pending_op is .None {
         // <Space> leader prefix
         clear_pending(mut ed)
@@ -1536,6 +1618,10 @@ priv fn handle_insert(mut ed: Editor, key: KeyEvent) -> IoRequest {
             ed.cursor = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, true, 1, ed.desired_col, true)
         },
         .Char { ch } => {
+            if key.ctrl && (ch == 32 || ch == 110) {
+                // <C-Space> or <C-n>: request LSP completion
+                return .LspCompletion
+            }
             if !key.ctrl && !key.alt {
                 let s = scalar_to_str(ch)
                 let next = ed.cursor + s.len()
@@ -1867,6 +1953,12 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "Grep" || cmd == "grep" {
         return .OpenPicker { kind: 2 }
+    }
+    if cmd == "Hover" || cmd == "hover" {
+        return .LspHover
+    }
+    if cmd == "Def" || cmd == "def" {
+        return .LspDefinition
     }
     if cmd == "ls" || cmd == "buffers" {
         ed.set_message(ed.buffer_list_summary(), false)

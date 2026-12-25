@@ -72,7 +72,7 @@ priv fn style_for_syntax_tone(tone: syntax.Tone, palette: Palette) -> terminal.S
     }
 }
 
-priv fn byte_in_ranges(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> bool {
+priv fn byte_in_search(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> bool {
     for m in marks {
         if m.kind == .SearchMatch && byte_off >= m.start && byte_off < m.end {
             return true
@@ -81,18 +81,46 @@ priv fn byte_in_ranges(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> bool {
     false
 }
 
-/// Render all visible split panes, vertical dividers, per-pane statuslines,
-/// global command/message line, and terminal cursor into `g`.
-priv fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palette) {
-    let empty_gutters = Map.new<u64, bvim.git_gutter.Gutter>()
-    render_editor_with_git(mut g, ed, empty_gutters, palette)
+priv fn diag_mark_at(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> Option<bvim.text.MarkKind> {
+    let found: Option<bvim.text.MarkKind> = .None
+    for m in marks {
+        if byte_off >= m.start && byte_off < m.end {
+            if m.kind == .DiagnosticError {
+                return .Some(.DiagnosticError)
+            }
+            if m.kind == .DiagnosticWarn {
+                found = .Some(.DiagnosticWarn)
+            }
+        }
+    }
+    found
 }
 
-/// Render all visible split panes with live git gutter signs and branch status.
-pub fn render_editor_with_git(
+/// Test-only helper rendering panes without git/LSP metadata.
+priv fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palette) {
+    let empty_gutters = Map.new<u64, bvim.git_gutter.Gutter>()
+    let empty_lsp = LspUiState.new()
+    render_editor_full(mut g, ed, empty_gutters, empty_lsp, palette)
+}
+
+/// Test-only helper rendering panes with git gutter but no LSP metadata.
+priv fn render_editor_with_git(
     mut g: terminal.Grid,
     ed: bvim.core.Editor,
     gutters: Map<u64, bvim.git_gutter.Gutter>,
+    palette: Palette,
+) {
+    let empty_lsp = LspUiState.new()
+    render_editor_full(mut g, ed, gutters, empty_lsp, palette)
+}
+
+/// Render all visible split panes with syntax highlighting, git gutter, LSP diagnostics,
+/// hover/completion popups, statuslines, command/message line, and terminal cursor.
+pub fn render_editor_full(
+    mut g: terminal.Grid,
+    ed: bvim.core.Editor,
+    gutters: Map<u64, bvim.git_gutter.Gutter>,
+    lsp_ui: LspUiState,
     palette: Palette,
 ) {
     let cols = g.cols
@@ -122,7 +150,7 @@ pub fn render_editor_with_git(
         let win_top: u64 = if is_active { ed.top_line } else { win.top_line }
         let buf_id_raw = ed.buffers[buf_idx].id.id
 
-        let (cc, cr) = render_pane(mut g, ed, buf_idx, buf_id_raw, gutters, win_cursor, win_top, rect, is_active, palette)
+        let (cc, cr) = render_pane(mut g, ed, buf_idx, buf_id_raw, gutters, lsp_ui, win_cursor, win_top, rect, is_active, palette)
         if is_active {
             cursor_col = cc
             cursor_row = cr
@@ -137,6 +165,14 @@ pub fn render_editor_with_git(
                 sy += 1
             }
         }
+    }
+
+    // Floating LSP popups (anchored near active cursor)
+    if lsp_ui.hover is .Some(hv) {
+        render_hover_popup(mut g, hv, cursor_col, cursor_row, palette)
+    }
+    if lsp_ui.completion is .Some(menu) {
+        render_completion_menu(mut g, menu, cursor_col, cursor_row, palette)
     }
 
     // Command / message line at `rows - 1`
@@ -158,6 +194,15 @@ pub fn render_editor_with_git(
         if !ed.status_msg.is_empty() {
             let msg_style = if ed.status_is_err { palette.error_msg } else { palette.info_msg }
             let _ = terminal.put_str_clipped(mut g, 0, cmd_row, cols, ed.status_msg, msg_style)
+        } else {
+            // Show active-line LSP diagnostic message when no transient status message is shown.
+            let active_buf_id = ed.active_buf_id().id
+            let cur_line = ed.cursor_position().line
+            if lsp_ui.line_diagnostic(active_buf_id, cur_line) is .Some(diag) {
+                let dstyle = if diag.severity == .Error { palette.error_msg } else { palette.gutter_active }
+                let tag = if diag.severity == .Error { "E: " } else { "W: " }
+                let _ = terminal.put_str_clipped(mut g, 0, cmd_row, cols, "$tag${diag.message}", dstyle)
+            }
         }
         let clamped_col: u64 = if cursor_col < cols { cursor_col } else { cols - 1 }
         let clamped_row: u64 = if cursor_row < rows { cursor_row } else { rows - 1 }
@@ -180,39 +225,24 @@ pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, pa
     let y0: u64 = (rows - h) / 2
 
     let area = ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), w.to_u16(), h.to_u16())
-    terminal.clear_rect(mut g, area, palette.text)
+    terminal.clear_rect(mut g, area, palette.popup_bg)
+    draw_box_border(mut g, x0, y0, w, h, palette.gutter_active)
 
-    // Borders
-    let _ = terminal.put_str_clipped(mut g, x0, y0, 1, "┌", palette.gutter_active)
-    let _ = terminal.put_str_clipped(mut g, x0 + w - 1, y0, 1, "┐", palette.gutter_active)
-    let _ = terminal.put_str_clipped(mut g, x0, y0 + h - 1, 1, "└", palette.gutter_active)
-    let _ = terminal.put_str_clipped(mut g, x0 + w - 1, y0 + h - 1, 1, "┘", palette.gutter_active)
     let cx: u64 = x0 + 1
     while cx + 1 < x0 + w {
-        let _ = terminal.put_str_clipped(mut g, cx, y0, 1, "─", palette.gutter_active)
         let _ = terminal.put_str_clipped(mut g, cx, y0 + 2, 1, "─", palette.gutter)
-        let _ = terminal.put_str_clipped(mut g, cx, y0 + h - 1, 1, "─", palette.gutter_active)
         cx += 1
-    }
-    let cy: u64 = y0 + 1
-    while cy + 1 < y0 + h {
-        let _ = terminal.put_str_clipped(mut g, x0, cy, 1, "│", palette.gutter_active)
-        let _ = terminal.put_str_clipped(mut g, x0 + w - 1, cy, 1, "│", palette.gutter_active)
-        cy += 1
     }
     let _ = terminal.put_str_clipped(mut g, x0, y0 + 2, 1, "├", palette.gutter_active)
     let _ = terminal.put_str_clipped(mut g, x0 + w - 1, y0 + 2, 1, "┤", palette.gutter_active)
 
-    // Title & match count
     let title = " ${picker.kind.title()} (${picker.filtered.len()}) "
     let _ = terminal.put_str_clipped(mut g, x0 + 2, y0, if w > 4 { w - 4 } else { 0 }, title, palette.gutter_active)
 
-    // Prompt row
     let inner_w: u64 = if w > 4 { w - 4 } else { 1 }
     let prompt = "> ${picker.query}"
     let _ = terminal.put_str_clipped(mut g, x0 + 2, y0 + 1, inner_w, prompt, palette.cmdline)
 
-    // Results list
     let list_rows: u64 = if h > 4 { h - 4 } else { 0 }
     let scroll_top: u64 = if picker.selected >= list_rows && list_rows > 0 {
         picker.selected + 1 - list_rows
@@ -226,7 +256,7 @@ pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, pa
             break
         }
         let is_sel = idx == picker.selected
-        let st = if is_sel { palette.selection } else { palette.text }
+        let st = if is_sel { palette.selection } else { palette.popup_bg }
         let row_y = y0 + 3 + row_i
         let row_area = ui.tokens.Area.new((x0 + 1).to_u16(), row_y.to_u16(), (w - 2).to_u16(), 1)
         terminal.clear_rect(mut g, row_area, st)
@@ -241,12 +271,121 @@ pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, pa
     terminal.set_cursor(mut g, if cursor_x < max_cx { cursor_x } else { max_cx }, y0 + 1, true)
 }
 
+priv fn draw_box_border(mut g: terminal.Grid, x0: u64, y0: u64, w: u64, h: u64, style: terminal.Style) {
+    if w < 2 || h < 2 {
+        return
+    }
+    let _ = terminal.put_str_clipped(mut g, x0, y0, 1, "┌", style)
+    let _ = terminal.put_str_clipped(mut g, x0 + w - 1, y0, 1, "┐", style)
+    let _ = terminal.put_str_clipped(mut g, x0, y0 + h - 1, 1, "└", style)
+    let _ = terminal.put_str_clipped(mut g, x0 + w - 1, y0 + h - 1, 1, "┘", style)
+    let cx = x0 + 1
+    while cx + 1 < x0 + w {
+        let _ = terminal.put_str_clipped(mut g, cx, y0, 1, "─", style)
+        let _ = terminal.put_str_clipped(mut g, cx, y0 + h - 1, 1, "─", style)
+        cx += 1
+    }
+    let cy = y0 + 1
+    while cy + 1 < y0 + h {
+        let _ = terminal.put_str_clipped(mut g, x0, cy, 1, "│", style)
+        let _ = terminal.put_str_clipped(mut g, x0 + w - 1, cy, 1, "│", style)
+        cy += 1
+    }
+}
+
+priv fn render_hover_popup(mut g: terminal.Grid, hover: HoverPopup, cur_col: u64, cur_row: u64, palette: Palette) {
+    let cols = g.cols
+    let rows = g.rows
+    if cols < 14 || rows < 6 || hover.text.is_empty() {
+        return
+    }
+    let lines = hover.text.lines()
+    let max_line: u64 = 12
+    for ln in lines {
+        if ln.len() > max_line {
+            max_line = ln.len()
+        }
+    }
+    let max_w: u64 = if cols > 8 { cols - 4 } else { cols }
+    let w0 = max_line + 4
+    let w: u64 = if w0 > 72 { if 72 < max_w { 72 } else { max_w } } else if w0 > max_w { max_w } else { w0 }
+    let body_h: u64 = if lines.len() > 10 { 10 } else if lines.is_empty() { 1 } else { lines.len() }
+    let h = body_h + 2
+    if h >= rows {
+        return
+    }
+    let x0: u64 = if cur_col + w < cols { cur_col } else if cols > w { cols - w } else { 0 }
+    let y0: u64 = if cur_row + 1 + h < rows {
+        cur_row + 1
+    } else if cur_row >= h {
+        cur_row - h
+    } else {
+        0
+    }
+    let area = ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), w.to_u16(), h.to_u16())
+    terminal.clear_rect(mut g, area, palette.popup_bg)
+    draw_box_border(mut g, x0, y0, w, h, palette.syn_function)
+    let _ = terminal.put_str_clipped(mut g, x0 + 2, y0, if w > 4 { w - 4 } else { 0 }, " Hover ", palette.syn_function)
+
+    let inner_w = if w > 4 { w - 4 } else { 1 }
+    let i: u64 = 0
+    while i < body_h && i < lines.len() {
+        let _ = terminal.put_str_clipped(mut g, x0 + 2, y0 + 1 + i, inner_w, lines[i], palette.popup_bg)
+        i += 1
+    }
+}
+
+priv fn render_completion_menu(mut g: terminal.Grid, menu: CompletionMenu, cur_col: u64, cur_row: u64, palette: Palette) {
+    let cols = g.cols
+    let rows = g.rows
+    if cols < 16 || rows < 6 || menu.items.is_empty() {
+        return
+    }
+    let max_vis: u64 = if menu.items.len() > 8 { 8 } else { menu.items.len() }
+    let h = max_vis + 2
+    let w: u64 = if cols > 48 { 44 } else { cols - 4 }
+    let x0: u64 = if cur_col + w < cols { cur_col } else if cols > w { cols - w } else { 0 }
+    let y0: u64 = if cur_row + 1 + h < rows {
+        cur_row + 1
+    } else if cur_row >= h {
+        cur_row - h
+    } else {
+        0
+    }
+    let area = ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), w.to_u16(), h.to_u16())
+    terminal.clear_rect(mut g, area, palette.popup_bg)
+    draw_box_border(mut g, x0, y0, w, h, palette.syn_keyword)
+
+    let scroll: u64 = if menu.selected >= max_vis { menu.selected + 1 - max_vis } else { 0 }
+    let row_i: u64 = 0
+    while row_i < max_vis {
+        let idx = scroll + row_i
+        if idx >= menu.items.len() {
+            break
+        }
+        let item = menu.items[idx]
+        let is_sel = idx == menu.selected
+        let st = if is_sel { palette.selection } else { palette.popup_bg }
+        let ry = y0 + 1 + row_i
+        let row_area = ui.tokens.Area.new((x0 + 1).to_u16(), ry.to_u16(), (w - 2).to_u16(), 1)
+        terminal.clear_rect(mut g, row_area, st)
+        let text = if item.detail.is_empty() {
+            " ${item.label}"
+        } else {
+            " ${item.label}  ${item.detail}"
+        }
+        let _ = terminal.put_str_clipped(mut g, x0 + 1, ry, w - 2, text, st)
+        row_i += 1
+    }
+}
+
 priv fn render_pane(
     mut g: terminal.Grid,
     ed: bvim.core.Editor,
     buf_idx: u64,
     buf_id_raw: u64,
     gutters: Map<u64, bvim.git_gutter.Gutter>,
+    lsp_ui: LspUiState,
     win_cursor: u64,
     win_top: u64,
     rect: bvim.core.PaneRect,
@@ -279,7 +418,6 @@ priv fn render_pane(
     }
     let visible_marks = ed.buffers[buf_idx].buf.marks.marks_in_range(vis_start_byte, vis_end_byte)
 
-    // Warm up syntax lexer from a bounded lookback window so multiline strings/comments stay accurate.
     let lexer = bvim.highlight.lexer_for_path(ed.buffers[buf_idx].path)
     let syn_spans: Vec<syntax.Span> = []
     let warmup_start: u64 = if win_top > 32 { win_top - 32 } else { 0 }
@@ -300,7 +438,7 @@ priv fn render_pane(
             continue
         }
 
-        // Gutter line number + git diff sign column
+        // Gutter line number + diagnostic / git diff sign column
         if g_width > 0 && text_x > rect.x {
             let num_val: u64 = if ed.options.relativenumber && line_idx != cur_pos.line {
                 if line_idx > cur_pos.line { line_idx - cur_pos.line } else { cur_pos.line - line_idx }
@@ -310,7 +448,13 @@ priv fn render_pane(
             let num_style = if is_active && line_idx == cur_pos.line { palette.gutter_active } else { palette.gutter }
             let label = right_pad_num(num_val, g_width - 1)
             let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, g_width, label, num_style)
-            if gutters.get_view(buf_id_raw) is .Some(gg) {
+            if lsp_ui.line_diagnostic(buf_id_raw, line_idx) is .Some(diag) {
+                if diag.severity == .Error {
+                    let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, 1, "E", palette.gutter_diag_err)
+                } else {
+                    let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, 1, "W", palette.gutter_diag_warn)
+                }
+            } else if gutters.get_view(buf_id_raw) is .Some(gg) {
                 match gg.sign_at(line_idx) {
                     .Added => {
                         let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, 1, "+", palette.syn_addition)
@@ -326,7 +470,7 @@ priv fn render_pane(
             }
         }
 
-        // Line text with syntax highlighting + selection / search overlays
+        // Line text with syntax highlighting + diagnostic undercurl + selection / search overlays
         let line_start = ed.buffers[buf_idx].buf.rope.line_to_byte(line_idx)
         let line_text = ed.buffers[buf_idx].buf.rope.line_str(line_idx)
         bvim.highlight.lex_line_into(mut lexer, line_text, mut syn_spans)
@@ -339,14 +483,20 @@ priv fn render_pane(
                 .Some(vr) => abs_byte >= vr.start && abs_byte < vr.end,
                 .None => false,
             }
-            let in_search = !in_sel && byte_in_ranges(abs_byte, visible_marks)
+            let in_search = !in_sel && byte_in_search(abs_byte, visible_marks)
             let st = if in_sel {
                 palette.selection
             } else if in_search {
                 palette.search
             } else {
-                let tone = bvim.highlight.tone_at_byte(syn_spans, i)
-                style_for_syntax_tone(tone, palette)
+                match diag_mark_at(abs_byte, visible_marks) {
+                    .Some(.DiagnosticError) => palette.diag_error,
+                    .Some(.DiagnosticWarn) => palette.diag_warn,
+                    _ => {
+                        let tone = bvim.highlight.tone_at_byte(syn_spans, i)
+                        style_for_syntax_tone(tone, palette)
+                    },
+                }
             }
 
             if d.c == 9 {
@@ -389,7 +539,8 @@ priv fn render_pane(
             },
             .None => "",
         }
-        let file_info = " ${ed.buffers[buf_idx].display_name()}$dirty_flag$branch_tag"
+        let lsp_tag = if is_active && !lsp_ui.server_label.is_empty() { " ${lsp_ui.server_label}" } else { "" }
+        let file_info = " ${ed.buffers[buf_idx].display_name()}$dirty_flag$branch_tag$lsp_tag"
         let rem_w = if rect.x + rect.w > x { rect.x + rect.w - x } else { 0 }
         let x_after_file = terminal.put_str_clipped(mut g, x, status_y, rem_w, file_info, bar_style)
 

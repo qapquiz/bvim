@@ -9,6 +9,7 @@ A Neovim-inspired modal text editor written in **Blood (`v0.0.23`)**, built on a
 - **`pkg/picker` (`bvim.picker`, `caps: [.Env, .Fs]`):** Built-in fuzzy file finder (`pkg/walk` honoring `.gitignore` + `pkg/fuzzy`), buffer switcher, and live regex grep picker.
 - **`pkg/highlight` (`bvim.highlight`, `caps: []`):** 13-language syntax highlighting built on Blood's zero-allocation `pkg/syntax` line lexer (Blood, Rust, C/C++, Python, TS/JS, JSON, YAML/TOML, SQL, Shell, Diff, Swift, Kotlin).
 - **`pkg/git_gutter` (`bvim.git_gutter`, `caps: [.Env, .Fs]`):** Pure-Blood read-only Git branch detection and live per-line diff gutter signs (`+`, `~`, `_`) via `pkg/git` + `pkg/diff` with zero shell-outs.
+- **`pkg/lsp` (`bvim.lsp`, `caps: [.Process, .Fs, .Env]`):** Async Language Server Protocol client on `pkg/jsonrpc` + `std.sys.PipeChild` (auto-starts `blood lsp` for `.blood` files, diagnostics with undercurl + gutter signs, hover popup, go-to-definition, and insert completion).
 - **`app` (`bvim`, `bvim.main`):** Terminal shell using `pkg/terminal` (raw mode, alternate screen, Kitty/VT input decoding, bracketed paste, multi-pane diff rendering, floating picker overlay, mode cursor shapes) and `std.sys.Fs` file I/O.
 
 ## Build & Run
@@ -20,7 +21,7 @@ blood build bvim.main -o ./bvim
 ./bvim path/to/file.blood [more_files...]
 ```
 
-## Implemented Keys (Phases 0–4)
+## Implemented Keys (Phases 0–5)
 
 - **Modes:** `i`, `a`, `I`, `A`, `o`, `O`, `v`, `V`, `:`, `/`, `?`, `<Esc>`
 - **Motions (with counts):** `h/j/k/l`, arrows, `w/b/e`, `0/^/$`, `gg/G`, `f/F/t/T`, `;`/`,`, `{`/`}`, `%`, `<C-d>`/`<C-u>`, `PageUp`/`PageDown`
@@ -28,4 +29,5 @@ blood build bvim.main -o ./bvim
 - **Registers, Undo, Marks & Jumps:** `"{reg}`, `u`, `<C-r>`, `.`, `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>`
 - **Buffers & Splits:** `:e <file>`, `:enew`, `:bn`, `:bp`, `:b <n>`, `:bd[!]`, `:ls`, `:vsplit [file]`, `:split [file]`, `<C-w>v/s/h/j/k/l/w/q/=`
 - **Fuzzy Picker:** `<C-p>` / `<Space>f` / `:Files`, `<Space>b` / `:Buffers`, `<Space>g` / `:Grep`
+- **LSP:** `K` / `:Hover` (hover popup), `gd` / `:Def` (go to definition), `<C-n>` / `<C-Space>` in Insert (completion menu), `]d` / `[d` (next/prev diagnostic)
 - **Search & Commands:** `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu|nonu|rnu|nornu`

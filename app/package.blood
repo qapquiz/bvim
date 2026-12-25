@@ -4,14 +4,15 @@ Package {
     version: "0.1.0"
     entry: "bvim.main"
     ffi: Ffi {}
-    caps: [.Env, .Fs, .Stdio, .Clock]
-    test_caps: [.Env, .Fs, .Stdio, .Clock]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Process]
+    test_caps: [.Env, .Fs, .Stdio, .Clock, .Process]
     deps: [
         Dep { name: "bvim.text" }
         Dep { name: "bvim.core" }
         Dep { name: "bvim.picker", caps: [.Env, .Fs], allow_ffi: true }
         Dep { name: "bvim.highlight" }
         Dep { name: "bvim.git_gutter", caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "bvim.lsp", caps: [.Process, .Fs, .Env] }
         Dep { name: "syntax", source: .Blood }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }

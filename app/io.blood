@@ -81,6 +81,11 @@ pub fn execute_io_request(mut ed: bvim.core.Editor, req: bvim.core.IoRequest) ->
             }
         },
         .OpenPicker { .. } => false,
+        .LspHover => false,
+        .LspDefinition => false,
+        .LspCompletion => false,
+        .LspNextDiag => false,
+        .LspPrevDiag => false,
     }
 }
 

@@ -27,6 +27,11 @@ pub struct Palette {
     pub syn_property: terminal.Style,
     pub syn_addition: terminal.Style,
     pub syn_deletion: terminal.Style,
+    pub diag_error: terminal.Style,
+    pub diag_warn: terminal.Style,
+    pub gutter_diag_err: terminal.Style,
+    pub gutter_diag_warn: terminal.Style,
+    pub popup_bg: terminal.Style,
 }
 
 pub fn dark_palette() -> Palette {
@@ -34,6 +39,7 @@ pub fn dark_palette() -> Palette {
     let fg = terminal.Color.Rgb { r: 205, g: 214, b: 244 }
     let muted = terminal.Color.Rgb { r: 108, g: 112, b: 134 }
     let bar_bg = terminal.Color.Rgb { r: 49, g: 50, b: 68 }
+    let popup = terminal.Color.Rgb { r: 30, g: 30, b: 46 }
     let bar_fg = terminal.Color.Rgb { r: 205, g: 214, b: 244 }
     let dark_ink = terminal.Color.Rgb { r: 17, g: 17, b: 27 }
     let blue = terminal.Color.Rgb { r: 137, g: 180, b: 250 }
@@ -73,6 +79,11 @@ pub fn dark_palette() -> Palette {
         syn_property: terminal.style_fg_bg(teal, bg),
         syn_addition: terminal.style_fg_bg(green, bg),
         syn_deletion: terminal.style_fg_bg(red, bg),
+        diag_error: terminal.style_full(red, bg, terminal.ATTR_UNDERCURL),
+        diag_warn: terminal.style_full(yellow, bg, terminal.ATTR_UNDERCURL),
+        gutter_diag_err: terminal.style_full(red, bg, terminal.ATTR_BOLD),
+        gutter_diag_warn: terminal.style_full(yellow, bg, terminal.ATTR_BOLD),
+        popup_bg: terminal.style_fg_bg(fg, popup),
     }
 }
 

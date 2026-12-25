@@ -187,3 +187,16 @@ test "split windows support independent cursors navigation and closing" {
     let _ = ed.feed_keys("<C-w>q")
     assert ed.window_count() == 1
 }
+
+test "LSP keybindings emit hover definition completion and diagnostic requests" {
+    let ed = Editor.from_str("fn hello() {\n    pri\n}", .Some("demo.blood"))
+    assert ed.feed_keys("K") == .LspHover
+    assert ed.feed_keys("gd") == .LspDefinition
+    assert ed.feed_keys("]d") == .LspNextDiag
+    assert ed.feed_keys("[d") == .LspPrevDiag
+
+    let req = ed.feed_keys("jA<C-n>")
+    assert req == .LspCompletion
+    ed.apply_completion("println")
+    assert ed.text() == "fn hello() {\n    println\n}"
+}

@@ -142,3 +142,44 @@ test "render_editor_with_git draws diff signs and branch status" {
     assert grid_row_text(g, 2).starts_with("+")
     assert grid_row_text(g, 4).contains("[main]")
 }
+
+test "render_editor_full renders LSP diagnostics undercurl hover card and completion menu" {
+    let ed = bvim.core.Editor.from_str("let bad = unknown_fn()\n", .Some("demo.blood"))
+    ed.set_viewport(8, 60)
+    let bid = ed.active_buf_id().id
+    let diag = bvim.lsp.Diagnostic {
+        range: bvim.lsp.Range {
+            start: bvim.lsp.Position { line: 0, character: 10 },
+            end: bvim.lsp.Position { line: 0, character: 20 },
+        },
+        severity: .Error,
+        message: "unbound name `unknown_fn`",
+    }
+    let diags: Vec<bvim.lsp.Diagnostic> = [move diag]
+    sync_diagnostic_extmarks(mut ed, 0, diags)
+
+    let lsp_ui = LspUiState.new()
+    lsp_ui.server_label = "LSP:blood"
+    lsp_ui.diagnostics.insert(bid, move diags)
+    lsp_ui.hover = .Some(HoverPopup { text: "fn demo() -> u64" })
+
+    let palette = dark_palette()
+    let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
+    let g = terminal.new_grid(60, 10)
+    render_editor_full(mut g, ed, gutters, lsp_ui, palette)
+
+    // Gutter shows E, undercurl applied on `unknown_fn`, message line shows diagnostic, hover box visible
+    assert grid_row_text(g, 0).starts_with("E")
+    assert terminal.cell_style(g, 15, 0) == palette.diag_error
+    assert grid_row_text(g, 8).contains("LSP:blood")
+    assert grid_row_text(g, 9).contains("E: unbound name")
+
+    let dump = std.bytes.Bytes.new()
+    for r in 0u64..10u64 {
+        dump.push_str(grid_row_text(g, r))
+        dump.push_byte(10)
+    }
+    let all = dump.to_str() ?? ""
+    assert all.contains("Hover")
+    assert all.contains("fn demo() -> u64")
+}

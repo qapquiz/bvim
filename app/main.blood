@@ -1,7 +1,8 @@
 namespace bvim
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let cwd = std.sys.Env.var("PWD") ?? "."
         let args = std.os.args()
         let ed = bvim.core.Editor.new()
         let arg_i: u64 = 0
@@ -31,13 +32,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         let running: bool = true
         let picker: Option<bvim.picker.State> = .None
         let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
+        let lsp_ui = LspUiState.new()
+        let lsp_client: Option<bvim.lsp.Client> = .None
+        let lsp_revs = Map.new<u64, u64>()
         let last_shape = cursor_shape_for_mode(ed.mode)
         let _ = host.set_cursor_shape(last_shape)
 
         let text_rows: u64 = if rows > 2 { rows.to_u64() - 2 } else { 1 }
         ed.set_viewport(text_rows, cols.to_u64())
 
+        // Auto-start LSP server for initial file if supported.
+        lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cwd)
+
         while running {
+            sync_git_gutters(ed, mut gutters)
+            lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cwd)
+            let (next_client, lsp_changed) = pump_lsp(mut ed, move lsp_client, mut lsp_ui, mut lsp_revs, cwd)
+            lsp_client = move next_client
+            if lsp_changed {
+                rev += 1
+                scr.dirty = true
+            }
+
             let cur_shape = if picker is .Some(_) {
                 terminal.CursorShape.Bar
             } else {
@@ -47,8 +63,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                 let _ = host.set_cursor_shape(cur_shape)
                 last_shape = cur_shape
             }
-            sync_git_gutters(ed, mut gutters)
-            render_editor_with_git(mut scr.grid, ed, gutters, palette)
+            render_editor_full(mut scr.grid, ed, gutters, lsp_ui, palette)
             if picker is .Some(pst) {
                 render_picker_overlay(mut scr.grid, pst, palette)
             }
@@ -56,7 +71,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
             if !host.show(mut scr, bytes) {
                 break
             }
-            let deadline = scr.wait_deadline(0)
+            let now_before = host.now()
+            let poll_due: u64 = if lsp_client is .Some(_) { now_before + 50_000_000 } else { 0 }
+            let deadline = scr.wait_deadline(poll_due)
             let n = host.read(deadline, mut read_buf.items.slice_mut(0, 4096))
             if n < 0 && n != terminal.HOST_READ_SHORT_BUF {
                 break
@@ -76,13 +93,45 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                         if translate_terminal_key(code, mods) is .Some(ke) {
                             rev += 1
                             scr.dirty = true
+                            // Dismiss transient hover popup on any keypress.
+                            if lsp_ui.hover is .Some(_) {
+                                lsp_ui.hover = .None
+                                if ke.code == .Escape {
+                                    continue
+                                }
+                            }
                             if picker is .Some(_) {
                                 picker = handle_picker_key(mut ed, move picker, ke)
+                            } else if lsp_ui.completion is .Some(_) {
+                                lsp_ui.completion = handle_completion_key(mut ed, move lsp_ui.completion, ke)
                             } else {
                                 let req = ed.handle_key(ke)
                                 match req {
                                     .OpenPicker { kind: pk } => {
                                         picker = .Some(open_picker_by_kind(ed, pk))
+                                    },
+                                    .LspHover => {
+                                        lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 0)
+                                    },
+                                    .LspDefinition => {
+                                        lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 1)
+                                    },
+                                    .LspCompletion => {
+                                        lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
+                                    },
+                                    .LspNextDiag => {
+                                        jump_diagnostic(mut ed, lsp_ui, true)
+                                    },
+                                    .LspPrevDiag => {
+                                        jump_diagnostic(mut ed, lsp_ui, false)
+                                    },
+                                    .Write { path, quit_after } => {
+                                        let should_quit = execute_io_request(mut ed, .Write { path: path.clone(), quit_after })
+                                        lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
+                                        if should_quit {
+                                            running = false
+                                            break
+                                        }
                                     },
                                     _ => {
                                         if execute_io_request(mut ed, req) {
@@ -117,10 +166,204 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
             }
         }
 
+        match move lsp_client {
+            .Some(client) => client.shutdown(),
+            .None => {},
+        }
         let _ = host.set_cursor_shape(.Default)
         let _ = host.close()
         0
     }
+}
+
+priv fn maybe_start_lsp(
+    ed: bvim.core.Editor,
+    move existing: Option<bvim.lsp.Client>,
+    mut lsp_ui: LspUiState,
+    cwd: str,
+) -> Option<bvim.lsp.Client> needs { std.sys.Process } {
+    match move existing {
+        .Some(c) => return .Some(move c),
+        .None => {},
+    }
+    let lang = bvim.highlight.language_for_path(ed.buffers[ed.active_buf].path)
+    if bvim.lsp.server_for_language(lang) is .Some((prog, args)) {
+        let spawned = try bvim.lsp.Client.spawn(prog, args, cwd, lang)
+        match move spawned {
+            .Ok(client) => {
+                lsp_ui.server_label = "LSP:$lang"
+                return .Some(move client)
+            },
+            .Err(_) => {},
+        }
+    }
+    .None
+}
+
+priv fn pump_lsp(
+    mut ed: bvim.core.Editor,
+    move client_opt: Option<bvim.lsp.Client>,
+    mut lsp_ui: LspUiState,
+    mut synced_revs: Map<u64, u64>,
+    cwd: str,
+) -> (Option<bvim.lsp.Client>, bool) needs { std.sys.Process, std.sys.Fs } {
+    let .Some(client) = client_opt else {
+        return (.None, false)
+    }
+    let changed: bool = false
+
+    // Once initialized, sync open and modified buffers for this server's language.
+    if client.session.initialized {
+        let i: u64 = 0
+        while i < ed.buffers.len() {
+            let lang = bvim.highlight.language_for_path(ed.buffers[i].path)
+            if lang == client.language_id {
+                if ed.buffers[i].path is .Some(rel_p) {
+                    let abs_p = resolve_abs_path(cwd, rel_p)
+                    let bid = ed.buffers[i].id.id
+                    let rev = ed.buffers[i].buf.rev
+                    let prev_rev = synced_revs.lookup(bid)
+                    if prev_rev is .None {
+                        client.open_document(abs_p, lang, ed.buffers[i].buf.rope.to_str())
+                        synced_revs.insert(bid, rev)
+                    } else if prev_rev != .Some(rev) {
+                        client.change_document(abs_p, ed.buffers[i].buf.rope.to_str())
+                        synced_revs.insert(bid, rev)
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    let events = client.poll_events(0)
+    events.reverse()
+    while (try events.pop()).ok() is .Some(ev) {
+        changed = true
+        match move ev {
+            .Initialized => {
+                ed.set_message("LSP (${client.language_id}) ready", false)
+            },
+            .Diagnostics { uri, items } => {
+                if bvim.lsp.uri_to_path(uri) is .Some(diag_path) {
+                    let norm_diag = std.path.normalize(diag_path)
+                    let bi: u64 = 0
+                    while bi < ed.buffers.len() {
+                        if ed.buffers[bi].path is .Some(bp) {
+                            if resolve_abs_path(cwd, bp) == norm_diag {
+                                let bid = ed.buffers[bi].id.id
+                                sync_diagnostic_extmarks(mut ed, bi, items)
+                                lsp_ui.diagnostics.insert(bid, move items)
+                                break
+                            }
+                        }
+                        bi += 1
+                    }
+                }
+            },
+            .Hover { text } => {
+                if text.is_empty() {
+                    ed.set_message("No hover information", false)
+                } else {
+                    lsp_ui.hover = .Some(HoverPopup { text })
+                }
+            },
+            .Definition { locations } => {
+                if !locations.is_empty() {
+                    let loc = locations[0].clone()
+                    if bvim.lsp.uri_to_path(loc.uri) is .Some(target_path) {
+                        open_file_into(mut ed, target_path)
+                        ed.goto_position(loc.range.start.line, loc.range.start.character)
+                    }
+                } else {
+                    ed.set_message("Definition not found", false)
+                }
+            },
+            .Completion { items } => {
+                if !items.is_empty() {
+                    lsp_ui.completion = .Some(CompletionMenu { items: move items, selected: 0 })
+                }
+            },
+            .Error { text } => {
+                ed.set_message("LSP: $text", true)
+            },
+            _ => {},
+        }
+    }
+
+    if client.alive {
+        (.Some(move client), changed)
+    } else {
+        lsp_ui.server_label = ""
+        client.shutdown()
+        (.None, changed)
+    }
+}
+
+priv fn send_lsp_cursor_request(
+    ed: bvim.core.Editor,
+    move client_opt: Option<bvim.lsp.Client>,
+    cwd: str,
+    kind: u8,
+) -> Option<bvim.lsp.Client> needs { std.sys.Process } {
+    let .Some(client) = client_opt else {
+        return .None
+    }
+    if client.session.initialized {
+        if ed.buffers[ed.active_buf].path is .Some(p) {
+            let abs_p = resolve_abs_path(cwd, p)
+            let cur = ed.cursor_position()
+            let pos = bvim.lsp.Position { line: cur.line, character: cur.utf16_col }
+            if kind == 0 {
+                client.request_hover(abs_p, pos)
+            } else if kind == 1 {
+                client.request_definition(abs_p, pos)
+            } else {
+                client.request_completion(abs_p, pos)
+            }
+        }
+    }
+    .Some(move client)
+}
+
+priv fn notify_lsp_saved(move client_opt: Option<bvim.lsp.Client>, abs_path: str) -> Option<bvim.lsp.Client> needs { std.sys.Process } {
+    let .Some(client) = client_opt else {
+        return .None
+    }
+    if client.session.initialized {
+        client.save_document(abs_path)
+    }
+    .Some(move client)
+}
+
+priv fn handle_completion_key(
+    mut ed: bvim.core.Editor,
+    move menu_opt: Option<CompletionMenu>,
+    key: bvim.core.KeyEvent,
+) -> Option<CompletionMenu> {
+    let .Some(menu) = menu_opt else {
+        return .None
+    }
+    if key.code == .Escape {
+        return .None
+    }
+    if key.code == .Down || (key.ctrl && key.code == .Char { ch: 110 }) {
+        menu.move_down()
+        return .Some(move menu)
+    }
+    if key.code == .Up || (key.ctrl && key.code == .Char { ch: 112 }) {
+        menu.move_up()
+        return .Some(move menu)
+    }
+    if key.code == .Enter || key.code == .Tab {
+        if menu.selected_item() is .Some(item) {
+            ed.apply_completion(item.insert_text)
+        }
+        return .None
+    }
+    // Any other key closes completion and forwards to normal editor input.
+    let _ = ed.handle_key(key)
+    .None
 }
 
 priv fn sync_git_gutters(ed: bvim.core.Editor, mut gutters: Map<u64, bvim.git_gutter.Gutter>) needs { std.sys.Fs } {

@@ -1,0 +1,146 @@
+namespace bvim
+
+/// Hover popup card anchored near the cursor.
+pub struct HoverPopup {
+    pub text: str,
+}
+
+/// Insert-mode LSP completion popup state.
+pub struct CompletionMenu {
+    pub items: Vec<bvim.lsp.CompletionItem>,
+    pub selected: u64,
+}
+
+pub fn CompletionMenu.move_down(mut m: CompletionMenu) {
+    if !m.items.is_empty() && m.selected + 1 < m.items.len() {
+        m.selected += 1
+    }
+}
+
+pub fn CompletionMenu.move_up(mut m: CompletionMenu) {
+    if m.selected > 0 {
+        m.selected -= 1
+    }
+}
+
+pub fn CompletionMenu.selected_item(m: CompletionMenu) -> Option<bvim.lsp.CompletionItem> {
+    if m.selected < m.items.len() {
+        .Some(m.items[m.selected].clone())
+    } else {
+        .None
+    }
+}
+
+/// UI-side LSP state (diagnostics per buffer, hover popup, completion menu, status label).
+pub struct LspUiState {
+    pub hover: Option<HoverPopup>,
+    pub completion: Option<CompletionMenu>,
+    pub diagnostics: Map<u64, Vec<bvim.lsp.Diagnostic>>,
+    pub server_label: str,
+}
+
+pub fn LspUiState.new() -> LspUiState {
+    LspUiState {
+        hover: .None,
+        completion: .None,
+        diagnostics: Map.new<u64, Vec<bvim.lsp.Diagnostic>>(),
+        server_label: "",
+    }
+}
+
+pub fn LspUiState.diagnostics_for_buf(ui: LspUiState, buf_id_raw: u64) -> Vec<bvim.lsp.Diagnostic> {
+    ui.diagnostics.lookup(buf_id_raw) ?? []
+}
+
+/// Return the highest-severity diagnostic on `line` for `buf_id_raw`, if any.
+pub fn LspUiState.line_diagnostic(ui: LspUiState, buf_id_raw: u64, line: u64) -> Option<bvim.lsp.Diagnostic> {
+    let list = ui.diagnostics.lookup(buf_id_raw) ?? []
+    let best: Option<bvim.lsp.Diagnostic> = .None
+    for d in list {
+        if d.range.start.line == line {
+            match best {
+                .None => {
+                    best = .Some(d.clone())
+                },
+                .Some(prev) => {
+                    if d.severity == .Error && prev.severity != .Error {
+                        best = .Some(d.clone())
+                    }
+                },
+            }
+        }
+    }
+    best
+}
+
+/// Resolve `path` into a normalized absolute path using `cwd`.
+pub fn resolve_abs_path(cwd: str, path: str) -> str {
+    if path.starts_with("/") {
+        std.path.normalize(path)
+    } else {
+        std.path.normalize(std.path.join(cwd, path))
+    }
+}
+
+/// Sync LSP diagnostics into `bvim.text.ExtmarkStore` (`DIAG_MARK_NS`) for rendering undercurls.
+pub fn sync_diagnostic_extmarks(mut ed: bvim.core.Editor, buf_idx: u64, diags: Vec<bvim.lsp.Diagnostic>) {
+    if buf_idx >= ed.buffers.len() {
+        return
+    }
+    ed.buffers[buf_idx].buf.marks.clear_namespace(bvim.core.DIAG_MARK_NS)
+    for d in diags {
+        let start = ed.buffers[buf_idx].buf.rope.line_utf16_to_byte(d.range.start.line, d.range.start.character)
+        let end0 = ed.buffers[buf_idx].buf.rope.line_utf16_to_byte(d.range.end.line, d.range.end.character)
+        let end = if end0 > start {
+            end0
+        } else if start < ed.buffers[buf_idx].buf.rope.byte_len() {
+            ed.buffers[buf_idx].buf.rope.next_char_boundary(start)
+        } else {
+            start
+        }
+        let kind: bvim.text.MarkKind = match d.severity {
+            .Error => .DiagnosticError,
+            _ => .DiagnosticWarn,
+        }
+        let _ = ed.buffers[buf_idx].buf.marks.add(bvim.core.DIAG_MARK_NS, start, end, kind, true)
+    }
+}
+
+/// Jump to the next or previous diagnostic in the active buffer and show its message.
+pub fn jump_diagnostic(mut ed: bvim.core.Editor, ui: LspUiState, forward: bool) {
+    let diags = ui.diagnostics_for_buf(ed.active_buf_id().id)
+    if diags.is_empty() {
+        ed.set_message("No diagnostics", false)
+        return
+    }
+    let pos = ed.cursor_position()
+    let target: Option<bvim.lsp.Diagnostic> = .None
+    if forward {
+        for d in diags {
+            if d.range.start.line > pos.line || (d.range.start.line == pos.line && d.range.start.character > pos.utf16_col) {
+                target = .Some(d.clone())
+                break
+            }
+        }
+        if target is .None {
+            target = .Some(diags[0].clone())
+        }
+    } else {
+        let i = diags.len()
+        while i > 0 {
+            i -= 1
+            let d = diags[i]
+            if d.range.start.line < pos.line || (d.range.start.line == pos.line && d.range.start.character < pos.utf16_col) {
+                target = .Some(d.clone())
+                break
+            }
+        }
+        if target is .None {
+            target = .Some(diags[diags.len() - 1].clone())
+        }
+    }
+    if target is .Some(d) {
+        ed.goto_position(d.range.start.line, d.range.start.character)
+        ed.set_message(d.message, d.severity == .Error)
+    }
+}
