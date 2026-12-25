@@ -1002,9 +1002,26 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         return .None
     }
     if ch == 119 {
-        // w
-        let dest = move_word_forward(ed.buffers[ed.active_buf].buf.rope, ed.cursor, effective_count(ed))
+        // w (in Vim, `cw` on non-whitespace acts like `ce`, and `dw` stays on the current line)
+        let cnt = effective_count(ed)
         push_edit_recording(mut ed, key)
+        if ed.pending_op is .Some(op) {
+            let cur_line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+            let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(cur_line)
+            if op == .Change {
+                if ed.buffers[ed.active_buf].buf.rope.char_at_byte(ed.cursor) is .Some(c0) && !is_whitespace_scalar(c0) {
+                    let e_dest = move_word_end(ed.buffers[ed.active_buf].buf.rope, ed.cursor, cnt)
+                    let clamped = if e_dest >= line_end && line_end > 0 { ed.buffers[ed.active_buf].buf.rope.prev_char_boundary(line_end) } else { e_dest }
+                    apply_motion(mut ed, clamped, true, false)
+                    return .None
+                }
+            }
+            let dest = move_word_forward(ed.buffers[ed.active_buf].buf.rope, ed.cursor, cnt)
+            let clamped = if dest > line_end { line_end } else { dest }
+            apply_motion(mut ed, clamped, false, false)
+            return .None
+        }
+        let dest = move_word_forward(ed.buffers[ed.active_buf].buf.rope, ed.cursor, cnt)
         apply_motion(mut ed, dest, false, false)
         return .None
     }

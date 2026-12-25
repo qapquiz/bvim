@@ -31,6 +31,11 @@ test "operators text objects insert undo redo and dot repeat" {
     assert ed.buffers[ed.active_buf].buf.rope.to_str() == "let a = \"old\"\nlet b = \"stale\""
     let _ = ed.feed_keys("<C-r>")
     assert ed.buffers[ed.active_buf].buf.rope.to_str() == "let a = \"new\"\nlet b = \"stale\""
+
+    // `cw` on last word of line preserves trailing newline (matching Vim)
+    let ed2 = Editor.from_str("let x = OLD\nnext", .None)
+    let _ = ed2.feed_keys("fOcwNEW<Esc>")
+    assert ed2.text() == "let x = NEW\nnext"
 }
 
 test "linewise delete yank paste and indent" {
