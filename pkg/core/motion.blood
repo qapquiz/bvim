@@ -1,0 +1,549 @@
+namespace bvim.core
+
+/// Byte range in a buffer, optionally linewise (covering whole lines).
+@derive(std.Eq, std.Show, Copy)
+pub struct Range {
+    pub start: u64,
+    pub end: u64,
+    pub linewise: bool,
+}
+
+pub fn is_word_scalar(c: u32) -> bool {
+    (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c >= 128
+}
+
+pub fn is_blank_scalar(c: u32) -> bool {
+    c == 32 || c == 9
+}
+
+pub fn is_whitespace_scalar(c: u32) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+/// 0 = whitespace, 1 = word, 2 = punctuation
+priv fn char_class(c: u32) -> u8 {
+    if is_whitespace_scalar(c) {
+        0
+    } else if is_word_scalar(c) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Clamp cursor byte offset to a valid Normal-mode position on its line
+/// (cannot sit on `\n` or past the last character of a non-empty line).
+pub fn clamp_normal_cursor(rope: bvim.text.Rope, byte_pos: u64) -> u64 {
+    let pos = rope.floor_char_boundary(byte_pos)
+    let line = rope.byte_to_line(pos)
+    let start = rope.line_to_byte(line)
+    let end = rope.line_end_byte(line)
+    if start == end {
+        return start
+    }
+    if pos >= end {
+        return rope.prev_char_boundary(end)
+    }
+    pos
+}
+
+/// Clamp cursor byte offset for Insert mode (allowed at `line_end_byte`).
+pub fn clamp_insert_cursor(rope: bvim.text.Rope, byte_pos: u64) -> u64 {
+    let pos = rope.floor_char_boundary(byte_pos)
+    if pos > rope.byte_len() { rope.byte_len() } else { pos }
+}
+
+pub fn move_left(rope: bvim.text.Rope, cursor: u64, count: u64) -> u64 {
+    let line = rope.byte_to_line(cursor)
+    let line_start = rope.line_to_byte(line)
+    let cur = cursor
+    let i: u64 = 0
+    while i < count && cur > line_start {
+        cur = rope.prev_char_boundary(cur)
+        i += 1
+    }
+    cur
+}
+
+pub fn move_right(rope: bvim.text.Rope, cursor: u64, count: u64, allow_eol: bool) -> u64 {
+    let line = rope.byte_to_line(cursor)
+    let line_end = rope.line_end_byte(line)
+    let limit = if allow_eol || line_end == rope.line_to_byte(line) {
+        line_end
+    } else {
+        rope.prev_char_boundary(line_end)
+    }
+    let cur = cursor
+    let i: u64 = 0
+    while i < count && cur < limit {
+        let next = rope.next_char_boundary(cur)
+        if next > limit {
+            break
+        }
+        cur = next
+        i += 1
+    }
+    cur
+}
+
+priv fn move_vertical(rope: bvim.text.Rope, cursor: u64, delta_down: bool, count: u64, desired_col: u64, allow_eol: bool) -> u64 {
+    let lc = rope.line_count()
+    let line = rope.byte_to_line(cursor)
+    let target_line: u64 = if delta_down {
+        let next = line + count
+        if next >= lc { lc - 1 } else { next }
+    } else {
+        if count >= line { 0 } else { line - count }
+    }
+    let b = rope.line_char_to_byte(target_line, desired_col)
+    if allow_eol {
+        b
+    } else {
+        clamp_normal_cursor(rope, b)
+    }
+}
+
+pub fn line_first_non_blank(rope: bvim.text.Rope, line: u64) -> u64 {
+    let start = rope.line_to_byte(line)
+    let end = rope.line_end_byte(line)
+    let p = start
+    while p < end {
+        if rope.char_at_byte(p) is .Some(c) && is_blank_scalar(c) {
+            p = rope.next_char_boundary(p)
+        } else {
+            break
+        }
+    }
+    if p == end && end > start {
+        rope.prev_char_boundary(end)
+    } else {
+        p
+    }
+}
+
+/// Vim `w` motion: start of next word.
+pub fn move_word_forward(rope: bvim.text.Rope, cursor: u64, count: u64) -> u64 {
+    let total = rope.byte_len()
+    let cur = rope.floor_char_boundary(cursor)
+    let step: u64 = 0
+    while step < count && cur < total {
+        let .Some(c0) = rope.char_at_byte(cur) else { break }
+        let cls = char_class(c0)
+        if cls != 0 {
+            while cur < total {
+                let .Some(c) = rope.char_at_byte(cur) else { break }
+                if char_class(c) != cls {
+                    break
+                }
+                cur = rope.next_char_boundary(cur)
+            }
+        }
+        while cur < total {
+            let .Some(c) = rope.char_at_byte(cur) else { break }
+            if !is_whitespace_scalar(c) {
+                break
+            }
+            cur = rope.next_char_boundary(cur)
+        }
+        step += 1
+    }
+    cur
+}
+
+/// Vim `b` motion: start of previous word.
+pub fn move_word_backward(rope: bvim.text.Rope, cursor: u64, count: u64) -> u64 {
+    let cur = rope.floor_char_boundary(cursor)
+    let step: u64 = 0
+    while step < count && cur > 0 {
+        cur = rope.prev_char_boundary(cur)
+        while cur > 0 {
+            let .Some(c) = rope.char_at_byte(cur) else { break }
+            if !is_whitespace_scalar(c) {
+                break
+            }
+            cur = rope.prev_char_boundary(cur)
+        }
+        let .Some(c0) = rope.char_at_byte(cur) else { break }
+        let cls = char_class(c0)
+        while cur > 0 {
+            let prev = rope.prev_char_boundary(cur)
+            let .Some(pc) = rope.char_at_byte(prev) else { break }
+            if char_class(pc) != cls {
+                break
+            }
+            cur = prev
+        }
+        step += 1
+    }
+    cur
+}
+
+/// Vim `e` motion: end of current/next word (inclusive cursor byte).
+pub fn move_word_end(rope: bvim.text.Rope, cursor: u64, count: u64) -> u64 {
+    let total = rope.byte_len()
+    let cur = rope.floor_char_boundary(cursor)
+    let step: u64 = 0
+    while step < count && cur < total {
+        let next = rope.next_char_boundary(cur)
+        if next >= total {
+            break
+        }
+        cur = next
+        while cur < total {
+            let .Some(c) = rope.char_at_byte(cur) else { break }
+            if !is_whitespace_scalar(c) {
+                break
+            }
+            cur = rope.next_char_boundary(cur)
+        }
+        if cur >= total {
+            cur = rope.prev_char_boundary(total)
+            break
+        }
+        let .Some(c0) = rope.char_at_byte(cur) else { break }
+        let cls = char_class(c0)
+        loop {
+            let nxt = rope.next_char_boundary(cur)
+            if nxt >= total {
+                break
+            }
+            let .Some(nc) = rope.char_at_byte(nxt) else { break }
+            if char_class(nc) != cls {
+                break
+            }
+            cur = nxt
+        }
+        step += 1
+    }
+    cur
+}
+
+/// Inline `f`/`F`/`t`/`T` character find on current line.
+priv fn find_char_on_line(rope: bvim.text.Rope, cursor: u64, target: u32, forward: bool, till: bool, count: u64) -> Option<u64> {
+    let line = rope.byte_to_line(cursor)
+    let line_start = rope.line_to_byte(line)
+    let line_end = rope.line_end_byte(line)
+    let cur = cursor
+    let found: u64 = 0
+    let hit = cur
+
+    if forward {
+        while found < count {
+            let p = rope.next_char_boundary(cur)
+            let matched: bool = false
+            while p < line_end {
+                if rope.char_at_byte(p) is .Some(c) && c == target {
+                    hit = p
+                    cur = p
+                    found += 1
+                    matched = true
+                    break
+                }
+                p = rope.next_char_boundary(p)
+            }
+            if !matched {
+                return .None
+            }
+        }
+        if till {
+            let prev = rope.prev_char_boundary(hit)
+            .Some(prev)
+        } else {
+            .Some(hit)
+        }
+    } else {
+        while found < count {
+            if cur <= line_start {
+                return .None
+            }
+            let p = rope.prev_char_boundary(cur)
+            let matched: bool = false
+            loop {
+                if rope.char_at_byte(p) is .Some(c) && c == target {
+                    hit = p
+                    cur = p
+                    found += 1
+                    matched = true
+                    break
+                }
+                if p <= line_start {
+                    break
+                }
+                p = rope.prev_char_boundary(p)
+            }
+            if !matched {
+                return .None
+            }
+        }
+        if till {
+            .Some(rope.next_char_boundary(hit))
+        } else {
+            .Some(hit)
+        }
+    }
+}
+
+/// Vim `{` and `}` paragraph motions.
+pub fn move_paragraph(rope: bvim.text.Rope, cursor: u64, forward: bool, count: u64) -> u64 {
+    let lc = rope.line_count()
+    let line = rope.byte_to_line(cursor)
+    let step: u64 = 0
+    while step < count {
+        if forward {
+            if line + 1 >= lc {
+                return rope.line_end_byte(lc - 1)
+            }
+            line += 1
+            while line + 1 < lc && rope.line_len_bytes(line) == 0 {
+                line += 1
+            }
+            while line + 1 < lc && rope.line_len_bytes(line) > 0 {
+                line += 1
+            }
+        } else {
+            if line == 0 {
+                return 0
+            }
+            line -= 1
+            while line > 0 && rope.line_len_bytes(line) == 0 {
+                line -= 1
+            }
+            while line > 0 && rope.line_len_bytes(line) > 0 {
+                line -= 1
+            }
+        }
+        step += 1
+    }
+    rope.line_to_byte(line)
+}
+
+/// Vim `%` matching bracket motion (`()`, `[]`, `{}`).
+pub fn match_bracket(rope: bvim.text.Rope, cursor: u64) -> Option<u64> {
+    let line = rope.byte_to_line(cursor)
+    let line_end = rope.line_end_byte(line)
+    let p = cursor
+    let open: u32 = 0
+    let close: u32 = 0
+    let forward: bool = true
+
+    while p < line_end {
+        let .Some(c) = rope.char_at_byte(p) else { break }
+        if c == 40 { open = 40; close = 41; forward = true; break }
+        if c == 41 { open = 40; close = 41; forward = false; break }
+        if c == 91 { open = 91; close = 93; forward = true; break }
+        if c == 93 { open = 91; close = 93; forward = false; break }
+        if c == 123 { open = 123; close = 125; forward = true; break }
+        if c == 125 { open = 123; close = 125; forward = false; break }
+        p = rope.next_char_boundary(p)
+    }
+    if open == 0 {
+        return .None
+    }
+
+    let total = rope.byte_len()
+    let depth: u64 = 0
+    if forward {
+        let cur = p
+        while cur < total {
+            let .Some(c) = rope.char_at_byte(cur) else { break }
+            if c == open {
+                depth += 1
+            } else if c == close {
+                depth -= 1
+                if depth == 0 {
+                    return .Some(cur)
+                }
+            }
+            cur = rope.next_char_boundary(cur)
+        }
+    } else {
+        let cur = p
+        loop {
+            let .Some(c) = rope.char_at_byte(cur) else { break }
+            if c == close {
+                depth += 1
+            } else if c == open {
+                depth -= 1
+                if depth == 0 {
+                    return .Some(cur)
+                }
+            }
+            if cur == 0 {
+                break
+            }
+            cur = rope.prev_char_boundary(cur)
+        }
+    }
+    .None
+}
+
+/// Compute a Vim text object (`iw`/`aw`, `i"`/`a"`, `i(`/`a(`, `i[`/`a[`, `i{`/`a{`, `i<`/`a<`).
+pub fn compute_text_object(rope: bvim.text.Rope, cursor: u64, inner: bool, obj: u32) -> Option<Range> {
+    if obj == 119 {
+        return word_text_object(rope, cursor, inner)
+    }
+    if obj == 34 || obj == 39 || obj == 96 {
+        return quote_text_object(rope, cursor, inner, obj)
+    }
+    if obj == 40 || obj == 41 || obj == 98 {
+        return pair_text_object(rope, cursor, inner, 40, 41)
+    }
+    if obj == 91 || obj == 93 {
+        return pair_text_object(rope, cursor, inner, 91, 93)
+    }
+    if obj == 123 || obj == 125 || obj == 66 {
+        return pair_text_object(rope, cursor, inner, 123, 125)
+    }
+    if obj == 60 || obj == 62 {
+        return pair_text_object(rope, cursor, inner, 60, 62)
+    }
+    .None
+}
+
+priv fn word_text_object(rope: bvim.text.Rope, cursor: u64, inner: bool) -> Option<Range> {
+    let total = rope.byte_len()
+    if cursor >= total {
+        return .None
+    }
+    let .Some(c0) = rope.char_at_byte(cursor) else { return .None }
+    let cls = char_class(c0)
+    let start = cursor
+    while start > 0 {
+        let prev = rope.prev_char_boundary(start)
+        let .Some(pc) = rope.char_at_byte(prev) else { break }
+        if char_class(pc) != cls {
+            break
+        }
+        start = prev
+    }
+    let end = rope.next_char_boundary(cursor)
+    while end < total {
+        let .Some(nc) = rope.char_at_byte(end) else { break }
+        if char_class(nc) != cls {
+            break
+        }
+        end = rope.next_char_boundary(end)
+    }
+    if !inner && cls != 0 {
+        let trailing = end
+        while trailing < total {
+            let .Some(nc) = rope.char_at_byte(trailing) else { break }
+            if !is_blank_scalar(nc) {
+                break
+            }
+            trailing = rope.next_char_boundary(trailing)
+        }
+        if trailing > end {
+            end = trailing
+        } else {
+            while start > 0 {
+                let prev = rope.prev_char_boundary(start)
+                let .Some(pc) = rope.char_at_byte(prev) else { break }
+                if !is_blank_scalar(pc) {
+                    break
+                }
+                start = prev
+            }
+        }
+    }
+    .Some(Range { start, end, linewise: false })
+}
+
+priv fn quote_text_object(rope: bvim.text.Rope, cursor: u64, inner: bool, quote: u32) -> Option<Range> {
+    let line = rope.byte_to_line(cursor)
+    let line_start = rope.line_to_byte(line)
+    let line_end = rope.line_end_byte(line)
+    let positions: Vec<u64> = []
+    let p = line_start
+    while p < line_end {
+        if rope.char_at_byte(p) is .Some(c) && c == quote {
+            positions.push(p)
+        }
+        p = rope.next_char_boundary(p)
+    }
+    if positions.len() < 2 {
+        return .None
+    }
+    // Find pair enclosing cursor, else first pair starting at/after cursor.
+    let i: u64 = 0
+    while i + 1 < positions.len() {
+        let q0 = positions[i]
+        let q1 = positions[i + 1]
+        if (cursor >= q0 && cursor <= q1) || q0 >= cursor {
+            if inner {
+                return .Some(Range { start: rope.next_char_boundary(q0), end: q1, linewise: false })
+            } else {
+                return .Some(Range { start: q0, end: rope.next_char_boundary(q1), linewise: false })
+            }
+        }
+        i += 2
+    }
+    .None
+}
+
+priv fn pair_text_object(rope: bvim.text.Rope, cursor: u64, inner: bool, open: u32, close: u32) -> Option<Range> {
+    let total = rope.byte_len()
+    if total == 0 {
+        return .None
+    }
+    let cur = rope.floor_char_boundary(cursor)
+    if cur >= total {
+        cur = rope.prev_char_boundary(total)
+    }
+
+    // Search backward for unmatched `open` (or if cursor is right on `open`, use it).
+    let open_pos: Option<u64> = .None
+    if rope.char_at_byte(cur) is .Some(c0) && c0 == open {
+        open_pos = .Some(cur)
+    } else {
+        let p = cur
+        let depth: u64 = 0
+        if rope.char_at_byte(cur) is .Some(c_here) && c_here == close {
+            // Start inside the closing delimiter.
+            if p > 0 {
+                p = rope.prev_char_boundary(p)
+            }
+        }
+        loop {
+            let .Some(c) = rope.char_at_byte(p) else { break }
+            if c == close && p != cur {
+                depth += 1
+            } else if c == open {
+                if depth == 0 {
+                    open_pos = .Some(p)
+                    break
+                }
+                depth -= 1
+            }
+            if p == 0 {
+                break
+            }
+            p = rope.prev_char_boundary(p)
+        }
+    }
+
+    let .Some(op) = open_pos else {
+        return .None
+    }
+    let .Some(cp) = match_bracket(rope, op) else {
+        return .None
+    }
+    if inner {
+        .Some(Range { start: rope.next_char_boundary(op), end: cp, linewise: false })
+    } else {
+        .Some(Range { start: op, end: rope.next_char_boundary(cp), linewise: false })
+    }
+}
+
+/// Extract word under cursor for `*` search.
+pub fn word_under_cursor(rope: bvim.text.Rope, cursor: u64) -> str {
+    let .Some(r) = word_text_object(rope, cursor, true) else {
+        return ""
+    }
+    let s = rope.slice_to_str(r.start, r.end)
+    if s.is_empty() {
+        return ""
+    }
+    let d = std.text.decode_char(s, 0)
+    if is_word_scalar(d.c) { s } else { "" }
+}

@@ -1,0 +1,149 @@
+namespace bvim.core
+
+/// Pure editor key code decoupled from any terminal backend.
+@derive(std.Eq, std.Show, Copy)
+pub enum KeyCode {
+    Char { ch: u32 },
+    Enter,
+    Escape,
+    Backspace,
+    Delete,
+    Tab,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct KeyEvent {
+    pub code: KeyCode,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+}
+
+pub fn KeyEvent.plain(code: KeyCode) -> KeyEvent {
+    KeyEvent { code, ctrl: false, alt: false, shift: false }
+}
+
+pub fn KeyEvent.ch(ch: u32) -> KeyEvent {
+    KeyEvent { code: .Char { ch }, ctrl: false, alt: false, shift: false }
+}
+
+pub fn KeyEvent.ctrl_ch(ch: u32) -> KeyEvent {
+    KeyEvent { code: .Char { ch }, ctrl: true, alt: false, shift: false }
+}
+
+pub fn KeyEvent.esc() -> KeyEvent {
+    KeyEvent.plain(.Escape)
+}
+
+pub fn KeyEvent.enter() -> KeyEvent {
+    KeyEvent.plain(.Enter)
+}
+
+pub fn KeyEvent.bs() -> KeyEvent {
+    KeyEvent.plain(.Backspace)
+}
+
+/// Encode a single Unicode scalar into a UTF-8 `str`.
+pub fn scalar_to_str(ch: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4)
+    if ch < 128 {
+        b.push_byte(ch.to_u8())
+    } else if ch < 2048 {
+        b.push_byte((192 + (ch / 64)).to_u8())
+        b.push_byte((128 + (ch % 64)).to_u8())
+    } else if ch < 65536 {
+        b.push_byte((224 + (ch / 4096)).to_u8())
+        b.push_byte((128 + ((ch / 64) % 64)).to_u8())
+        b.push_byte((128 + (ch % 64)).to_u8())
+    } else {
+        b.push_byte((240 + (ch / 262144)).to_u8())
+        b.push_byte((128 + ((ch / 4096) % 64)).to_u8())
+        b.push_byte((128 + ((ch / 64) % 64)).to_u8())
+        b.push_byte((128 + (ch % 64)).to_u8())
+    }
+    b.to_str() ?? ""
+}
+
+/// Parse Vim-like key notation (e.g. `"ci\"hello<Esc>."`, `"<C-r>"`, `"dd"`) into `KeyEvent`s.
+pub fn parse_key_seq(seq: str) -> Vec<KeyEvent> {
+    let out: Vec<KeyEvent> = []
+    let n = seq.len()
+    let i: u64 = 0
+    while i < n {
+        if seq.byte(i) == 60 {
+            // Look for closing '>'
+            let close: u64 = i + 1
+            while close < n && seq.byte(close) != 62 && close - i < 12 {
+                close += 1
+            }
+            if close < n && seq.byte(close) == 62 {
+                let tag_view: view str = seq[(i + 1)..close]
+                let tag = tag_view.to_owned()
+                if parse_tag(tag) is .Some(ev) {
+                    out.push(ev)
+                    i = close + 1
+                    continue
+                }
+            }
+        }
+        let d = std.text.decode_char(seq, i)
+        out.push(KeyEvent.ch(d.c))
+        i += d.len
+    }
+    out
+}
+
+priv fn parse_tag(tag: str) -> Option<KeyEvent> {
+    if tag == "Esc" || tag == "ESC" {
+        return .Some(KeyEvent.plain(.Escape))
+    }
+    if tag == "CR" || tag == "Enter" {
+        return .Some(KeyEvent.plain(.Enter))
+    }
+    if tag == "BS" || tag == "Backspace" {
+        return .Some(KeyEvent.plain(.Backspace))
+    }
+    if tag == "Del" || tag == "Delete" {
+        return .Some(KeyEvent.plain(.Delete))
+    }
+    if tag == "Tab" {
+        return .Some(KeyEvent.plain(.Tab))
+    }
+    if tag == "Left" {
+        return .Some(KeyEvent.plain(.Left))
+    }
+    if tag == "Right" {
+        return .Some(KeyEvent.plain(.Right))
+    }
+    if tag == "Up" {
+        return .Some(KeyEvent.plain(.Up))
+    }
+    if tag == "Down" {
+        return .Some(KeyEvent.plain(.Down))
+    }
+    if tag == "Home" {
+        return .Some(KeyEvent.plain(.Home))
+    }
+    if tag == "End" {
+        return .Some(KeyEvent.plain(.End))
+    }
+    if tag == "PageUp" {
+        return .Some(KeyEvent.plain(.PageUp))
+    }
+    if tag == "PageDown" {
+        return .Some(KeyEvent.plain(.PageDown))
+    }
+    if tag.len() == 3 && tag.byte(0) == 67 && tag.byte(1) == 45 {
+        let ch = tag.byte(2).to_u32()
+        return .Some(KeyEvent.ctrl_ch(ch))
+    }
+    .None
+}

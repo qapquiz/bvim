@@ -1,0 +1,99 @@
+namespace bvim.core
+
+test "motions counts and navigation" {
+    let ed = Editor.from_str("alpha beta gamma\n  indented line\nfinal()", .None)
+    let _ = ed.feed_keys("2w")
+    assert ed.cursor == 11
+    let _ = ed.feed_keys("b")
+    assert ed.cursor == 6
+    let _ = ed.feed_keys("e")
+    assert ed.cursor == 9
+    let _ = ed.feed_keys("j^")
+    assert ed.buf.rope.slice_to_str(ed.cursor, ed.cursor + 8) == "indented"
+    let _ = ed.feed_keys("G$")
+    assert ed.buf.rope.char_at_byte(ed.cursor) == .Some(41)
+    let _ = ed.feed_keys("%")
+    assert ed.buf.rope.char_at_byte(ed.cursor) == .Some(40)
+    let _ = ed.feed_keys("gg")
+    assert ed.cursor == 0
+}
+
+test "operators text objects insert undo redo and dot repeat" {
+    let ed = Editor.from_str("let a = \"old\"\nlet b = \"stale\"", .None)
+    // Change inside quotes on line 1, then move down and repeat with `.`
+    let _ = ed.feed_keys("f\"ci\"new<Esc>j.")
+    assert ed.buf.rope.to_str() == "let a = \"new\"\nlet b = \"new\""
+
+    // Undo second change, then first change, then redo
+    let _ = ed.feed_keys("u")
+    assert ed.buf.rope.to_str() == "let a = \"new\"\nlet b = \"stale\""
+    let _ = ed.feed_keys("u")
+    assert ed.buf.rope.to_str() == "let a = \"old\"\nlet b = \"stale\""
+    let _ = ed.feed_keys("<C-r>")
+    assert ed.buf.rope.to_str() == "let a = \"new\"\nlet b = \"stale\""
+}
+
+test "linewise delete yank paste and indent" {
+    let ed = Editor.from_str("one\ntwo\nthree", .None)
+    let _ = ed.feed_keys("jdd")
+    assert ed.buf.rope.to_str() == "one\nthree"
+    let _ = ed.feed_keys("p")
+    assert ed.buf.rope.to_str() == "one\nthree\ntwo"
+    let _ = ed.feed_keys(">>")
+    assert ed.buf.rope.to_str() == "one\nthree\n    two"
+    let _ = ed.feed_keys("<<")
+    assert ed.buf.rope.to_str() == "one\nthree\ntwo"
+
+    // Deleting a line that ends with the file's trailing newline preserves the previous line's newline
+    let ed2 = Editor.from_str("a\nb\n", .None)
+    let _ = ed2.feed_keys("jdd")
+    assert ed2.buf.rope.to_str() == "a\n"
+}
+
+test "visual char and visual line operations" {
+    let ed = Editor.from_str("hello world\nsecond line\nthird", .None)
+    let _ = ed.feed_keys("v4ld")
+    assert ed.buf.rope.to_str() == " world\nsecond line\nthird"
+
+    let _ = ed.feed_keys("jVj\"ay")
+    assert ed.register_text(97) == "second line\nthird"
+}
+
+test "regex search highlights and wraps with n N and star" {
+    let ed = Editor.from_str("foo bar\nbaz foo\nqux foo", .None)
+    let _ = ed.feed_keys("/foo<CR>")
+    assert ed.search_matches.len() == 3
+    assert ed.cursor == 12
+    let _ = ed.feed_keys("n")
+    assert ed.cursor == 20
+    let _ = ed.feed_keys("n")
+    assert ed.cursor == 0
+    let _ = ed.feed_keys("N")
+    assert ed.cursor == 20
+}
+
+test "ex commands write quit guard and options" {
+    let ed = Editor.from_str("hello", .Some("demo.txt"))
+    let r1 = ed.feed_keys("ix<Esc>:q<CR>")
+    assert r1 == .None
+    assert ed.status_is_err
+
+    let r2 = ed.feed_keys(":wq<CR>")
+    assert r2 == .Write { path: "demo.txt", quit_after: true }
+
+    let r3 = ed.feed_keys(":q!<CR>")
+    assert r3 == .Quit
+
+    let _ = ed.feed_keys(":set rnu<CR>")
+    assert ed.options.relativenumber
+}
+
+test "pair text objects handle nested delimiters" {
+    let ed = Editor.from_str("call(foo(1, 2), bar)", .None)
+    let _ = ed.feed_keys("f1di(")
+    assert ed.buf.rope.to_str() == "call(foo(), bar)"
+    let _ = ed.feed_keys("di(")
+    assert ed.buf.rope.to_str() == "call(foo(), bar)"
+    let _ = ed.feed_keys("2hdi(")
+    assert ed.buf.rope.to_str() == "call()"
+}
