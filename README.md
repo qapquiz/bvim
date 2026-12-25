@@ -1,12 +1,15 @@
 # `bvim`
 
-A Neovim-inspired modal text editor written in **Blood (`v0.0.23`)**, built on a pure capability-free headless core (`bvim.text`, `bvim.core`) and a thin `pkg/terminal` host shell (`app`).
+A Neovim-inspired modal text editor written in **Blood (`v0.0.23`)**, built on a pure capability-free headless core (`bvim.text`, `bvim.core`, `bvim.highlight`) and a thin `pkg/terminal` host shell (`app`).
 
 ## Architecture
 
 - **`pkg/text` (`bvim.text`, `caps: []`):** Two-level chunked B-tree rope with cached byte/line/char/UTF-16 summaries, branching undo/redo tree, and anchored extmarks. Property-tested against a string oracle using `std.Tape`.
-- **`pkg/core` (`bvim.core`, `caps: []`):** Modal state machine (Normal, Insert, Visual, Visual-Line, Command, Search), composable counts/motions/operators/text-objects, registers, dot-repeat (`.`), regex search (`pkg/regex`), and Ex commands.
-- **`app` (`bvim`, `bvim.main`):** Terminal shell using `pkg/terminal` (raw mode, alternate screen, Kitty/VT input decoding, bracketed paste, damaged-row diff rendering, mode cursor shapes) and `std.sys.Fs` file I/O (tested headlessly with `std.sys.MemFs`).
+- **`pkg/core` (`bvim.core`, `caps: []`):** Modal state machine (Normal, Insert, Visual, Visual-Line, Command, Search), composable counts/motions/operators/text-objects, registers, dot-repeat (`.`), regex search (`pkg/regex`), multi-buffer management, jump list (`<C-o>`/`<C-i>`), buffer-local marks (`m{a-z}`/`` `{a-z} ``/`'{a-z}`), and binary split-window layouts.
+- **`pkg/picker` (`bvim.picker`, `caps: [.Env, .Fs]`):** Built-in fuzzy file finder (`pkg/walk` honoring `.gitignore` + `pkg/fuzzy`), buffer switcher, and live regex grep picker.
+- **`pkg/highlight` (`bvim.highlight`, `caps: []`):** 13-language syntax highlighting built on Blood's zero-allocation `pkg/syntax` line lexer (Blood, Rust, C/C++, Python, TS/JS, JSON, YAML/TOML, SQL, Shell, Diff, Swift, Kotlin).
+- **`pkg/git_gutter` (`bvim.git_gutter`, `caps: [.Env, .Fs]`):** Pure-Blood read-only Git branch detection and live per-line diff gutter signs (`+`, `~`, `_`) via `pkg/git` + `pkg/diff` with zero shell-outs.
+- **`app` (`bvim`, `bvim.main`):** Terminal shell using `pkg/terminal` (raw mode, alternate screen, Kitty/VT input decoding, bracketed paste, multi-pane diff rendering, floating picker overlay, mode cursor shapes) and `std.sys.Fs` file I/O.
 
 ## Build & Run
 
@@ -14,14 +17,15 @@ A Neovim-inspired modal text editor written in **Blood (`v0.0.23`)**, built on a
 blood test
 blood check && blood lint
 blood build bvim.main -o ./bvim
-./bvim path/to/file.blood
+./bvim path/to/file.blood [more_files...]
 ```
 
-## Implemented Keys (Phases 0–2)
+## Implemented Keys (Phases 0–4)
 
 - **Modes:** `i`, `a`, `I`, `A`, `o`, `O`, `v`, `V`, `:`, `/`, `?`, `<Esc>`
 - **Motions (with counts):** `h/j/k/l`, arrows, `w/b/e`, `0/^/$`, `gg/G`, `f/F/t/T`, `;`/`,`, `{`/`}`, `%`, `<C-d>`/`<C-u>`, `PageUp`/`PageDown`
 - **Operators & Text Objects:** `d`, `c`, `y`, `>`, `<`, `dd/cc/yy/>>/<<`, `D/C/Y/s/S/x/X/r/J`, `p/P`, `iw/aw`, `i"/a"`, `i'/a'`, `` i`/a` ``, `i(/a(`, `i[/a[`, `i{/a{`, `i</a<`
-- **Registers, Undo & Repeat:** `"{reg}`, `u`, `<C-r>`, `.`
-- **Search:** `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`
-- **Commands:** `:w [file]`, `:q`, `:q!`, `:wq`, `:x`, `:e <file>`, `:<line>`, `:set nu|nonu|rnu|nornu`
+- **Registers, Undo, Marks & Jumps:** `"{reg}`, `u`, `<C-r>`, `.`, `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>`
+- **Buffers & Splits:** `:e <file>`, `:enew`, `:bn`, `:bp`, `:b <n>`, `:bd[!]`, `:ls`, `:vsplit [file]`, `:split [file]`, `<C-w>v/s/h/j/k/l/w/q/=`
+- **Fuzzy Picker:** `<C-p>` / `<Space>f` / `:Files`, `<Space>b` / `:Buffers`, `<Space>g` / `:Grep`
+- **Search & Commands:** `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu|nonu|rnu|nornu`

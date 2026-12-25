@@ -30,6 +30,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         let read_buf: Vec<u8> = Vec.filled<u8>(4096, 0)
         let running: bool = true
         let picker: Option<bvim.picker.State> = .None
+        let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
         let last_shape = cursor_shape_for_mode(ed.mode)
         let _ = host.set_cursor_shape(last_shape)
 
@@ -46,7 +47,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                 let _ = host.set_cursor_shape(cur_shape)
                 last_shape = cur_shape
             }
-            render_editor(mut scr.grid, ed, palette)
+            sync_git_gutters(ed, mut gutters)
+            render_editor_with_git(mut scr.grid, ed, gutters, palette)
             if picker is .Some(pst) {
                 render_picker_overlay(mut scr.grid, pst, palette)
             }
@@ -118,6 +120,33 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         let _ = host.set_cursor_shape(.Default)
         let _ = host.close()
         0
+    }
+}
+
+priv fn sync_git_gutters(ed: bvim.core.Editor, mut gutters: Map<u64, bvim.git_gutter.Gutter>) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < ed.buffers.len() {
+        let id = ed.buffers[i].id.id
+        let cur_rev = ed.buffers[i].buf.rev
+        let needs_load = !gutters.contains(id)
+        if needs_load {
+            let text = ed.buffers[i].buf.rope.to_str()
+            let g = bvim.git_gutter.load_for_file(ed.buffers[i].path, text, cur_rev)
+            gutters.insert(id, move g)
+        } else {
+            let stale: bool = match gutters.get_view(id) {
+                .Some(existing) => existing.last_rev != cur_rev,
+                .None => false,
+            }
+            if stale {
+                let text = ed.buffers[i].buf.rope.to_str()
+                if gutters.remove(id) is .Some(g) {
+                    g.recompute(text, cur_rev)
+                    gutters.insert(id, move g)
+                }
+            }
+        }
+        i += 1
     }
 }
 

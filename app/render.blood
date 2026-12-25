@@ -83,7 +83,18 @@ priv fn byte_in_ranges(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> bool {
 
 /// Render all visible split panes, vertical dividers, per-pane statuslines,
 /// global command/message line, and terminal cursor into `g`.
-pub fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palette) {
+priv fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palette) {
+    let empty_gutters = Map.new<u64, bvim.git_gutter.Gutter>()
+    render_editor_with_git(mut g, ed, empty_gutters, palette)
+}
+
+/// Render all visible split panes with live git gutter signs and branch status.
+pub fn render_editor_with_git(
+    mut g: terminal.Grid,
+    ed: bvim.core.Editor,
+    gutters: Map<u64, bvim.git_gutter.Gutter>,
+    palette: Palette,
+) {
     let cols = g.cols
     let rows = g.rows
     if cols == 0 || rows == 0 {
@@ -109,8 +120,9 @@ pub fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palett
         let buf_idx: u64 = if is_active { ed.active_buf } else if win.buf_idx < ed.buffers.len() { win.buf_idx } else { 0 }
         let win_cursor: u64 = if is_active { ed.cursor } else { win.cursor }
         let win_top: u64 = if is_active { ed.top_line } else { win.top_line }
+        let buf_id_raw = ed.buffers[buf_idx].id.id
 
-        let (cc, cr) = render_pane(mut g, ed, buf_idx, win_cursor, win_top, rect, is_active, palette)
+        let (cc, cr) = render_pane(mut g, ed, buf_idx, buf_id_raw, gutters, win_cursor, win_top, rect, is_active, palette)
         if is_active {
             cursor_col = cc
             cursor_row = cr
@@ -233,6 +245,8 @@ priv fn render_pane(
     mut g: terminal.Grid,
     ed: bvim.core.Editor,
     buf_idx: u64,
+    buf_id_raw: u64,
+    gutters: Map<u64, bvim.git_gutter.Gutter>,
     win_cursor: u64,
     win_top: u64,
     rect: bvim.core.PaneRect,
@@ -286,7 +300,7 @@ priv fn render_pane(
             continue
         }
 
-        // Gutter line number
+        // Gutter line number + git diff sign column
         if g_width > 0 && text_x > rect.x {
             let num_val: u64 = if ed.options.relativenumber && line_idx != cur_pos.line {
                 if line_idx > cur_pos.line { line_idx - cur_pos.line } else { cur_pos.line - line_idx }
@@ -296,6 +310,20 @@ priv fn render_pane(
             let num_style = if is_active && line_idx == cur_pos.line { palette.gutter_active } else { palette.gutter }
             let label = right_pad_num(num_val, g_width - 1)
             let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, g_width, label, num_style)
+            if gutters.get_view(buf_id_raw) is .Some(gg) {
+                match gg.sign_at(line_idx) {
+                    .Added => {
+                        let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, 1, "+", palette.syn_addition)
+                    },
+                    .Changed => {
+                        let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, 1, "~", palette.gutter_active)
+                    },
+                    .Deleted => {
+                        let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, 1, "_", palette.syn_deletion)
+                    },
+                    .None => {},
+                }
+            }
         }
 
         // Line text with syntax highlighting + selection / search overlays
@@ -354,7 +382,14 @@ priv fn render_pane(
             x = terminal.put_str_clipped(mut g, x, status_y, rect.w, mode_pill, pill_style)
         }
         let dirty_flag = if ed.buffers[buf_idx].buf.is_dirty() { " [+]" } else { "" }
-        let file_info = " ${ed.buffers[buf_idx].display_name()}$dirty_flag"
+        let branch_tag: str = match gutters.get_view(buf_id_raw) {
+            .Some(gg) => match gg.branch {
+                .Some(br) => " [$br]",
+                .None => "",
+            },
+            .None => "",
+        }
+        let file_info = " ${ed.buffers[buf_idx].display_name()}$dirty_flag$branch_tag"
         let rem_w = if rect.x + rect.w > x { rect.x + rect.w - x } else { 0 }
         let x_after_file = terminal.put_str_clipped(mut g, x, status_y, rem_w, file_info, bar_style)
 

@@ -120,3 +120,25 @@ test "render_editor applies distinct syntax styles for keywords strings and comm
     assert terminal.cell_style(g, 15, 0) == palette.syn_string
     assert terminal.cell_style(g, 22, 0) == palette.syn_comment
 }
+
+test "render_editor_with_git draws diff signs and branch status" {
+    let ed = bvim.core.Editor.from_str("keep\nchanged\nadded\n", .Some("demo.blood"))
+    ed.set_viewport(4, 50)
+    let id = ed.active_buf_id().id
+    let gg = bvim.git_gutter.Gutter {
+        branch: .Some("main"),
+        head_text: .Some("keep\nold\n"),
+        signs: Map.new<u64, bvim.git_gutter.Sign>(),
+        last_rev: 0,
+    }
+    gg.recompute(ed.text(), 0)
+    let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
+    gutters.insert(id, move gg)
+
+    let g = terminal.new_grid(50, 6)
+    render_editor_with_git(mut g, ed, gutters, dark_palette())
+
+    assert grid_row_text(g, 1).starts_with("~")
+    assert grid_row_text(g, 2).starts_with("+")
+    assert grid_row_text(g, 4).contains("[main]")
+}

@@ -1,0 +1,33 @@
+namespace bvim.git_gutter
+
+test "compute_signs classifies added changed and deleted lines" {
+    let base = "line 1\nline 2\nline 3\nline 4\n"
+    let cur = "line 1\nline TWO\nline 3\nline 3.5\n"
+    let signs = compute_signs(base, cur)
+
+    assert signs.lookup(0) is .None
+    assert signs.lookup(1) == .Some(.Changed)
+    assert signs.lookup(2) is .None
+    assert signs.lookup(3) == .Some(.Changed)
+
+    let added_only = compute_signs("a\nb\n", "a\nx\ny\nb\n")
+    assert added_only.lookup(1) == .Some(.Added)
+    assert added_only.lookup(2) == .Some(.Added)
+
+    let deleted_only = compute_signs("a\nb\nc\n", "a\nc\n")
+    assert deleted_only.lookup(0) == .Some(.Deleted)
+}
+
+test "gutter recomputes live signs in memory without fs access" {
+    let g = Gutter {
+        branch: .Some("main"),
+        head_text: .Some("alpha\nbeta\n"),
+        signs: Map.new<u64, Sign>(),
+        last_rev: 0,
+    }
+    g.recompute("alpha\nBETA\ngamma\n", 1)
+    assert g.sign_at(0) == .None
+    assert g.sign_at(1) == .Changed
+    assert g.sign_at(2) == .Added
+    assert g.last_rev == 1
+}
