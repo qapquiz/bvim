@@ -1,0 +1,209 @@
+namespace bvim
+
+/// Choose terminal cursor shape for the active modal state.
+pub fn cursor_shape_for_mode(mode: bvim.core.Mode) -> terminal.CursorShape {
+    match mode {
+        .Insert => .Bar,
+        .Command => .Bar,
+        .SearchForward => .Bar,
+        .SearchBackward => .Bar,
+        _ => .Block,
+    }
+}
+
+priv fn digits_u64(n: u64) -> u64 {
+    let v = n
+    let d: u64 = 1
+    while v >= 10 {
+        v = v / 10
+        d += 1
+    }
+    d
+}
+
+/// Compute gutter column width (0 when both `number` and `relativenumber` are off).
+pub fn gutter_width(ed: bvim.core.Editor) -> u64 {
+    if !ed.options.number && !ed.options.relativenumber {
+        return 0
+    }
+    let d = digits_u64(ed.buf.rope.line_count())
+    let min_w: u64 = if d < 3 { 3 } else { d }
+    min_w + 2
+}
+
+priv fn right_pad_num(n: u64, width: u64) -> str {
+    let s = std.text.show(n)
+    let out = std.bytes.Bytes.with_capacity(width + 1)
+    let pad: u64 = if width > s.len() { width - s.len() } else { 0 }
+    for _ in 0u64..pad {
+        out.push_byte(32)
+    }
+    out.push_str(s)
+    out.push_byte(32)
+    out.to_str() ?? ""
+}
+
+priv fn style_for_mode(mode: bvim.core.Mode, palette: Palette) -> terminal.Style {
+    match mode {
+        .Normal => palette.status_normal,
+        .Insert => palette.status_insert,
+        .Visual => palette.status_visual,
+        .VisualLine => palette.status_visual,
+        .Command => palette.status_command,
+        .SearchForward => palette.status_command,
+        .SearchBackward => palette.status_command,
+    }
+}
+
+priv fn byte_in_ranges(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> bool {
+    for m in marks {
+        if m.kind == .SearchMatch && byte_off >= m.start && byte_off < m.end {
+            return true
+        }
+    }
+    false
+}
+
+/// Render the full editor frame (text area, gutter, selection/search overlays,
+/// statusline, command/message line, and cursor) into `g`.
+pub fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palette) {
+    let cols = g.cols
+    let rows = g.rows
+    if cols == 0 || rows == 0 {
+        return
+    }
+    let full = ui.tokens.Area.new(0, 0, cols.to_u16(), rows.to_u16())
+    terminal.clear_rect(mut g, full, palette.text)
+
+    let text_rows: u64 = if rows > 2 { rows - 2 } else { 1 }
+    let g_width = gutter_width(ed)
+    let text_x: u64 = if g_width < cols { g_width } else { 0 }
+    let text_w: u64 = if cols > text_x { cols - text_x } else { 0 }
+
+    let cur_pos = ed.cursor_position()
+    let total_lines = ed.buf.rope.line_count()
+    let vis_opt = ed.visual_range()
+
+    let vis_start_byte = ed.buf.rope.line_to_byte(ed.top_line)
+    let last_vis_line = ed.top_line + text_rows
+    let vis_end_byte: u64 = if last_vis_line < total_lines {
+        ed.buf.rope.line_to_byte(last_vis_line)
+    } else {
+        ed.buf.rope.byte_len()
+    }
+    let visible_marks = ed.buf.marks.marks_in_range(vis_start_byte, vis_end_byte)
+
+    let screen_row: u64 = 0
+    while screen_row < text_rows {
+        let line_idx = ed.top_line + screen_row
+        if line_idx >= total_lines {
+            let _ = terminal.put_str_clipped(mut g, 0, screen_row, cols, "~", palette.tilde)
+            screen_row += 1
+            continue
+        }
+
+        // Gutter line number
+        if g_width > 0 && text_x > 0 {
+            let num_val: u64 = if ed.options.relativenumber && line_idx != cur_pos.line {
+                if line_idx > cur_pos.line { line_idx - cur_pos.line } else { cur_pos.line - line_idx }
+            } else {
+                line_idx + 1
+            }
+            let num_style = if line_idx == cur_pos.line { palette.gutter_active } else { palette.gutter }
+            let label = right_pad_num(num_val, g_width - 1)
+            let _ = terminal.put_str_clipped(mut g, 0, screen_row, g_width, label, num_style)
+        }
+
+        // Line contents with selection / search highlighting
+        let line_start = ed.buf.rope.line_to_byte(line_idx)
+        let line_text = ed.buf.rope.line_str(line_idx)
+        let i: u64 = 0
+        let col_offset: u64 = 0
+        while i < line_text.len() && col_offset < text_w {
+            let d = std.text.decode_char(line_text, i)
+            let abs_byte = line_start + i
+            let in_sel = match vis_opt {
+                .Some(vr) => abs_byte >= vr.start && abs_byte < vr.end,
+                .None => false,
+            }
+            let in_search = !in_sel && byte_in_ranges(abs_byte, visible_marks)
+            let st = if in_sel {
+                palette.selection
+            } else if in_search {
+                palette.search
+            } else {
+                palette.text
+            }
+
+            if d.c == 9 {
+                let ts = if ed.options.tabstop > 0 { ed.options.tabstop } else { 4 }
+                let spaces = ts - (col_offset % ts)
+                let k: u64 = 0
+                while k < spaces && col_offset < text_w {
+                    let _ = terminal.put_str_clipped(mut g, text_x + col_offset, screen_row, 1, " ", st)
+                    col_offset += 1
+                    k += 1
+                }
+            } else {
+                let piece: view str = line_text[i..(i + d.len)]
+                let next_x = terminal.put_str_clipped(mut g, text_x + col_offset, screen_row, text_w - col_offset, piece.to_owned(), st)
+                col_offset = if next_x > text_x { next_x - text_x } else { col_offset + 1 }
+            }
+            i += d.len
+        }
+
+        screen_row += 1
+    }
+
+    // Statusline at `rows - 2`
+    if rows >= 2 {
+        let status_row = rows - 2
+        let bar = ui.tokens.Area.new(0, status_row.to_u16(), cols.to_u16(), 1)
+        terminal.clear_rect(mut g, bar, palette.status_bg)
+
+        let mode_pill = " ${ed.mode.label()} "
+        let pill_style = style_for_mode(ed.mode, palette)
+        let x = terminal.put_str_clipped(mut g, 0, status_row, cols, mode_pill, pill_style)
+
+        let dirty_flag = if ed.buf.is_dirty() { " [+]" } else { "" }
+        let file_info = " ${ed.display_name()}$dirty_flag"
+        let _ = terminal.put_str_clipped(mut g, x, status_row, if cols > x { cols - x } else { 0 }, file_info, palette.status_bg)
+
+        let right_info = " Ln ${cur_pos.line + 1}, Col ${cur_pos.char_col + 1} "
+        if cols > right_info.len() + x {
+            let rx = cols - right_info.len()
+            let _ = terminal.put_str_clipped(mut g, rx, status_row, right_info.len(), right_info, palette.status_bg)
+        }
+    }
+
+    // Command / message line at `rows - 1`
+    let cmd_row = rows - 1
+    let cmd_area = ui.tokens.Area.new(0, cmd_row.to_u16(), cols.to_u16(), 1)
+    terminal.clear_rect(mut g, cmd_area, palette.cmdline)
+
+    if ed.mode == .Command || ed.mode == .SearchForward || ed.mode == .SearchBackward {
+        let prefix = match ed.mode {
+            .Command => ":",
+            .SearchForward => "/",
+            _ => "?",
+        }
+        let prompt = "$prefix${ed.cmdline}"
+        let _ = terminal.put_str_clipped(mut g, 0, cmd_row, cols, prompt, palette.cmdline)
+        let cx: u64 = if prompt.len() < cols { prompt.len() } else { cols - 1 }
+        terminal.set_cursor(mut g, cx, cmd_row, true)
+    } else {
+        if !ed.status_msg.is_empty() {
+            let msg_style = if ed.status_is_err { palette.error_msg } else { palette.info_msg }
+            let _ = terminal.put_str_clipped(mut g, 0, cmd_row, cols, ed.status_msg, msg_style)
+        }
+        let cur_screen_row: u64 = if cur_pos.line >= ed.top_line {
+            let dr = cur_pos.line - ed.top_line
+            if dr < text_rows { dr } else { text_rows - 1 }
+        } else {
+            0
+        }
+        let cur_screen_col = text_x + cur_pos.char_col
+        let clamped_col: u64 = if cur_screen_col < cols { cur_screen_col } else { cols - 1 }
+        terminal.set_cursor(mut g, clamped_col, cur_screen_row, true)
+    }
+}

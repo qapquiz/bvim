@@ -1,0 +1,89 @@
+namespace bvim
+
+/// Translate a `pkg/terminal` decoded key event into a pure `bvim.core.KeyEvent`.
+pub fn translate_terminal_key(code: u32, mods: u8) -> Option<bvim.core.KeyEvent> {
+    let ctrl = (mods & terminal.MOD_CTRL) != 0
+    let alt = (mods & terminal.MOD_ALT) != 0
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+
+    let kc: Option<bvim.core.KeyCode> = if code == terminal.KEY_ENTER || code == 13 || code == 10 {
+        .Some(.Enter)
+    } else if code == terminal.KEY_ESCAPE || code == 27 {
+        .Some(.Escape)
+    } else if code == terminal.KEY_BACKSPACE || code == 127 || code == 8 {
+        .Some(.Backspace)
+    } else if code == terminal.KEY_DELETE {
+        .Some(.Delete)
+    } else if code == terminal.KEY_TAB || code == 9 {
+        .Some(.Tab)
+    } else if code == terminal.KEY_LEFT {
+        .Some(.Left)
+    } else if code == terminal.KEY_RIGHT {
+        .Some(.Right)
+    } else if code == terminal.KEY_UP {
+        .Some(.Up)
+    } else if code == terminal.KEY_DOWN {
+        .Some(.Down)
+    } else if code == terminal.KEY_HOME {
+        .Some(.Home)
+    } else if code == terminal.KEY_END {
+        .Some(.End)
+    } else if code == terminal.KEY_PAGE_UP {
+        .Some(.PageUp)
+    } else if code == terminal.KEY_PAGE_DOWN {
+        .Some(.PageDown)
+    } else if code >= 32 && (code < 55296 || (code >= 63744 && code <= 1114111)) {
+        .Some(.Char { ch: code })
+    } else {
+        .None
+    }
+
+    match kc {
+        .Some(k) => .Some(bvim.core.KeyEvent { code: k, ctrl, alt, shift }),
+        .None => .None,
+    }
+}
+
+/// Open `path` into `ed` via `std.sys.Fs` (creating a clean `[New File]` buffer if absent).
+pub fn open_file_into(mut ed: bvim.core.Editor, path: str) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        ed.buf = bvim.text.Buffer.new()
+        ed.path = .Some(path.clone())
+        ed.cursor = 0
+        ed.desired_col = 0
+        ed.top_line = 0
+        ed.set_message("\"$path\" [New File]", false)
+        return
+    }
+    let read_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match read_opt {
+        .Some(content) => ed.load_file_contents(content, path),
+        .None => ed.set_message("Error reading \"$path\"", true),
+    }
+}
+
+/// Execute an `IoRequest` emitted by `bvim.core.Editor`. Returns `true` when the editor should exit.
+pub fn execute_io_request(mut ed: bvim.core.Editor, req: bvim.core.IoRequest) -> bool needs { std.sys.Fs } {
+    match req {
+        .None => false,
+        .Quit => true,
+        .Open { path } => {
+            open_file_into(mut ed, path)
+            false
+        },
+        .Write { path, quit_after } => {
+            let content = ed.buf.rope.to_str()
+            let write_res = try std.sys.write_text(path, content)
+            match write_res {
+                .Ok(_) => {
+                    ed.notify_written(path, content.len())
+                    quit_after
+                },
+                .Err(_) => {
+                    ed.set_message("Error writing \"$path\"", true)
+                    false
+                },
+            }
+        },
+    }
+}

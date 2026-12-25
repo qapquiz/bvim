@@ -1,0 +1,69 @@
+namespace bvim
+
+test "headless welcome grid renders statusline and tilde rows" {
+    let g = terminal.new_grid(40, 8)
+    let palette = dark_palette()
+    render_welcome_grid(mut g, palette)
+
+    assert grid_row_text(g, 0) == "~"
+    assert grid_row_text(g, 6).starts_with(" NORMAL  [No Name]")
+    assert g.cursor_visible
+    assert g.cursor_col == 0
+    assert g.cursor_row == 0
+}
+
+test "headless screen present emits non-empty initial frame and zero bytes when unchanged" {
+    let look = terminal.Look {
+        theme: ui.tokens.Theme.Dark,
+        depth: terminal.ColorDepth.Truecolor,
+    }
+    let scr = terminal.Screen.new(look, 40, 8)
+    render_welcome_grid(mut scr.grid, dark_palette())
+
+    let first_bytes = scr.present(1)
+    assert first_bytes > 0
+    let second_bytes = scr.present(1)
+    assert second_bytes == 0
+}
+
+test "render_editor draws gutter buffer text statusline and cmdline" {
+    let ed = bvim.core.Editor.from_str("fn main() {}\nlet x = 42", .Some("demo.blood"))
+    ed.set_viewport(6, 50)
+    let _ = ed.feed_keys("j")
+
+    let g = terminal.new_grid(50, 8)
+    render_editor(mut g, ed, dark_palette())
+
+    assert grid_row_text(g, 0) == "   1 fn main() {}"
+    assert grid_row_text(g, 1) == "   2 let x = 42"
+    assert grid_row_text(g, 2) == "~"
+    assert grid_row_text(g, 6).contains("NORMAL")
+    assert grid_row_text(g, 6).contains("demo.blood")
+    assert grid_row_text(g, 6).contains("Ln 2, Col 1")
+    assert g.cursor_row == 1
+    assert g.cursor_col == 5
+
+    // Enter command mode and check prompt + cursor placement
+    let _ = ed.feed_keys(":wq")
+    render_editor(mut g, ed, dark_palette())
+    assert grid_row_text(g, 7) == ":wq"
+    assert g.cursor_row == 7
+    assert g.cursor_col == 3
+}
+
+test "MemFs integration opens edits writes and quits cleanly" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("notes.txt", "hello world\nsecond line")?
+        let ed = bvim.core.Editor.new()
+        open_file_into(mut ed, "notes.txt")
+        assert ed.buf.rope.to_str() == "hello world\nsecond line"
+
+        let req = ed.feed_keys("wciwblood<Esc>:wq<CR>")
+        let should_quit = execute_io_request(mut ed, req)
+        assert should_quit
+        assert !ed.buf.is_dirty()
+
+        let saved = std.sys.Fs.read_text("notes.txt")?
+        assert saved == "hello blood\nsecond line"
+    }
+}

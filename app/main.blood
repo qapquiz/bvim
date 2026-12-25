@@ -1,0 +1,98 @@
+namespace bvim
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        let args = std.os.args()
+        let ed = bvim.core.Editor.new()
+        if args.len() > 0 {
+            open_file_into(mut ed, args[0])
+        }
+
+        let opts = terminal.HostOptions { mouse: true, kitty: true, probes: true, inline: 0 }
+        let host = terminal.Host.open_options(opts)
+        if !host.is_tty() {
+            let _ = host.close()
+            return 0
+        }
+
+        let ws = host.size()
+        let cols: u16 = if ws.ws_col > 0 { ws.ws_col } else { 80 }
+        let rows: u16 = if ws.ws_row > 0 { ws.ws_row } else { 24 }
+        let caps = terminal.caps_from_env()
+        let scr = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, cols, rows)
+        let palette = dark_palette()
+        let rev: u64 = 1
+        let read_buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+        let running: bool = true
+        let last_shape = cursor_shape_for_mode(ed.mode)
+        let _ = host.set_cursor_shape(last_shape)
+
+        let text_rows: u64 = if rows > 2 { rows.to_u64() - 2 } else { 1 }
+        ed.set_viewport(text_rows, cols.to_u64())
+
+        while running {
+            let cur_shape = cursor_shape_for_mode(ed.mode)
+            if cur_shape != last_shape {
+                let _ = host.set_cursor_shape(cur_shape)
+                last_shape = cur_shape
+            }
+            render_editor(mut scr.grid, ed, palette)
+            let bytes = scr.present(rev)
+            if !host.show(mut scr, bytes) {
+                break
+            }
+            let deadline = scr.wait_deadline(0)
+            let n = host.read(deadline, mut read_buf.items.slice_mut(0, 4096))
+            if n < 0 && n != terminal.HOST_READ_SHORT_BUF {
+                break
+            }
+            let count: u64 = if n > 0 { n.to_u64() } else { 0 }
+            let now = host.now()
+            scr.keys_from_host(host)
+            let input_slice = read_buf.view_of()[0..count]
+            loop {
+                let ev = scr.read_event_at(input_slice, now)
+                match ev {
+                    .None => break,
+                    .Key { code, mods, kind, .. } => {
+                        if kind == terminal.KEY_RELEASE {
+                            continue
+                        }
+                        if translate_terminal_key(code, mods) is .Some(ke) {
+                            let req = ed.handle_key(ke)
+                            rev += 1
+                            scr.dirty = true
+                            if execute_io_request(mut ed, req) {
+                                running = false
+                                break
+                            }
+                        }
+                    },
+                    .Paste { span } => {
+                        if ed.mode == .Insert && span.len > 0 && span.off + span.len <= scr.rx.len() {
+                            let raw_bytes = scr.rx.view_of()[span.off..(span.off + span.len)]
+                            if (try std.text.from_utf8_slice(raw_bytes)).ok() is .Some(pasted) {
+                                let next = ed.cursor + pasted.len()
+                                let _ = ed.buf.replace_range(ed.cursor, ed.cursor, pasted, ed.cursor, next)
+                                ed.cursor = next
+                                rev += 1
+                                scr.dirty = true
+                            }
+                        }
+                    },
+                    .Resize { cols: new_c, rows: new_r, .. } => {
+                        let tr: u64 = if new_r > 2 { new_r.to_u64() - 2 } else { 1 }
+                        ed.set_viewport(tr, new_c.to_u64())
+                        rev += 1
+                        scr.dirty = true
+                    },
+                    _ => {},
+                }
+            }
+        }
+
+        let _ = host.set_cursor_shape(.Default)
+        let _ = host.close()
+        0
+    }
+}
