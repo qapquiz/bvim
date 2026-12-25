@@ -1,0 +1,114 @@
+namespace bvim.text
+
+/// Single reversible buffer mutation.
+@derive(std.Eq, std.Show)
+pub struct AtomicEdit {
+    pub pos: u64,
+    pub deleted: str,
+    pub inserted: str,
+}
+
+/// Group of edits committed as one undo/redo step (e.g. one Insert session or one Normal operator).
+pub struct ChangeGroup {
+    pub edits: Vec<AtomicEdit>,
+    pub cursor_before: u64,
+    pub cursor_after: u64,
+}
+
+priv struct UndoNode {
+    parent: Option<u64>,
+    children: Vec<u64>,
+    active_child: Option<u64>,
+    group: ChangeGroup,
+    seq: u64,
+}
+
+/// Persistent branching undo/redo tree.
+pub struct UndoTree {
+    priv nodes: Vec<UndoNode>,
+    priv current: u64,
+    priv saved: u64,
+    priv next_seq: u64,
+}
+
+pub fn UndoTree.new() -> UndoTree {
+    let root = UndoNode {
+        parent: .None,
+        children: [],
+        active_child: .None,
+        group: ChangeGroup { edits: [], cursor_before: 0, cursor_after: 0 },
+        seq: 0,
+    }
+    UndoTree {
+        nodes: [move root],
+        current: 0,
+        saved: 0,
+        next_seq: 1,
+    }
+}
+
+pub fn UndoTree.is_at_saved(t: UndoTree) -> bool {
+    t.current == t.saved
+}
+
+pub fn UndoTree.mark_saved(mut t: UndoTree) {
+    t.saved = t.current
+}
+
+pub fn UndoTree.can_undo(t: UndoTree) -> bool {
+    t.nodes[t.current].parent is .Some(_)
+}
+
+pub fn UndoTree.can_redo(t: UndoTree) -> bool {
+    t.nodes[t.current].active_child is .Some(_)
+}
+
+pub fn UndoTree.current_seq(t: UndoTree) -> u64 {
+    t.nodes[t.current].seq
+}
+
+pub fn UndoTree.branch_count(t: UndoTree) -> u64 {
+    t.nodes.len()
+}
+
+/// Record a non-empty edit group as a new child of the current undo node.
+pub fn UndoTree.push(mut t: UndoTree, move group: ChangeGroup) {
+    if group.edits.is_empty() {
+        return
+    }
+    let id = t.nodes.len()
+    let parent = t.current
+    let seq = t.next_seq
+    t.next_seq += 1
+    let node = UndoNode {
+        parent: .Some(parent),
+        children: [],
+        active_child: .None,
+        group: move group,
+        seq,
+    }
+    t.nodes.push(move node)
+    t.nodes[parent].children.push(id)
+    t.nodes[parent].active_child = .Some(id)
+    t.current = id
+}
+
+/// Step backward one node in the undo tree, returning the group to invert (or `.None` at root).
+pub fn UndoTree.step_undo(mut t: UndoTree) -> Option<ChangeGroup> {
+    let .Some(parent) = t.nodes[t.current].parent else {
+        return .None
+    }
+    let grp = t.nodes[t.current].group.clone()
+    t.nodes[parent].active_child = .Some(t.current)
+    t.current = parent
+    .Some(move grp)
+}
+
+/// Step forward along the active branch, returning the group to replay (or `.None` at leaf).
+pub fn UndoTree.step_redo(mut t: UndoTree) -> Option<ChangeGroup> {
+    let .Some(child) = t.nodes[t.current].active_child else {
+        return .None
+    }
+    t.current = child
+    .Some(t.nodes[child].group.clone())
+}

@@ -1,0 +1,211 @@
+namespace bvim.text
+
+priv fn oracle_insert(base: str, pos: u64, ins: str) -> str {
+    let p = base.floor_char_boundary(if pos > base.len() { base.len() } else { pos })
+    let out = std.bytes.Bytes.with_capacity(base.len() + ins.len())
+    let left: view str = base[0..p]
+    let right: view str = base[p..base.len()]
+    out.push_str(left.to_owned())
+    out.push_str(ins)
+    out.push_str(right.to_owned())
+    out.to_str() ?? ""
+}
+
+priv fn oracle_delete(base: str, lo: u64, hi: u64) -> str {
+    let p0 = base.floor_char_boundary(if lo > base.len() { base.len() } else { lo })
+    let p1 = base.floor_char_boundary(if hi > base.len() { base.len() } else { hi })
+    if p0 >= p1 {
+        return base.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() - (p1 - p0))
+    let left: view str = base[0..p0]
+    let right: view str = base[p1..base.len()]
+    out.push_str(left.to_owned())
+    out.push_str(right.to_owned())
+    out.to_str() ?? ""
+}
+
+priv fn pick_sample_text(mut random: std.Tape) -> str {
+    let kind = random.pick(8)
+    match kind {
+        0 => "a",
+        1 => "hello world",
+        2 => "\n",
+        3 => "line1\nline2\n",
+        4 => "café",
+        5 => "日本語",
+        6 => "🚀🔥",
+        _ => "fn main() { let x = 42 }\n",
+    }
+}
+
+test "rope basic insert delete lines and utf16 positions" {
+    let r = Rope.from_str("hello\ncafé 🚀\nworld")
+    assert r.line_count() == 3
+    assert r.line_str(0) == "hello"
+    assert r.line_str(1) == "café 🚀"
+    assert r.line_str(2) == "world"
+
+    // Line 1: "café 🚀" -> 'c'(1B,1u16) 'a'(1,1) 'f'(1,1) 'é'(2,1) ' '(1,1) '🚀'(4,2) = 10B, 6 chars, 7 utf16
+    let l1_start = r.line_to_byte(1)
+    assert l1_start == 6
+    let l1_end = r.line_end_byte(1)
+    let pos = r.byte_to_position(l1_end)
+    assert pos.line == 1
+    assert pos.byte_col == 10
+    assert pos.char_col == 6
+    assert pos.utf16_col == 7
+    assert r.line_char_to_byte(1, 5) == l1_start + 6
+}
+
+test "rope large multiline edits across chunk and block splits" {
+    let seed_line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"
+    let r = Rope.new()
+    let expected = std.bytes.Bytes.new()
+    for _ in 0u64..800u64 {
+        r.insert(r.byte_len(), seed_line)
+        expected.push_str(seed_line)
+    }
+    let exp_str = expected.to_str() ?? ""
+    assert r.byte_len() == exp_str.len()
+    assert r.line_count() == 801
+    assert r.line_str(400) == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde"
+    assert r.to_str() == exp_str
+
+    // Delete middle 200 lines and verify consistency
+    let d0 = r.line_to_byte(200)
+    let d1 = r.line_to_byte(400)
+    let deleted = r.delete(d0, d1)
+    assert deleted.len() == d1 - d0
+    assert r.line_count() == 601
+    assert r.to_str() == oracle_delete(exp_str, d0, d1)
+}
+
+test "rope matches string oracle under random utf8 edits" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let r = Rope.new()
+    let oracle: str = ""
+    let steps = 1 + random.pick(40)
+    for _ in 0u64..steps {
+        let op = random.pick(3)
+        if op < 2 || oracle.is_empty() {
+            let pos = random.pick(oracle.len() + 1)
+            let ins = pick_sample_text(mut random)
+            r.insert(pos, ins)
+            oracle = oracle_insert(oracle, pos, ins)
+        } else {
+            let a = random.pick(oracle.len() + 1)
+            let b = random.pick(oracle.len() + 1)
+            let lo = if a < b { a } else { b }
+            let hi = if a < b { b } else { a }
+            let _ = r.delete(lo, hi)
+            oracle = oracle_delete(oracle, lo, hi)
+        }
+        assert r.byte_len() == oracle.len()
+        assert r.to_str() == oracle
+        let sum = Summary.from_str(oracle)
+        assert r.summary() == sum
+        assert r.line_count() == sum.newlines + 1
+    }
+
+    // Verify line_to_byte and byte_to_line round-trips on final rope
+    let lc = r.line_count()
+    for ln in 0u64..lc {
+        let start = r.line_to_byte(ln)
+        assert r.byte_to_line(start) == ln
+        let end = r.line_end_byte(ln)
+        assert r.byte_to_line(end) == ln
+    }
+}
+
+test "buffer undo redo tree and branching" {
+    let buf = Buffer.from_str("hello")
+    assert !buf.is_dirty()
+
+    let _ = buf.replace_range(5, 5, " world", 5, 11)
+    assert buf.rope.to_str() == "hello world"
+    assert buf.is_dirty()
+
+    let _ = buf.replace_range(11, 11, "!", 11, 12)
+    assert buf.rope.to_str() == "hello world!"
+
+    let c1 = buf.undo_step(12)
+    assert c1 == .Some(11)
+    assert buf.rope.to_str() == "hello world"
+
+    let c2 = buf.undo_step(11)
+    assert c2 == .Some(5)
+    assert buf.rope.to_str() == "hello"
+    assert !buf.is_dirty()
+
+    // Redo one step, then create a new branch
+    let r1 = buf.redo_step()
+    assert r1 == .Some(11)
+    assert buf.rope.to_str() == "hello world"
+
+    let _ = buf.replace_range(6, 11, "blood", 6, 11)
+    assert buf.rope.to_str() == "hello blood"
+    assert buf.undo.branch_count() == 4
+
+    let _ = buf.undo_step(11)
+    assert buf.rope.to_str() == "hello world"
+    let _ = buf.redo_step()
+    assert buf.rope.to_str() == "hello blood"
+}
+
+test "extmarks track inserts and deletes accurately" {
+    let buf = Buffer.from_str("alpha beta gamma")
+    let m_beta = buf.marks.add(1, 6, 10, .SearchMatch, true)
+    let m_gamma = buf.marks.add(1, 11, 16, .User, false)
+
+    // Insert before both marks
+    let _ = buf.replace_range(0, 0, ">>> ", 0, 4)
+    let b1 = buf.marks.get(m_beta)
+    let g1 = buf.marks.get(m_gamma)
+    assert b1 is .Some(bm) && bm.start == 10 && bm.end == 14
+    assert g1 is .Some(gm) && gm.start == 15 && gm.end == 20
+
+    // Delete "alpha " (now at 4..10)
+    let _ = buf.replace_range(4, 10, "", 4, 4)
+    let b2 = buf.marks.get(m_beta)
+    assert b2 is .Some(bm2) && bm2.start == 4 && bm2.end == 8
+    assert buf.rope.slice_to_str(4, 8) == "beta"
+
+    // Undo restores extmark positions
+    let _ = buf.undo_step(4)
+    let b3 = buf.marks.get(m_beta)
+    assert b3 is .Some(bm3) && bm3.start == 10 && bm3.end == 14
+}
+
+test "buffer random edits undo all and redo all roundtrip" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let initial = "alpha\nbeta café\ngamma 🚀"
+    let buf = Buffer.from_str(initial)
+    let m = buf.marks.add(1, 6, 10, .User, true)
+    let steps = 1 + random.pick(20)
+    let applied: u64 = 0
+    for _ in 0u64..steps {
+        let len = buf.rope.byte_len()
+        let a = random.pick(len + 1)
+        let b = random.pick(len + 1)
+        let lo = if a < b { a } else { b }
+        let hi = if a < b { b } else { a }
+        let ins = pick_sample_text(mut random)
+        let prev_rev = buf.rev
+        let _ = buf.replace_range(lo, hi, ins, lo, lo + ins.len())
+        if buf.rev > prev_rev {
+            applied += 1
+        }
+        assert buf.marks.get(m) is .Some(mk) && mk.start <= mk.end && mk.end <= buf.rope.byte_len()
+    }
+    let final_text = buf.rope.to_str()
+    for _ in 0u64..applied {
+        assert buf.undo_step(0) is .Some(_)
+    }
+    assert buf.rope.to_str() == initial
+    assert !buf.is_dirty()
+    for _ in 0u64..applied {
+        assert buf.redo_step() is .Some(_)
+    }
+    assert buf.rope.to_str() == final_text
+}

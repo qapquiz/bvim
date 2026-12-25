@@ -1,0 +1,761 @@
+namespace bvim.text
+
+/// Target leaf chunk bounds (in UTF-8 bytes) and block fanout.
+priv const MIN_CHUNK_BYTES: u64 = 256
+priv const MAX_CHUNK_BYTES: u64 = 1024
+priv const MAX_BLOCK_CHUNKS: u64 = 32
+priv const MIN_BLOCK_CHUNKS: u64 = 8
+
+/// Cached metrics for a chunk, block, or whole rope.
+@derive(std.Eq, std.Show, Copy)
+pub struct Summary {
+    pub bytes: u64,
+    pub newlines: u64,
+    pub chars: u64,
+    pub utf16: u64,
+}
+
+pub fn Summary.zero() -> Summary {
+    Summary { bytes: 0, newlines: 0, chars: 0, utf16: 0 }
+}
+
+pub fn Summary.add(a: Summary, b: Summary) -> Summary {
+    Summary {
+        bytes: a.bytes + b.bytes,
+        newlines: a.newlines + b.newlines,
+        chars: a.chars + b.chars,
+        utf16: a.utf16 + b.utf16,
+    }
+}
+
+pub fn Summary.from_str(s: str) -> Summary {
+    let n = s.len()
+    let newlines: u64 = 0
+    let chars: u64 = 0
+    let utf16: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b < 128 {
+            if b == 10 {
+                newlines += 1
+            }
+            chars += 1
+            utf16 += 1
+            i += 1
+        } else if b < 224 {
+            chars += 1
+            utf16 += 1
+            i += 2
+        } else if b < 240 {
+            chars += 1
+            utf16 += 1
+            i += 3
+        } else {
+            chars += 1
+            utf16 += 2
+            i += 4
+        }
+    }
+    Summary { bytes: n, newlines, chars, utf16 }
+}
+
+/// Logical line/column coordinates for a byte position in a rope.
+@derive(std.Eq, std.Show, Copy)
+pub struct Position {
+    pub line: u64,
+    pub byte_col: u64,
+    pub char_col: u64,
+    pub utf16_col: u64,
+}
+
+priv struct Chunk {
+    text: str,
+    summary: Summary,
+}
+
+priv struct Block {
+    chunks: Vec<Chunk>,
+    summary: Summary,
+}
+
+/// Two-level chunked B-tree rope over UTF-8 text with cached byte, line, char,
+/// and UTF-16 summaries.
+pub struct Rope {
+    priv blocks: Vec<Block>,
+    priv summary: Summary,
+}
+
+priv fn make_chunk(move text: str) -> Chunk {
+    let summary = Summary.from_str(text)
+    Chunk { text: move text, summary }
+}
+
+priv fn recompute_block_summary(chunks: Vec<Chunk>) -> Summary {
+    let acc = Summary.zero()
+    for c in chunks {
+        acc = Summary.add(acc, c.summary)
+    }
+    acc
+}
+
+/// Find a valid UTF-8 scalar boundary at or just below `target` (never 0 if `s.len() > 0`).
+priv fn split_boundary(s: str, target: u64) -> u64 {
+    let n = s.len()
+    if target >= n {
+        return n
+    }
+    let pos = s.floor_char_boundary(target)
+    if pos == 0 && n > 0 {
+        let d = std.text.decode_char(s, 0)
+        return d.len
+    }
+    pos
+}
+
+/// Prefer splitting near a newline within [target/2, target] when available for better line locality.
+priv fn choose_split_point(s: str, target: u64) -> u64 {
+    let hi = split_boundary(s, target)
+    let lo = hi / 2
+    let i = hi
+    while i > lo {
+        i -= 1
+        if s.byte(i) == 10 {
+            return i + 1
+        }
+    }
+    hi
+}
+
+priv fn append_str_chunks(mut out: Vec<Chunk>, s: str) {
+    let n = s.len()
+    let off: u64 = 0
+    while off < n {
+        let rem = n - off
+        if rem <= MAX_CHUNK_BYTES {
+            let tail: view str = s[off..n]
+            out.push(make_chunk(tail.to_owned()))
+            break
+        }
+        let sub: view str = s[off..n]
+        let cut = choose_split_point(sub.to_owned(), MAX_CHUNK_BYTES / 2 + MAX_CHUNK_BYTES / 4)
+        let piece: view str = s[off..(off + cut)]
+        out.push(make_chunk(piece.to_owned()))
+        off += cut
+    }
+}
+
+pub fn Rope.new() -> Rope {
+    Rope { blocks: [], summary: Summary.zero() }
+}
+
+pub fn Rope.from_str(s: str) -> Rope {
+    let r = Rope.new()
+    if !s.is_empty() {
+        r.insert(0, s)
+    }
+    r
+}
+
+pub fn Rope.byte_len(r: Rope) -> u64 {
+    r.summary.bytes
+}
+
+pub fn Rope.is_empty(r: Rope) -> bool {
+    r.summary.bytes == 0
+}
+
+pub fn Rope.char_len(r: Rope) -> u64 {
+    r.summary.chars
+}
+
+pub fn Rope.utf16_len(r: Rope) -> u64 {
+    r.summary.utf16
+}
+
+/// Number of logical lines (an empty buffer has 1 line; each `\n` adds 1 line).
+pub fn Rope.line_count(r: Rope) -> u64 {
+    r.summary.newlines + 1
+}
+
+pub fn Rope.summary(r: Rope) -> Summary {
+    r.summary
+}
+
+pub fn Rope.to_str(r: Rope) -> str {
+    let buf = std.bytes.Bytes.with_capacity(r.summary.bytes)
+    for b in r.blocks {
+        for c in b.chunks {
+            buf.push_str(c.text)
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+/// Extract `[start..end)` clamped to `byte_len()`, snapping to UTF-8 boundaries.
+pub fn Rope.slice_to_str(r: Rope, start: u64, end: u64) -> str {
+    let total = r.summary.bytes
+    let lo = if start > total { total } else { start }
+    let hi = if end > total { total } else { end }
+    if lo >= hi {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(hi - lo)
+    let pos: u64 = 0
+    for b in r.blocks {
+        let b_end = pos + b.summary.bytes
+        if b_end <= lo {
+            pos = b_end
+            continue
+        }
+        if pos >= hi {
+            break
+        }
+        let cpos = pos
+        for c in b.chunks {
+            let c_end = cpos + c.summary.bytes
+            if c_end <= lo {
+                cpos = c_end
+                continue
+            }
+            if cpos >= hi {
+                break
+            }
+            let s0: u64 = if lo > cpos { c.text.floor_char_boundary(lo - cpos) } else { 0 }
+            let s1: u64 = if hi < c_end { c.text.floor_char_boundary(hi - cpos) } else { c.summary.bytes }
+            if s0 < s1 {
+                let piece: view str = c.text[s0..s1]
+                out.push_str(piece.to_owned())
+            }
+            cpos = c_end
+        }
+        pos = b_end
+    }
+    out.to_str() ?? ""
+}
+
+/// Return byte offset where 0-indexed `line` begins (clamped to `byte_len()`).
+pub fn Rope.line_to_byte(r: Rope, line: u64) -> u64 {
+    if line == 0 {
+        return 0
+    }
+    if line > r.summary.newlines {
+        return r.summary.bytes
+    }
+    let target_nl = line
+    let seen_nl: u64 = 0
+    let byte_off: u64 = 0
+    for b in r.blocks {
+        if seen_nl + b.summary.newlines < target_nl {
+            seen_nl += b.summary.newlines
+            byte_off += b.summary.bytes
+            continue
+        }
+        for c in b.chunks {
+            if seen_nl + c.summary.newlines < target_nl {
+                seen_nl += c.summary.newlines
+                byte_off += c.summary.bytes
+                continue
+            }
+            let n = c.text.len()
+            let i: u64 = 0
+            while i < n {
+                if c.text.byte(i) == 10 {
+                    seen_nl += 1
+                    if seen_nl == target_nl {
+                        return byte_off + i + 1
+                    }
+                }
+                i += 1
+            }
+            byte_off += c.summary.bytes
+        }
+    }
+    r.summary.bytes
+}
+
+/// Return 0-indexed line containing `byte_pos`.
+pub fn Rope.byte_to_line(r: Rope, byte_pos: u64) -> u64 {
+    let clamped = if byte_pos > r.summary.bytes { r.summary.bytes } else { byte_pos }
+    let off: u64 = 0
+    let lines: u64 = 0
+    for b in r.blocks {
+        if off + b.summary.bytes <= clamped {
+            off += b.summary.bytes
+            lines += b.summary.newlines
+            if off == clamped {
+                return lines
+            }
+            continue
+        }
+        for c in b.chunks {
+            if off + c.summary.bytes <= clamped {
+                off += c.summary.bytes
+                lines += c.summary.newlines
+                if off == clamped {
+                    return lines
+                }
+                continue
+            }
+            let lim = clamped - off
+            let i: u64 = 0
+            while i < lim {
+                if c.text.byte(i) == 10 {
+                    lines += 1
+                }
+                i += 1
+            }
+            return lines
+        }
+    }
+    lines
+}
+
+/// Exclusive byte offset of the end of `line` (excluding any trailing `\n`).
+pub fn Rope.line_end_byte(r: Rope, line: u64) -> u64 {
+    let lc = r.line_count()
+    if line >= lc {
+        return r.summary.bytes
+    }
+    if line + 1 < lc {
+        let next_start = r.line_to_byte(line + 1)
+        if next_start > 0 { next_start - 1 } else { 0 }
+    } else {
+        r.summary.bytes
+    }
+}
+
+/// Byte length of `line` excluding any trailing `\n`.
+pub fn Rope.line_len_bytes(r: Rope, line: u64) -> u64 {
+    let start = r.line_to_byte(line)
+    let end = r.line_end_byte(line)
+    if end >= start { end - start } else { 0 }
+}
+
+/// Extract `line` contents without trailing `\n`.
+pub fn Rope.line_str(r: Rope, line: u64) -> str {
+    let start = r.line_to_byte(line)
+    let end = r.line_end_byte(line)
+    r.slice_to_str(start, end)
+}
+
+/// Convert `byte_pos` into full line/byte/char/utf16 coordinates.
+pub fn Rope.byte_to_position(r: Rope, byte_pos: u64) -> Position {
+    let clamped = if byte_pos > r.summary.bytes { r.summary.bytes } else { byte_pos }
+    let line = r.byte_to_line(clamped)
+    let line_start = r.line_to_byte(line)
+    let prefix = r.slice_to_str(line_start, clamped)
+    let sum = Summary.from_str(prefix)
+    Position {
+        line,
+        byte_col: sum.bytes,
+        char_col: sum.chars,
+        utf16_col: sum.utf16,
+    }
+}
+
+/// Convert `(line, char_col)` into a valid UTF-8 byte offset clamped to that line's end.
+pub fn Rope.line_char_to_byte(r: Rope, line: u64, char_col: u64) -> u64 {
+    let lc = r.line_count()
+    let clamped_line = if line >= lc { lc - 1 } else { line }
+    let start = r.line_to_byte(clamped_line)
+    let line_text = r.line_str(clamped_line)
+    let n = line_text.len()
+    let i: u64 = 0
+    let c: u64 = 0
+    while i < n && c < char_col {
+        let d = std.text.decode_char(line_text, i)
+        i += d.len
+        c += 1
+    }
+    start + i
+}
+
+/// Check whether `byte_pos` sits on a valid UTF-8 scalar boundary.
+pub fn Rope.is_char_boundary(r: Rope, byte_pos: u64) -> bool {
+    if byte_pos == 0 || byte_pos == r.summary.bytes {
+        return true
+    }
+    if byte_pos > r.summary.bytes {
+        return false
+    }
+    let off: u64 = 0
+    for b in r.blocks {
+        if off + b.summary.bytes <= byte_pos {
+            off += b.summary.bytes
+            continue
+        }
+        for c in b.chunks {
+            if off + c.summary.bytes <= byte_pos {
+                off += c.summary.bytes
+                continue
+            }
+            return c.text.is_char_boundary(byte_pos - off)
+        }
+    }
+    false
+}
+
+/// Return the largest valid UTF-8 boundary `<= byte_pos`.
+pub fn Rope.floor_char_boundary(r: Rope, byte_pos: u64) -> u64 {
+    if byte_pos == 0 {
+        return 0
+    }
+    if byte_pos >= r.summary.bytes {
+        return r.summary.bytes
+    }
+    let off: u64 = 0
+    for b in r.blocks {
+        if off + b.summary.bytes <= byte_pos {
+            off += b.summary.bytes
+            continue
+        }
+        for c in b.chunks {
+            if off + c.summary.bytes <= byte_pos {
+                off += c.summary.bytes
+                continue
+            }
+            return off + c.text.floor_char_boundary(byte_pos - off)
+        }
+    }
+    r.summary.bytes
+}
+
+/// Decode the Unicode scalar starting at `byte_pos` (or `.None` at EOF).
+pub fn Rope.char_at_byte(r: Rope, byte_pos: u64) -> Option<u32> {
+    if byte_pos >= r.summary.bytes {
+        return .None
+    }
+    let off: u64 = 0
+    for b in r.blocks {
+        if off + b.summary.bytes <= byte_pos {
+            off += b.summary.bytes
+            continue
+        }
+        for c in b.chunks {
+            if off + c.summary.bytes <= byte_pos {
+                off += c.summary.bytes
+                continue
+            }
+            let local = c.text.floor_char_boundary(byte_pos - off)
+            let d = std.text.decode_char(c.text, local)
+            return .Some(d.c)
+        }
+    }
+    .None
+}
+
+/// Return the byte offset of the next Unicode scalar after `byte_pos`.
+pub fn Rope.next_char_boundary(r: Rope, byte_pos: u64) -> u64 {
+    let pos = r.floor_char_boundary(byte_pos)
+    if pos >= r.summary.bytes {
+        return r.summary.bytes
+    }
+    let off: u64 = 0
+    for b in r.blocks {
+        if off + b.summary.bytes <= pos {
+            off += b.summary.bytes
+            continue
+        }
+        for c in b.chunks {
+            if off + c.summary.bytes <= pos {
+                off += c.summary.bytes
+                continue
+            }
+            let local = pos - off
+            let d = std.text.decode_char(c.text, local)
+            return pos + d.len
+        }
+    }
+    r.summary.bytes
+}
+
+/// Return the byte offset of the previous Unicode scalar before `byte_pos`.
+pub fn Rope.prev_char_boundary(r: Rope, byte_pos: u64) -> u64 {
+    let pos = r.floor_char_boundary(byte_pos)
+    if pos == 0 {
+        return 0
+    }
+    r.floor_char_boundary(pos - 1)
+}
+
+/// Insert UTF-8 `text` at `byte_pos` (snapped down to a char boundary if needed).
+pub fn Rope.insert(mut r: Rope, byte_pos: u64, text: str) {
+    if text.is_empty() {
+        return
+    }
+    let pos = r.floor_char_boundary(byte_pos)
+    let added_summary = Summary.from_str(text)
+
+    if r.blocks.is_empty() {
+        let chunks: Vec<Chunk> = []
+        append_str_chunks(mut chunks, text)
+        rebuild_blocks_from_chunks(mut r, move chunks)
+        return
+    }
+
+    // Locate target block and chunk.
+    let b_idx: u64 = 0
+    let b_off: u64 = 0
+    while b_idx + 1 < r.blocks.len() && b_off + r.blocks[b_idx].summary.bytes < pos {
+        b_off += r.blocks[b_idx].summary.bytes
+        b_idx += 1
+    }
+
+    let c_idx: u64 = 0
+    let c_off = b_off
+    let block_chunks_len = r.blocks[b_idx].chunks.len()
+    while c_idx + 1 < block_chunks_len && c_off + r.blocks[b_idx].chunks[c_idx].summary.bytes < pos {
+        c_off += r.blocks[b_idx].chunks[c_idx].summary.bytes
+        c_idx += 1
+    }
+
+    let local = pos - c_off
+    let old_text = r.blocks[b_idx].chunks[c_idx].text.clone()
+    let combined = std.bytes.Bytes.with_capacity(old_text.len() + text.len())
+    let left: view str = old_text[0..local]
+    let right: view str = old_text[local..old_text.len()]
+    combined.push_str(left.to_owned())
+    combined.push_str(text)
+    combined.push_str(right.to_owned())
+    let merged = combined.to_str() ?? ""
+
+    if merged.len() <= MAX_CHUNK_BYTES {
+        let new_chunk = make_chunk(merged)
+        let _ = std.mem.replace(mut r.blocks[b_idx].chunks[c_idx], move new_chunk)
+        r.blocks[b_idx].summary = Summary.add(r.blocks[b_idx].summary, added_summary)
+        r.summary = Summary.add(r.summary, added_summary)
+        return
+    }
+
+    // Split merged string into fresh chunks and splice into block.
+    let replacements: Vec<Chunk> = []
+    append_str_chunks(mut replacements, merged)
+    splice_block_chunks(mut r, b_idx, c_idx, c_idx + 1, move replacements)
+}
+
+/// Delete `[start..end)` (snapped to char boundaries) and return the deleted text.
+pub fn Rope.delete(mut r: Rope, start: u64, end: u64) -> str {
+    let lo = r.floor_char_boundary(start)
+    let hi = r.floor_char_boundary(end)
+    if lo >= hi || r.blocks.is_empty() {
+        return ""
+    }
+    let deleted = r.slice_to_str(lo, hi)
+
+    // Fast path: deletion strictly inside a single chunk.
+    let b_idx: u64 = 0
+    let b_off: u64 = 0
+    while b_idx < r.blocks.len() && b_off + r.blocks[b_idx].summary.bytes <= lo {
+        b_off += r.blocks[b_idx].summary.bytes
+        b_idx += 1
+    }
+    if b_idx < r.blocks.len() && hi <= b_off + r.blocks[b_idx].summary.bytes {
+        let c_idx: u64 = 0
+        let c_off = b_off
+        while c_idx < r.blocks[b_idx].chunks.len() && c_off + r.blocks[b_idx].chunks[c_idx].summary.bytes <= lo {
+            c_off += r.blocks[b_idx].chunks[c_idx].summary.bytes
+            c_idx += 1
+        }
+        if c_idx < r.blocks[b_idx].chunks.len() && hi <= c_off + r.blocks[b_idx].chunks[c_idx].summary.bytes {
+            let old_text = r.blocks[b_idx].chunks[c_idx].text.clone()
+            let l0 = lo - c_off
+            let l1 = hi - c_off
+            let kept = std.bytes.Bytes.with_capacity(old_text.len() - (l1 - l0))
+            let left: view str = old_text[0..l0]
+            let right: view str = old_text[l1..old_text.len()]
+            kept.push_str(left.to_owned())
+            kept.push_str(right.to_owned())
+            let kept_str = kept.to_str() ?? ""
+            let replacements: Vec<Chunk> = []
+            if !kept_str.is_empty() {
+                replacements.push(make_chunk(kept_str))
+            }
+            splice_block_chunks(mut r, b_idx, c_idx, c_idx + 1, move replacements)
+            return deleted
+        }
+    }
+
+    // General path spanning multiple chunks or blocks: keep untouched blocks intact and rebuild affected chunks.
+    let new_blocks: Vec<Block> = []
+    let carry: Vec<Chunk> = []
+    let pos: u64 = 0
+    let old_blocks = std.mem.replace(mut r.blocks, [])
+    old_blocks.reverse()
+    while (try old_blocks.pop()).ok() is .Some(b) {
+        let b_end = pos + b.summary.bytes
+        if b_end <= lo || pos >= hi {
+            if !carry.is_empty() {
+                flush_chunks_into_blocks(mut new_blocks, move carry)
+                carry = []
+            }
+            new_blocks.push(move b)
+            pos = b_end
+            continue
+        }
+        let cpos = pos
+        let b_chunks = std.mem.replace(mut b.chunks, [])
+        b_chunks.reverse()
+        while (try b_chunks.pop()).ok() is .Some(c) {
+            let c_end = cpos + c.summary.bytes
+            if c_end <= lo || cpos >= hi {
+                push_coalesced(mut carry, move c)
+            } else {
+                let keep_left_len: u64 = if lo > cpos { lo - cpos } else { 0 }
+                let keep_right_from: u64 = if hi < c_end { hi - cpos } else { c.summary.bytes }
+                let kept_bytes = std.bytes.Bytes.with_capacity(keep_left_len + (c.summary.bytes - keep_right_from))
+                if keep_left_len > 0 {
+                    let lv: view str = c.text[0..keep_left_len]
+                    kept_bytes.push_str(lv.to_owned())
+                }
+                if keep_right_from < c.summary.bytes {
+                    let rv: view str = c.text[keep_right_from..c.summary.bytes]
+                    kept_bytes.push_str(rv.to_owned())
+                }
+                let ks = kept_bytes.to_str() ?? ""
+                if !ks.is_empty() {
+                    push_coalesced(mut carry, make_chunk(move ks))
+                }
+            }
+            cpos = c_end
+        }
+        pos = b_end
+    }
+    if !carry.is_empty() {
+        flush_chunks_into_blocks(mut new_blocks, move carry)
+    }
+
+    r.blocks = rebalance_blocks(move new_blocks)
+    recompute_rope_summary(mut r)
+    deleted
+}
+
+priv fn push_coalesced(mut chunks: Vec<Chunk>, move next: Chunk) {
+    if next.summary.bytes == 0 {
+        return
+    }
+    let n = chunks.len()
+    if n > 0 {
+        let prev_len = chunks[n - 1].summary.bytes
+        if prev_len < MIN_CHUNK_BYTES && prev_len + next.summary.bytes <= MAX_CHUNK_BYTES {
+            let buf = std.bytes.Bytes.with_capacity(prev_len + next.summary.bytes)
+            buf.push_str(chunks[n - 1].text)
+            buf.push_str(next.text)
+            let combined_str = buf.to_str() ?? ""
+            let combined = make_chunk(move combined_str)
+            let _ = std.mem.replace(mut chunks[n - 1], move combined)
+            return
+        }
+    }
+    chunks.push(move next)
+}
+
+priv fn flush_chunks_into_blocks(mut out: Vec<Block>, move chunks: Vec<Chunk>) {
+    let cur: Vec<Chunk> = []
+    let cur_sum = Summary.zero()
+    chunks.reverse()
+    while (try chunks.pop()).ok() is .Some(c) {
+        cur_sum = Summary.add(cur_sum, c.summary)
+        cur.push(move c)
+        if cur.len() >= MAX_BLOCK_CHUNKS {
+            out.push(Block { chunks: move cur, summary: cur_sum })
+            cur = []
+            cur_sum = Summary.zero()
+        }
+    }
+    if !cur.is_empty() {
+        out.push(Block { chunks: move cur, summary: cur_sum })
+    }
+}
+
+priv fn rebalance_blocks(move blocks: Vec<Block>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    blocks.reverse()
+    while (try blocks.pop()).ok() is .Some(b) {
+        if b.chunks.is_empty() {
+            continue
+        }
+        let n = out.len()
+        if n > 0 && out[n - 1].chunks.len() < MIN_BLOCK_CHUNKS && out[n - 1].chunks.len() + b.chunks.len() <= MAX_BLOCK_CHUNKS {
+            out[n - 1].summary = Summary.add(out[n - 1].summary, b.summary)
+            out[n - 1].chunks.append_move(move b.chunks)
+        } else {
+            out.push(move b)
+        }
+    }
+    out
+}
+
+priv fn splice_block_chunks(mut r: Rope, b_idx: u64, from: u64, to: u64, move repl: Vec<Chunk>) {
+    let old_chunks = std.mem.replace(mut r.blocks[b_idx].chunks, [])
+    let rebuilt: Vec<Chunk> = []
+    let i: u64 = 0
+    old_chunks.reverse()
+    repl.reverse()
+    while (try old_chunks.pop()).ok() is .Some(c) {
+        if i == from {
+            while (try repl.pop()).ok() is .Some(nc) {
+                push_coalesced(mut rebuilt, move nc)
+            }
+        }
+        if i < from || i >= to {
+            push_coalesced(mut rebuilt, move c)
+        }
+        i += 1
+    }
+    while (try repl.pop()).ok() is .Some(nc) {
+        push_coalesced(mut rebuilt, move nc)
+    }
+
+    if rebuilt.is_empty() {
+        let old_blocks = std.mem.replace(mut r.blocks, [])
+        let next_blocks: Vec<Block> = []
+        let k: u64 = 0
+        old_blocks.reverse()
+        while (try old_blocks.pop()).ok() is .Some(blk) {
+            if k != b_idx {
+                next_blocks.push(move blk)
+            }
+            k += 1
+        }
+        r.blocks = move next_blocks
+    } else if rebuilt.len() <= MAX_BLOCK_CHUNKS {
+        let sum = recompute_block_summary(rebuilt)
+        r.blocks[b_idx].chunks = move rebuilt
+        r.blocks[b_idx].summary = sum
+    } else {
+        // Split overflowing block into multiple balanced blocks.
+        let split_blocks: Vec<Block> = []
+        flush_chunks_into_blocks(mut split_blocks, move rebuilt)
+        let old_blocks = std.mem.replace(mut r.blocks, [])
+        let next_blocks: Vec<Block> = []
+        let k: u64 = 0
+        old_blocks.reverse()
+        while (try old_blocks.pop()).ok() is .Some(blk) {
+            if k == b_idx {
+                next_blocks.append_move(move split_blocks)
+                split_blocks = []
+            } else {
+                next_blocks.push(move blk)
+            }
+            k += 1
+        }
+        r.blocks = move next_blocks
+    }
+    recompute_rope_summary(mut r)
+}
+
+priv fn rebuild_blocks_from_chunks(mut r: Rope, move chunks: Vec<Chunk>) {
+    let blocks: Vec<Block> = []
+    flush_chunks_into_blocks(mut blocks, move chunks)
+    r.blocks = move blocks
+    recompute_rope_summary(mut r)
+}
+
+priv fn recompute_rope_summary(mut r: Rope) {
+    let acc = Summary.zero()
+    for b in r.blocks {
+        acc = Summary.add(acc, b.summary)
+    }
+    r.summary = acc
+}

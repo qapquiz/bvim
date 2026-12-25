@@ -1,0 +1,117 @@
+namespace bvim.text
+
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct MarkId {
+    pub id: u64,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum MarkKind {
+    SearchMatch,
+    DiagnosticError,
+    DiagnosticWarn,
+    GitAdd,
+    GitChange,
+    GitDelete,
+    Selection,
+    User,
+}
+
+/// Anchored byte span tracked automatically across buffer edits.
+@derive(std.Eq, std.Show, Copy)
+pub struct Extmark {
+    pub id: MarkId,
+    pub ns: u32,
+    pub start: u64,
+    pub end: u64,
+    pub kind: MarkKind,
+    pub right_gravity: bool,
+}
+
+/// Collection of anchored extmarks kept consistent across edits.
+pub struct ExtmarkStore {
+    priv marks: Vec<Extmark>,
+    priv next_id: u64,
+}
+
+pub fn ExtmarkStore.new() -> ExtmarkStore {
+    ExtmarkStore { marks: [], next_id: 1 }
+}
+
+pub fn ExtmarkStore.len(s: ExtmarkStore) -> u64 {
+    s.marks.len()
+}
+
+pub fn ExtmarkStore.add(mut s: ExtmarkStore, ns: u32, start: u64, end: u64, kind: MarkKind, right_gravity: bool) -> MarkId {
+    let lo = if start <= end { start } else { end }
+    let hi = if start <= end { end } else { start }
+    let id = MarkId { id: s.next_id }
+    s.next_id += 1
+    s.marks.push(Extmark { id, ns, start: lo, end: hi, kind, right_gravity })
+    id
+}
+
+pub fn ExtmarkStore.remove(mut s: ExtmarkStore, id: MarkId) -> bool {
+    let i: u64 = 0
+    while i < s.marks.len() {
+        if s.marks[i].id == id {
+            try { let _ = s.marks.remove(i)? } catch { std.NotFound { .. } => return false }
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn ExtmarkStore.clear_namespace(mut s: ExtmarkStore, ns: u32) {
+    s.marks.retain { m => m.ns != ns }
+}
+
+pub fn ExtmarkStore.get(s: ExtmarkStore, id: MarkId) -> Option<Extmark> {
+    for m in s.marks {
+        if m.id == id {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+/// Return all marks overlapping `[range_start..range_end]` (inclusive of zero-width marks inside range).
+pub fn ExtmarkStore.marks_in_range(s: ExtmarkStore, range_start: u64, range_end: u64) -> Vec<Extmark> {
+    let out: Vec<Extmark> = []
+    for m in s.marks {
+        let overlaps = if m.start == m.end {
+            m.start >= range_start && m.start <= range_end
+        } else {
+            m.start < range_end && m.end > range_start
+        }
+        if overlaps {
+            out.push(m)
+        }
+    }
+    out
+}
+
+priv fn shift_offset(off: u64, edit_pos: u64, del_len: u64, ins_len: u64, right_gravity: bool) -> u64 {
+    let edit_end = edit_pos + del_len
+    if off < edit_pos {
+        off
+    } else if off > edit_end {
+        off - del_len + ins_len
+    } else if off == edit_pos && del_len == 0 {
+        if right_gravity { edit_pos + ins_len } else { edit_pos }
+    } else {
+        // Inside deleted range (or right edge of deletion): collapse to edit boundary.
+        if right_gravity { edit_pos + ins_len } else { edit_pos }
+    }
+}
+
+/// Shift all extmarks after replacing `[edit_pos .. edit_pos + del_len)` with `ins_len` bytes.
+pub fn ExtmarkStore.apply_edit(mut s: ExtmarkStore, edit_pos: u64, del_len: u64, ins_len: u64) {
+    for m in mut s.marks {
+        let ns_start = shift_offset(m.start, edit_pos, del_len, ins_len, m.right_gravity)
+        let ns_end = shift_offset(m.end, edit_pos, del_len, ins_len, m.right_gravity)
+        m.start = ns_start
+        m.end = if ns_end < ns_start { ns_start } else { ns_end }
+    }
+}

@@ -1,0 +1,141 @@
+namespace bvim.text
+
+/// High-level editable text buffer combining a `Rope`, branching `UndoTree`,
+/// anchored `ExtmarkStore`, and monotonic revision tracking.
+pub struct Buffer {
+    pub rope: Rope,
+    pub undo: UndoTree,
+    pub marks: ExtmarkStore,
+    pub rev: u64,
+    priv pending: Option<ChangeGroup>,
+}
+
+pub fn Buffer.new() -> Buffer {
+    Buffer {
+        rope: Rope.new(),
+        undo: UndoTree.new(),
+        marks: ExtmarkStore.new(),
+        rev: 0,
+        pending: .None,
+    }
+}
+
+pub fn Buffer.from_str(s: str) -> Buffer {
+    Buffer {
+        rope: Rope.from_str(s),
+        undo: UndoTree.new(),
+        marks: ExtmarkStore.new(),
+        rev: 0,
+        pending: .None,
+    }
+}
+
+pub fn Buffer.is_dirty(b: Buffer) -> bool {
+    if b.pending is .Some(g) && !g.edits.is_empty() {
+        return true
+    }
+    !b.undo.is_at_saved()
+}
+
+pub fn Buffer.mark_saved(mut b: Buffer) {
+    b.commit_group(0)
+    b.undo.mark_saved()
+}
+
+/// Open an undo transaction grouping subsequent edits until `commit_group`.
+pub fn Buffer.begin_group(mut b: Buffer, cursor_before: u64) {
+    if b.pending is .None {
+        b.pending = .Some(ChangeGroup { edits: [], cursor_before, cursor_after: cursor_before })
+    }
+}
+
+/// Commit any open undo transaction.
+pub fn Buffer.commit_group(mut b: Buffer, cursor_after: u64) {
+    let taken = std.mem.replace(mut b.pending, .None)
+    if taken is .Some(g) {
+        if !g.edits.is_empty() {
+            g.cursor_after = cursor_after
+            b.undo.push(move g)
+        }
+    }
+}
+
+/// Replace `[start..end)` with `inserted`, updating extmarks and recording undo.
+/// Returns the deleted text.
+pub fn Buffer.replace_range(mut b: Buffer, start: u64, end: u64, inserted: str, cursor_before: u64, cursor_after: u64) -> str {
+    let lo = b.rope.floor_char_boundary(start)
+    let hi = b.rope.floor_char_boundary(end)
+    let deleted = if lo < hi { b.rope.delete(lo, hi) } else { "" }
+    if !inserted.is_empty() {
+        b.rope.insert(lo, inserted)
+    }
+    if deleted.is_empty() && inserted.is_empty() {
+        return ""
+    }
+    b.marks.apply_edit(lo, deleted.len(), inserted.len())
+    b.rev += 1
+
+    let edit = AtomicEdit { pos: lo, deleted: deleted.clone(), inserted: inserted.clone() }
+    let taken = std.mem.replace(mut b.pending, .None)
+    match move taken {
+        .Some(g) => {
+            g.edits.push(move edit)
+            g.cursor_after = cursor_after
+            b.pending = .Some(move g)
+        },
+        .None => {
+            b.undo.push(ChangeGroup {
+                edits: [move edit],
+                cursor_before,
+                cursor_after,
+            })
+        },
+    }
+    deleted
+}
+
+/// Undo the last committed change group, returning the restored cursor byte offset.
+pub fn Buffer.undo_step(mut b: Buffer, current_cursor: u64) -> Option<u64> {
+    b.commit_group(current_cursor)
+    let .Some(group) = b.undo.step_undo() else {
+        return .None
+    }
+    let i = group.edits.len()
+    while i > 0 {
+        i -= 1
+        let pos = group.edits[i].pos
+        let ins_len = group.edits[i].inserted.len()
+        if ins_len > 0 {
+            let _ = b.rope.delete(pos, pos + ins_len)
+        }
+        let del_text = group.edits[i].deleted.clone()
+        if !del_text.is_empty() {
+            b.rope.insert(pos, del_text)
+        }
+        b.marks.apply_edit(pos, ins_len, del_text.len())
+    }
+    b.rev += 1
+    let restored = b.rope.floor_char_boundary(group.cursor_before)
+    .Some(restored)
+}
+
+/// Redo along the active undo branch, returning the restored cursor byte offset.
+pub fn Buffer.redo_step(mut b: Buffer) -> Option<u64> {
+    let .Some(group) = b.undo.step_redo() else {
+        return .None
+    }
+    for edit in group.edits {
+        let pos = edit.pos
+        let del_len = edit.deleted.len()
+        if del_len > 0 {
+            let _ = b.rope.delete(pos, pos + del_len)
+        }
+        if !edit.inserted.is_empty() {
+            b.rope.insert(pos, edit.inserted)
+        }
+        b.marks.apply_edit(pos, del_len, edit.inserted.len())
+    }
+    b.rev += 1
+    let restored = b.rope.floor_char_boundary(group.cursor_after)
+    .Some(restored)
+}
