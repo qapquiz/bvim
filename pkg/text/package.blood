@@ -1,0 +1,7 @@
+/// `bvim.text`: pure, capability-free text engine (chunked rope, UTF-8/UTF-16/line math,
+/// undo/redo tree, and anchored extmarks).
+Package {
+    name: "bvim.text"
+    version: "0.1.0"
+    caps: []
+}

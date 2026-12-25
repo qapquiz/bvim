@@ -1,0 +1,11 @@
+/// `bvim.core`: pure, capability-free modal editor state machine (modes, keymaps,
+/// motions, operators, text objects, registers, dot-repeat, search, and Ex commands).
+Package {
+    name: "bvim.core"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "bvim.text" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

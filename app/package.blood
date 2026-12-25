@@ -1,0 +1,15 @@
+/// `bvim`: thin terminal host shell for the `bvim` modal text editor.
+Package {
+    name: "bvim"
+    version: "0.1.0"
+    entry: "bvim.main"
+    ffi: Ffi {}
+    caps: [.Env, .Fs, .Stdio, .Clock]
+    test_caps: [.Env, .Fs, .Stdio, .Clock]
+    deps: [
+        Dep { name: "bvim.text" }
+        Dep { name: "bvim.core" }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}
