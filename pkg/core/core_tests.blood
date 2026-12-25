@@ -9,11 +9,11 @@ test "motions counts and navigation" {
     let _ = ed.feed_keys("e")
     assert ed.cursor == 9
     let _ = ed.feed_keys("j^")
-    assert ed.buf.rope.slice_to_str(ed.cursor, ed.cursor + 8) == "indented"
+    assert ed.buffers[ed.active_buf].buf.rope.slice_to_str(ed.cursor, ed.cursor + 8) == "indented"
     let _ = ed.feed_keys("G$")
-    assert ed.buf.rope.char_at_byte(ed.cursor) == .Some(41)
+    assert ed.buffers[ed.active_buf].buf.rope.char_at_byte(ed.cursor) == .Some(41)
     let _ = ed.feed_keys("%")
-    assert ed.buf.rope.char_at_byte(ed.cursor) == .Some(40)
+    assert ed.buffers[ed.active_buf].buf.rope.char_at_byte(ed.cursor) == .Some(40)
     let _ = ed.feed_keys("gg")
     assert ed.cursor == 0
 }
@@ -22,38 +22,38 @@ test "operators text objects insert undo redo and dot repeat" {
     let ed = Editor.from_str("let a = \"old\"\nlet b = \"stale\"", .None)
     // Change inside quotes on line 1, then move down and repeat with `.`
     let _ = ed.feed_keys("f\"ci\"new<Esc>j.")
-    assert ed.buf.rope.to_str() == "let a = \"new\"\nlet b = \"new\""
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "let a = \"new\"\nlet b = \"new\""
 
     // Undo second change, then first change, then redo
     let _ = ed.feed_keys("u")
-    assert ed.buf.rope.to_str() == "let a = \"new\"\nlet b = \"stale\""
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "let a = \"new\"\nlet b = \"stale\""
     let _ = ed.feed_keys("u")
-    assert ed.buf.rope.to_str() == "let a = \"old\"\nlet b = \"stale\""
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "let a = \"old\"\nlet b = \"stale\""
     let _ = ed.feed_keys("<C-r>")
-    assert ed.buf.rope.to_str() == "let a = \"new\"\nlet b = \"stale\""
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "let a = \"new\"\nlet b = \"stale\""
 }
 
 test "linewise delete yank paste and indent" {
     let ed = Editor.from_str("one\ntwo\nthree", .None)
     let _ = ed.feed_keys("jdd")
-    assert ed.buf.rope.to_str() == "one\nthree"
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "one\nthree"
     let _ = ed.feed_keys("p")
-    assert ed.buf.rope.to_str() == "one\nthree\ntwo"
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "one\nthree\ntwo"
     let _ = ed.feed_keys(">>")
-    assert ed.buf.rope.to_str() == "one\nthree\n    two"
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "one\nthree\n    two"
     let _ = ed.feed_keys("<<")
-    assert ed.buf.rope.to_str() == "one\nthree\ntwo"
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "one\nthree\ntwo"
 
     // Deleting a line that ends with the file's trailing newline preserves the previous line's newline
     let ed2 = Editor.from_str("a\nb\n", .None)
     let _ = ed2.feed_keys("jdd")
-    assert ed2.buf.rope.to_str() == "a\n"
+    assert ed2.text() == "a\n"
 }
 
 test "visual char and visual line operations" {
     let ed = Editor.from_str("hello world\nsecond line\nthird", .None)
     let _ = ed.feed_keys("v4ld")
-    assert ed.buf.rope.to_str() == " world\nsecond line\nthird"
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == " world\nsecond line\nthird"
 
     let _ = ed.feed_keys("jVj\"ay")
     assert ed.register_text(97) == "second line\nthird"
@@ -91,9 +91,60 @@ test "ex commands write quit guard and options" {
 test "pair text objects handle nested delimiters" {
     let ed = Editor.from_str("call(foo(1, 2), bar)", .None)
     let _ = ed.feed_keys("f1di(")
-    assert ed.buf.rope.to_str() == "call(foo(), bar)"
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "call(foo(), bar)"
     let _ = ed.feed_keys("di(")
-    assert ed.buf.rope.to_str() == "call(foo(), bar)"
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "call(foo(), bar)"
     let _ = ed.feed_keys("2hdi(")
-    assert ed.buf.rope.to_str() == "call()"
+    assert ed.buffers[ed.active_buf].buf.rope.to_str() == "call()"
+}
+
+test "multi-buffer switching closing and per-buffer cursor preservation" {
+    let ed = Editor.from_str("first file\nline two", .Some("a.blood"))
+    let _ = ed.feed_keys("j")
+    assert ed.cursor_position().line == 1
+
+    ed.load_file_contents("second file\nalpha\nbeta", "b.blood")
+    assert ed.buffer_count() == 2
+    assert ed.display_name() == "b.blood"
+    let _ = ed.feed_keys("G")
+    assert ed.cursor_position().line == 2
+
+    let _ = ed.feed_keys(":bp<CR>")
+    assert ed.display_name() == "a.blood"
+    assert ed.cursor_position().line == 1
+
+    let _ = ed.feed_keys(":bn<CR>")
+    assert ed.display_name() == "b.blood"
+    assert ed.cursor_position().line == 2
+
+    let _ = ed.feed_keys(":ls<CR>")
+    assert ed.status_msg.contains("1:a.blood")
+    assert ed.status_msg.contains("2*:b.blood")
+
+    let _ = ed.feed_keys(":bd<CR>")
+    assert ed.buffer_count() == 1
+    assert ed.display_name() == "a.blood"
+}
+
+test "jump list and buffer-local marks navigate within and across buffers" {
+    let ed = Editor.from_str("line 0\n  line 1\nline 2\nline 3", .Some("one.blood"))
+    let _ = ed.feed_keys("jlma")
+    let mark_pos = ed.cursor
+    let _ = ed.feed_keys("G")
+    assert ed.cursor_position().line == 3
+
+    // Exact mark jump (`a) and linewise mark jump ('a)
+    let _ = ed.feed_keys("`a")
+    assert ed.cursor == mark_pos
+    let _ = ed.feed_keys("G'a")
+    assert ed.cursor_position().line == 1
+    assert ed.cursor_position().char_col == 2
+
+    // Jump backward across files with <C-o> and forward with <C-i>
+    ed.load_file_contents("other file\nsecond", "two.blood")
+    assert ed.display_name() == "two.blood"
+    let _ = ed.feed_keys("<C-o>")
+    assert ed.display_name() == "one.blood"
+    let _ = ed.feed_keys("<C-i>")
+    assert ed.display_name() == "two.blood"
 }

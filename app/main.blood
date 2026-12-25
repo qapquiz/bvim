@@ -4,8 +4,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
     provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
         let args = std.os.args()
         let ed = bvim.core.Editor.new()
-        if args.len() > 0 {
-            open_file_into(mut ed, args[0])
+        let arg_i: u64 = 0
+        while arg_i < args.len() {
+            open_file_into(mut ed, args[arg_i])
+            arg_i += 1
+        }
+        if args.len() > 1 {
+            ed.switch_buffer_idx(0)
         }
 
         let opts = terminal.HostOptions { mouse: true, kitty: true, probes: true, inline: 0 }
@@ -73,7 +78,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                             let raw_bytes = scr.rx.view_of()[span.off..(span.off + span.len)]
                             if (try std.text.from_utf8_slice(raw_bytes)).ok() is .Some(pasted) {
                                 let next = ed.cursor + pasted.len()
-                                let _ = ed.buf.replace_range(ed.cursor, ed.cursor, pasted, ed.cursor, next)
+                                let _ = ed.buffers[ed.active_buf].buf.replace_range(ed.cursor, ed.cursor, pasted, ed.cursor, next)
                                 ed.cursor = next
                                 rev += 1
                                 scr.dirty = true

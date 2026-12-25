@@ -56,12 +56,12 @@ test "MemFs integration opens edits writes and quits cleanly" {
         std.sys.write_text("notes.txt", "hello world\nsecond line")?
         let ed = bvim.core.Editor.new()
         open_file_into(mut ed, "notes.txt")
-        assert ed.buf.rope.to_str() == "hello world\nsecond line"
+        assert ed.text() == "hello world\nsecond line"
 
         let req = ed.feed_keys("wciwblood<Esc>:wq<CR>")
         let should_quit = execute_io_request(mut ed, req)
         assert should_quit
-        assert !ed.buf.is_dirty()
+        assert !ed.is_dirty()
 
         let saved = std.sys.Fs.read_text("notes.txt")?
         assert saved == "hello blood\nsecond line"

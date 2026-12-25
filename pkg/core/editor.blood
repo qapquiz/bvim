@@ -42,6 +42,8 @@ priv enum Awaiting {
     ReplaceChar,
     TextObj { inner: bool },
     RegName,
+    MarkSet,
+    MarkJump { linewise: bool },
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -75,8 +77,9 @@ pub struct EditorOptions {
 
 /// Pure, capability-free modal editor state machine.
 pub struct Editor {
-    pub buf: bvim.text.Buffer,
-    pub path: Option<str>,
+    pub buffers: Vec<BufferSlot>,
+    pub active_buf: u64,
+    priv next_buf_id: u64,
     pub mode: Mode,
     pub cursor: u64,
     pub desired_col: u64,
@@ -92,6 +95,7 @@ pub struct Editor {
     pub search_pattern: str,
     pub search_forward: bool,
     pub search_matches: Vec<Range>,
+    priv jumps: JumpList,
     priv registers: Map<u32, Register>,
     priv pending_count: u64,
     priv pending_op: Option<Operator>,
@@ -110,9 +114,11 @@ pub fn Editor.new() -> Editor {
 }
 
 pub fn Editor.from_str(text: str, path: Option<str>) -> Editor {
+    let slot = BufferSlot.new(BufId { id: 1 }, text, path)
     Editor {
-        buf: bvim.text.Buffer.from_str(text),
-        path: path.clone(),
+        buffers: [move slot],
+        active_buf: 0,
+        next_buf_id: 2,
         mode: .Normal,
         cursor: 0,
         desired_col: 0,
@@ -128,6 +134,7 @@ pub fn Editor.from_str(text: str, path: Option<str>) -> Editor {
         search_pattern: "",
         search_forward: true,
         search_matches: [],
+        jumps: JumpList.new(),
         registers: Map.new<u32, Register>(),
         pending_count: 0,
         pending_op: .None,
@@ -142,6 +149,181 @@ pub fn Editor.from_str(text: str, path: Option<str>) -> Editor {
     }
 }
 
+pub fn Editor.text(ed: Editor) -> str {
+    ed.buffers[ed.active_buf].buf.rope.to_str()
+}
+
+pub fn Editor.is_dirty(ed: Editor) -> bool {
+    ed.buffers[ed.active_buf].buf.is_dirty()
+}
+
+pub fn Editor.any_dirty(ed: Editor) -> bool {
+    for b in ed.buffers {
+        if b.buf.is_dirty() {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Editor.active_buf_id(ed: Editor) -> BufId {
+    ed.buffers[ed.active_buf].id
+}
+
+pub fn Editor.buffer_count(ed: Editor) -> u64 {
+    ed.buffers.len()
+}
+
+pub fn Editor.find_buffer_by_path(ed: Editor, path: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < ed.buffers.len() {
+        if ed.buffers[i].path is .Some(p) {
+            if p == path {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn Editor.find_buffer_by_id(ed: Editor, id: BufId) -> Option<u64> {
+    let i: u64 = 0
+    while i < ed.buffers.len() {
+        if ed.buffers[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Switch active buffer to slot `idx`, saving and restoring per-buffer cursor and scroll position.
+pub fn Editor.switch_buffer_idx(mut ed: Editor, idx: u64) {
+    if idx >= ed.buffers.len() || idx == ed.active_buf {
+        return
+    }
+    ed.buffers[ed.active_buf].saved_cursor = ed.cursor
+    ed.buffers[ed.active_buf].saved_top_line = ed.top_line
+    ed.active_buf = idx
+    let saved = ed.buffers[idx].saved_cursor
+    ed.cursor = clamp_normal_cursor(ed.buffers[idx].buf.rope, saved)
+    ed.top_line = ed.buffers[idx].saved_top_line
+    ed.left_col = 0
+    ed.mode = .Normal
+    clear_pending(mut ed)
+    update_desired_col(mut ed)
+    refresh_search_marks(mut ed)
+    ed.sync_viewport()
+}
+
+/// Open a new or existing buffer by path, reusing the initial untouched unnamed buffer if empty.
+pub fn Editor.open_buffer(mut ed: Editor, text: str, path: Option<str>) -> BufId {
+    if path is .Some(p) {
+        if ed.find_buffer_by_path(p) is .Some(existing) {
+            record_current_jump(mut ed)
+            ed.switch_buffer_idx(existing)
+            return ed.buffers[existing].id
+        }
+    }
+    let reuse_initial = ed.buffers.len() == 1
+        && ed.buffers[0].path is .None
+        && ed.buffers[0].buf.rope.is_empty()
+        && !ed.buffers[0].buf.is_dirty()
+    if reuse_initial {
+        ed.buffers[0].buf = bvim.text.Buffer.from_str(text)
+        ed.buffers[0].path = path.clone()
+        ed.buffers[0].marks = Map.new<u32, u64>()
+        ed.cursor = 0
+        ed.desired_col = 0
+        ed.top_line = 0
+        ed.left_col = 0
+        ed.mode = .Normal
+        clear_pending(mut ed)
+        refresh_search_marks(mut ed)
+        return ed.buffers[0].id
+    }
+    record_current_jump(mut ed)
+    ed.buffers[ed.active_buf].saved_cursor = ed.cursor
+    ed.buffers[ed.active_buf].saved_top_line = ed.top_line
+    let id = BufId { id: ed.next_buf_id }
+    ed.next_buf_id += 1
+    let slot = BufferSlot.new(id, text, path)
+    ed.buffers.push(move slot)
+    ed.active_buf = ed.buffers.len() - 1
+    ed.cursor = 0
+    ed.desired_col = 0
+    ed.top_line = 0
+    ed.left_col = 0
+    ed.mode = .Normal
+    clear_pending(mut ed)
+    refresh_search_marks(mut ed)
+    id
+}
+
+pub fn Editor.open_empty_file(mut ed: Editor, path: str) {
+    let _ = ed.open_buffer("", .Some(path.clone()))
+    ed.set_message("\"$path\" [New File]", false)
+}
+
+pub fn Editor.close_active_buffer(mut ed: Editor, force: bool) -> bool {
+    if !force && ed.is_dirty() {
+        ed.set_message("No write since last change for buffer (add ! to override)", true)
+        return false
+    }
+    if ed.buffers.len() <= 1 {
+        let id = BufId { id: ed.next_buf_id }
+        ed.next_buf_id += 1
+        ed.buffers = [BufferSlot.new(id, "", .None)]
+        ed.active_buf = 0
+        ed.cursor = 0
+        ed.desired_col = 0
+        ed.top_line = 0
+        ed.mode = .Normal
+        clear_pending(mut ed)
+        refresh_search_marks(mut ed)
+        return true
+    }
+    let drop_idx = ed.active_buf
+    let old = std.mem.replace(mut ed.buffers, [])
+    let kept: Vec<BufferSlot> = []
+    let i: u64 = 0
+    old.reverse()
+    while (try old.pop()).ok() is .Some(slot) {
+        if i != drop_idx {
+            kept.push(move slot)
+        }
+        i += 1
+    }
+    ed.buffers = move kept
+    ed.active_buf = if drop_idx >= ed.buffers.len() { ed.buffers.len() - 1 } else { drop_idx }
+    let saved = ed.buffers[ed.active_buf].saved_cursor
+    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, saved)
+    ed.top_line = ed.buffers[ed.active_buf].saved_top_line
+    ed.mode = .Normal
+    clear_pending(mut ed)
+    update_desired_col(mut ed)
+    refresh_search_marks(mut ed)
+    ed.sync_viewport()
+    true
+}
+
+pub fn Editor.buffer_list_summary(ed: Editor) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < ed.buffers.len() {
+        if i > 0 {
+            out.push_str("  ")
+        }
+        let mark = if i == ed.active_buf { "*" } else { "" }
+        let dirty = if ed.buffers[i].buf.is_dirty() { "+" } else { "" }
+        let name = ed.buffers[i].display_name()
+        out.push_str("${i + 1}${mark}:${name}${dirty}")
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
 pub fn Editor.set_viewport(mut ed: Editor, rows: u64, cols: u64) {
     ed.viewport_rows = if rows > 0 { rows } else { 1 }
     ed.viewport_cols = if cols > 0 { cols } else { 1 }
@@ -149,14 +331,11 @@ pub fn Editor.set_viewport(mut ed: Editor, rows: u64, cols: u64) {
 }
 
 pub fn Editor.display_name(ed: Editor) -> str {
-    match ed.path {
-        .Some(p) => p.clone(),
-        .None => "[No Name]",
-    }
+    ed.buffers[ed.active_buf].display_name()
 }
 
 pub fn Editor.cursor_position(ed: Editor) -> bvim.text.Position {
-    ed.buf.rope.byte_to_position(ed.cursor)
+    ed.buffers[ed.active_buf].buf.rope.byte_to_position(ed.cursor)
 }
 
 /// Active visual selection byte range when in Visual or VisualLine mode.
@@ -166,19 +345,19 @@ pub fn Editor.visual_range(ed: Editor) -> Option<Range> {
         let b = ed.cursor
         let lo = if a <= b { a } else { b }
         let hi_incl = if a <= b { b } else { a }
-        let hi = if hi_incl < ed.buf.rope.byte_len() {
-            ed.buf.rope.next_char_boundary(hi_incl)
+        let hi = if hi_incl < ed.buffers[ed.active_buf].buf.rope.byte_len() {
+            ed.buffers[ed.active_buf].buf.rope.next_char_boundary(hi_incl)
         } else {
             hi_incl
         }
         return .Some(Range { start: lo, end: hi, linewise: false })
     }
     if ed.mode == .VisualLine {
-        let l0 = ed.buf.rope.byte_to_line(ed.visual_anchor)
-        let l1 = ed.buf.rope.byte_to_line(ed.cursor)
+        let l0 = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.visual_anchor)
+        let l1 = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
         let lo_l = if l0 <= l1 { l0 } else { l1 }
         let hi_l = if l0 <= l1 { l1 } else { l0 }
-        return .Some(line_range_bytes(ed.buf.rope, lo_l, hi_l))
+        return .Some(line_range_bytes(ed.buffers[ed.active_buf].buf.rope, lo_l, hi_l))
     }
     .None
 }
@@ -197,30 +376,22 @@ pub fn Editor.set_message(mut ed: Editor, msg: str, is_err: bool) {
 
 /// Load fresh text from host FS after an `IoRequest.Open`.
 pub fn Editor.load_file_contents(mut ed: Editor, text: str, path: str) {
-    ed.buf = bvim.text.Buffer.from_str(text)
-    ed.path = .Some(path.clone())
-    ed.cursor = 0
-    ed.desired_col = 0
-    ed.top_line = 0
-    ed.left_col = 0
-    ed.mode = .Normal
-    clear_pending(mut ed)
-    ed.search_matches = []
-    let lines = ed.buf.rope.line_count()
-    let bytes = ed.buf.rope.byte_len()
+    let _ = ed.open_buffer(text, .Some(path.clone()))
+    let lines = ed.buffers[ed.active_buf].buf.rope.line_count()
+    let bytes = ed.buffers[ed.active_buf].buf.rope.byte_len()
     ed.set_message("\"$path\" ${lines}L, ${bytes}B", false)
 }
 
 /// Mark buffer saved after host completes `IoRequest.Write`.
 pub fn Editor.notify_written(mut ed: Editor, path: str, bytes: u64) {
-    ed.path = .Some(path.clone())
-    ed.buf.mark_saved()
-    let lines = ed.buf.rope.line_count()
+    ed.buffers[ed.active_buf].path = .Some(path.clone())
+    ed.buffers[ed.active_buf].buf.mark_saved()
+    let lines = ed.buffers[ed.active_buf].buf.rope.line_count()
     ed.set_message("\"$path\" ${lines}L, ${bytes}B written", false)
 }
 
 pub fn Editor.sync_viewport(mut ed: Editor) {
-    let pos = ed.buf.rope.byte_to_position(ed.cursor)
+    let pos = ed.buffers[ed.active_buf].buf.rope.byte_to_position(ed.cursor)
     let rows = if ed.viewport_rows > 0 { ed.viewport_rows } else { 1 }
     let eff_off = if ed.options.scrolloff * 2 >= rows {
         (rows - 1) / 2
@@ -278,7 +449,7 @@ priv fn effective_count(ed: Editor) -> u64 {
 }
 
 priv fn update_desired_col(mut ed: Editor) {
-    let pos = ed.buf.rope.byte_to_position(ed.cursor)
+    let pos = ed.buffers[ed.active_buf].buf.rope.byte_to_position(ed.cursor)
     ed.desired_col = pos.char_col
 }
 
@@ -350,12 +521,12 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                 let cnt = effective_count(ed)
                 clear_pending(mut ed)
                 let start = ed.cursor
-                let line = ed.buf.rope.byte_to_line(start)
-                let line_end = ed.buf.rope.line_end_byte(line)
+                let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(start)
+                let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
                 let end = start
                 let k: u64 = 0
                 while k < cnt && end < line_end {
-                    end = ed.buf.rope.next_char_boundary(end)
+                    end = ed.buffers[ed.active_buf].buf.rope.next_char_boundary(end)
                     k += 1
                 }
                 if k == cnt && end > start {
@@ -366,7 +537,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                     }
                     let repl_str = rep.to_str() ?? ""
                     let new_cur = start + repl_str.len() - s.len()
-                    let _ = ed.buf.replace_range(start, end, repl_str, start, new_cur)
+                    let _ = ed.buffers[ed.active_buf].buf.replace_range(start, end, repl_str, start, new_cur)
                     ed.cursor = new_cur
                     update_desired_col(mut ed)
                     push_edit_recording(mut ed, key)
@@ -383,7 +554,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
             if key.code is .Char { ch } && !key.ctrl && !key.alt {
                 ed.last_find = .Some(FindHistory { target: ch, forward, till })
                 let cnt = effective_count(ed)
-                if find_char_on_line(ed.buf.rope, ed.cursor, ch, forward, till, cnt) is .Some(dest) {
+                if find_char_on_line(ed.buffers[ed.active_buf].buf.rope, ed.cursor, ch, forward, till, cnt) is .Some(dest) {
                     push_edit_recording(mut ed, key)
                     apply_motion(mut ed, dest, true, false)
                 } else {
@@ -398,7 +569,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
             ed.awaiting = .None
             if key.code is .Char { ch } && !key.ctrl && !key.alt {
                 if ed.pending_op is .Some(op) {
-                    if compute_text_object(ed.buf.rope, ed.cursor, inner, ch) is .Some(rng) {
+                    if compute_text_object(ed.buffers[ed.active_buf].buf.rope, ed.cursor, inner, ch) is .Some(rng) {
                         push_edit_recording(mut ed, key)
                         apply_operator_range(mut ed, op, rng)
                     }
@@ -410,13 +581,45 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         .GPrefix => {
             ed.awaiting = .None
             if key.code is .Char { ch } && ch == 103 && !key.ctrl {
+                record_current_jump(mut ed)
                 let target_line: u64 = if ed.pending_count > 0 { ed.pending_count - 1 } else { 0 }
-                let lc = ed.buf.rope.line_count()
+                let lc = ed.buffers[ed.active_buf].buf.rope.line_count()
                 let clamped = if target_line >= lc { lc - 1 } else { target_line }
-                let dest = line_first_non_blank(ed.buf.rope, clamped)
+                let dest = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, clamped)
                 push_edit_recording(mut ed, key)
                 apply_motion(mut ed, dest, false, true)
                 return .None
+            }
+            clear_pending(mut ed)
+            return .None
+        },
+        .MarkSet => {
+            ed.awaiting = .None
+            if key.code is .Char { ch } && ch >= 97 && ch <= 122 && !key.ctrl && !key.alt {
+                ed.buffers[ed.active_buf].marks.insert(ch, ed.cursor)
+                let label = scalar_to_str(ch)
+                ed.set_message("Mark '$label' set", false)
+            }
+            clear_pending(mut ed)
+            return .None
+        },
+        .MarkJump { linewise } => {
+            ed.awaiting = .None
+            if key.code is .Char { ch } && ch >= 97 && ch <= 122 && !key.ctrl && !key.alt {
+                if ed.buffers[ed.active_buf].marks.get_view(ch) is .Some(mpos) {
+                    let target_byte = mpos
+                    record_current_jump(mut ed)
+                    let dest: u64 = if linewise {
+                        let ln = ed.buffers[ed.active_buf].buf.rope.byte_to_line(target_byte)
+                        line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, ln)
+                    } else {
+                        clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, target_byte)
+                    }
+                    apply_motion(mut ed, dest, false, linewise)
+                    return .None
+                }
+                let label = scalar_to_str(ch)
+                ed.set_message("Mark '$label' not set", true)
             }
             clear_pending(mut ed)
             return .None
@@ -427,11 +630,28 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     // Ctrl bindings
     if key.ctrl {
         if key.code is .Char { ch } {
+            if ch == 111 {
+                // <C-o>: jump backward
+                clear_pending(mut ed)
+                let cur_id = ed.active_buf_id()
+                if ed.jumps.jump_back(cur_id, ed.cursor) is .Some(entry) {
+                    goto_jump_entry(mut ed, entry)
+                }
+                return .None
+            }
+            if ch == 105 {
+                // <C-i>: jump forward
+                clear_pending(mut ed)
+                if ed.jumps.jump_forward() is .Some(entry) {
+                    goto_jump_entry(mut ed, entry)
+                }
+                return .None
+            }
             if ch == 114 {
                 // <C-r>: redo
                 clear_pending(mut ed)
-                if ed.buf.redo_step() is .Some(c) {
-                    ed.cursor = clamp_normal_cursor(ed.buf.rope, c)
+                if ed.buffers[ed.active_buf].buf.redo_step() is .Some(c) {
+                    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, c)
                     update_desired_col(mut ed)
                     refresh_search_marks(mut ed)
                     ed.set_message("Redo", false)
@@ -444,7 +664,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                 // <C-d>: half page down
                 let half = if ed.viewport_rows > 2 { ed.viewport_rows / 2 } else { 1 }
                 let cnt = effective_count(ed) * half
-                let dest = move_vertical(ed.buf.rope, ed.cursor, true, cnt, ed.desired_col, false)
+                let dest = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, true, cnt, ed.desired_col, false)
                 apply_motion(mut ed, dest, false, true)
                 return .None
             }
@@ -452,7 +672,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                 // <C-u>: half page up
                 let half = if ed.viewport_rows > 2 { ed.viewport_rows / 2 } else { 1 }
                 let cnt = effective_count(ed) * half
-                let dest = move_vertical(ed.buf.rope, ed.cursor, false, cnt, ed.desired_col, false)
+                let dest = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, false, cnt, ed.desired_col, false)
                 apply_motion(mut ed, dest, false, true)
                 return .None
             }
@@ -463,45 +683,45 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     // Arrow / nav keys
     match key.code {
         .Left => {
-            let dest = move_left(ed.buf.rope, ed.cursor, effective_count(ed))
+            let dest = move_left(ed.buffers[ed.active_buf].buf.rope, ed.cursor, effective_count(ed))
             apply_motion(mut ed, dest, false, false)
             return .None
         },
         .Right => {
-            let dest = move_right(ed.buf.rope, ed.cursor, effective_count(ed), ed.pending_op is .Some(_))
+            let dest = move_right(ed.buffers[ed.active_buf].buf.rope, ed.cursor, effective_count(ed), ed.pending_op is .Some(_))
             apply_motion(mut ed, dest, false, false)
             return .None
         },
         .Up => {
-            let dest = move_vertical(ed.buf.rope, ed.cursor, false, effective_count(ed), ed.desired_col, false)
+            let dest = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, false, effective_count(ed), ed.desired_col, false)
             apply_motion_preserve_col(mut ed, dest, true)
             return .None
         },
         .Down => {
-            let dest = move_vertical(ed.buf.rope, ed.cursor, true, effective_count(ed), ed.desired_col, false)
+            let dest = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, true, effective_count(ed), ed.desired_col, false)
             apply_motion_preserve_col(mut ed, dest, true)
             return .None
         },
         .Home => {
-            let line = ed.buf.rope.byte_to_line(ed.cursor)
-            apply_motion(mut ed, ed.buf.rope.line_to_byte(line), false, false)
+            let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+            apply_motion(mut ed, ed.buffers[ed.active_buf].buf.rope.line_to_byte(line), false, false)
             return .None
         },
         .End => {
-            let line = ed.buf.rope.byte_to_line(ed.cursor)
-            let dest = clamp_normal_cursor(ed.buf.rope, ed.buf.rope.line_end_byte(line))
+            let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+            let dest = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, ed.buffers[ed.active_buf].buf.rope.line_end_byte(line))
             apply_motion(mut ed, dest, true, false)
             return .None
         },
         .PageDown => {
             let step = if ed.viewport_rows > 1 { ed.viewport_rows - 1 } else { 1 }
-            let dest = move_vertical(ed.buf.rope, ed.cursor, true, step, ed.desired_col, false)
+            let dest = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, true, step, ed.desired_col, false)
             apply_motion_preserve_col(mut ed, dest, true)
             return .None
         },
         .PageUp => {
             let step = if ed.viewport_rows > 1 { ed.viewport_rows - 1 } else { 1 }
-            let dest = move_vertical(ed.buf.rope, ed.cursor, false, step, ed.desired_col, false)
+            let dest = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, false, step, ed.desired_col, false)
             apply_motion_preserve_col(mut ed, dest, true)
             return .None
         },
@@ -565,9 +785,9 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         if ed.pending_op is .Some(prev_op) {
             if prev_op == op {
                 let cnt = effective_count(ed)
-                let cur_line = ed.buf.rope.byte_to_line(ed.cursor)
+                let cur_line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
                 let end_line = cur_line + cnt - 1
-                let rng = line_range_bytes(ed.buf.rope, cur_line, end_line)
+                let rng = line_range_bytes(ed.buffers[ed.active_buf].buf.rope, cur_line, end_line)
                 push_edit_recording(mut ed, key)
                 apply_operator_range(mut ed, op, rng)
             }
@@ -584,72 +804,72 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     // Motions
     if ch == 104 {
         // h
-        let dest = move_left(ed.buf.rope, ed.cursor, effective_count(ed))
+        let dest = move_left(ed.buffers[ed.active_buf].buf.rope, ed.cursor, effective_count(ed))
         push_edit_recording(mut ed, key)
         apply_motion(mut ed, dest, false, false)
         return .None
     }
     if ch == 108 {
         // l
-        let dest = move_right(ed.buf.rope, ed.cursor, effective_count(ed), ed.pending_op is .Some(_))
+        let dest = move_right(ed.buffers[ed.active_buf].buf.rope, ed.cursor, effective_count(ed), ed.pending_op is .Some(_))
         push_edit_recording(mut ed, key)
         apply_motion(mut ed, dest, false, false)
         return .None
     }
     if ch == 106 {
         // j
-        let dest = move_vertical(ed.buf.rope, ed.cursor, true, effective_count(ed), ed.desired_col, false)
+        let dest = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, true, effective_count(ed), ed.desired_col, false)
         push_edit_recording(mut ed, key)
         apply_motion_preserve_col(mut ed, dest, true)
         return .None
     }
     if ch == 107 {
         // k
-        let dest = move_vertical(ed.buf.rope, ed.cursor, false, effective_count(ed), ed.desired_col, false)
+        let dest = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, false, effective_count(ed), ed.desired_col, false)
         push_edit_recording(mut ed, key)
         apply_motion_preserve_col(mut ed, dest, true)
         return .None
     }
     if ch == 119 {
         // w
-        let dest = move_word_forward(ed.buf.rope, ed.cursor, effective_count(ed))
+        let dest = move_word_forward(ed.buffers[ed.active_buf].buf.rope, ed.cursor, effective_count(ed))
         push_edit_recording(mut ed, key)
         apply_motion(mut ed, dest, false, false)
         return .None
     }
     if ch == 98 {
         // b
-        let dest = move_word_backward(ed.buf.rope, ed.cursor, effective_count(ed))
+        let dest = move_word_backward(ed.buffers[ed.active_buf].buf.rope, ed.cursor, effective_count(ed))
         push_edit_recording(mut ed, key)
         apply_motion(mut ed, dest, false, false)
         return .None
     }
     if ch == 101 {
         // e
-        let dest = move_word_end(ed.buf.rope, ed.cursor, effective_count(ed))
+        let dest = move_word_end(ed.buffers[ed.active_buf].buf.rope, ed.cursor, effective_count(ed))
         push_edit_recording(mut ed, key)
         apply_motion(mut ed, dest, true, false)
         return .None
     }
     if ch == 48 {
         // 0
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
         push_edit_recording(mut ed, key)
-        apply_motion(mut ed, ed.buf.rope.line_to_byte(line), false, false)
+        apply_motion(mut ed, ed.buffers[ed.active_buf].buf.rope.line_to_byte(line), false, false)
         return .None
     }
     if ch == 94 {
         // ^
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
         push_edit_recording(mut ed, key)
-        apply_motion(mut ed, line_first_non_blank(ed.buf.rope, line), false, false)
+        apply_motion(mut ed, line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, line), false, false)
         return .None
     }
     if ch == 36 {
         // $
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        let eol = ed.buf.rope.line_end_byte(line)
-        let dest = if ed.pending_op is .Some(_) { eol } else { clamp_normal_cursor(ed.buf.rope, eol) }
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let eol = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
+        let dest = if ed.pending_op is .Some(_) { eol } else { clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, eol) }
         push_edit_recording(mut ed, key)
         apply_motion(mut ed, dest, false, false)
         return .None
@@ -662,14 +882,15 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     }
     if ch == 71 {
         // G
-        let lc = ed.buf.rope.line_count()
+        record_current_jump(mut ed)
+        let lc = ed.buffers[ed.active_buf].buf.rope.line_count()
         let target: u64 = if ed.pending_count > 0 {
             let t = ed.pending_count - 1
             if t >= lc { lc - 1 } else { t }
         } else {
             lc - 1
         }
-        let dest = line_first_non_blank(ed.buf.rope, target)
+        let dest = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, target)
         push_edit_recording(mut ed, key)
         apply_motion(mut ed, dest, false, true)
         return .None
@@ -688,7 +909,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         if ed.last_find is .Some(h) {
             let fwd = if ch == 59 { h.forward } else { !h.forward }
             let cnt = effective_count(ed)
-            if find_char_on_line(ed.buf.rope, ed.cursor, h.target, fwd, h.till, cnt) is .Some(dest) {
+            if find_char_on_line(ed.buffers[ed.active_buf].buf.rope, ed.cursor, h.target, fwd, h.till, cnt) is .Some(dest) {
                 push_edit_recording(mut ed, key)
                 apply_motion(mut ed, dest, true, false)
                 return .None
@@ -699,14 +920,14 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     }
     if ch == 123 || ch == 125 {
         // { / }
-        let dest = move_paragraph(ed.buf.rope, ed.cursor, ch == 125, effective_count(ed))
+        let dest = move_paragraph(ed.buffers[ed.active_buf].buf.rope, ed.cursor, ch == 125, effective_count(ed))
         push_edit_recording(mut ed, key)
         apply_motion(mut ed, dest, false, true)
         return .None
     }
     if ch == 37 {
         // %
-        if match_bracket(ed.buf.rope, ed.cursor) is .Some(dest) {
+        if match_bracket(ed.buffers[ed.active_buf].buf.rope, ed.cursor) is .Some(dest) {
             push_edit_recording(mut ed, key)
             apply_motion(mut ed, dest, true, false)
             return .None
@@ -734,10 +955,10 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         // a: append after cursor
         clear_pending(mut ed)
         start_edit_recording(mut ed, key)
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        let line_end = ed.buf.rope.line_end_byte(line)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
         if ed.cursor < line_end {
-            ed.cursor = ed.buf.rope.next_char_boundary(ed.cursor)
+            ed.cursor = ed.buffers[ed.active_buf].buf.rope.next_char_boundary(ed.cursor)
         }
         enter_insert(mut ed)
         return .None
@@ -746,8 +967,8 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         // I: insert at first non-blank
         clear_pending(mut ed)
         start_edit_recording(mut ed, key)
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        ed.cursor = line_first_non_blank(ed.buf.rope, line)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        ed.cursor = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, line)
         enter_insert(mut ed)
         return .None
     }
@@ -755,8 +976,8 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         // A: append at end of line
         clear_pending(mut ed)
         start_edit_recording(mut ed, key)
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        ed.cursor = ed.buf.rope.line_end_byte(line)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        ed.cursor = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
         enter_insert(mut ed)
         return .None
     }
@@ -764,13 +985,13 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         // o: open line below
         clear_pending(mut ed)
         start_edit_recording(mut ed, key)
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        let indent = leading_whitespace(ed.buf.rope.line_str(line))
-        let line_end = ed.buf.rope.line_end_byte(line)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let indent = leading_whitespace(ed.buffers[ed.active_buf].buf.rope.line_str(line))
+        let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
         let ins = "\n$indent"
         let before = ed.cursor
-        ed.buf.begin_group(before)
-        let _ = ed.buf.replace_range(line_end, line_end, ins, before, line_end + ins.len())
+        ed.buffers[ed.active_buf].buf.begin_group(before)
+        let _ = ed.buffers[ed.active_buf].buf.replace_range(line_end, line_end, ins, before, line_end + ins.len())
         ed.cursor = line_end + ins.len()
         ed.mode = .Insert
         update_desired_col(mut ed)
@@ -780,13 +1001,13 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         // O: open line above
         clear_pending(mut ed)
         start_edit_recording(mut ed, key)
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        let indent = leading_whitespace(ed.buf.rope.line_str(line))
-        let line_start = ed.buf.rope.line_to_byte(line)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let indent = leading_whitespace(ed.buffers[ed.active_buf].buf.rope.line_str(line))
+        let line_start = ed.buffers[ed.active_buf].buf.rope.line_to_byte(line)
         let ins = "$indent\n"
         let before = ed.cursor
-        ed.buf.begin_group(before)
-        let _ = ed.buf.replace_range(line_start, line_start, ins, before, line_start + indent.len())
+        ed.buffers[ed.active_buf].buf.begin_group(before)
+        let _ = ed.buffers[ed.active_buf].buf.replace_range(line_start, line_start, ins, before, line_start + indent.len())
         ed.cursor = line_start + indent.len()
         ed.mode = .Insert
         update_desired_col(mut ed)
@@ -796,20 +1017,20 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         // x / X: delete char under / before cursor
         let cnt = effective_count(ed)
         start_edit_recording(mut ed, key)
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        let line_start = ed.buf.rope.line_to_byte(line)
-        let line_end = ed.buf.rope.line_end_byte(line)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let line_start = ed.buffers[ed.active_buf].buf.rope.line_to_byte(line)
+        let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
         if ch == 120 {
             let end = ed.cursor
             let k: u64 = 0
             while k < cnt && end < line_end {
-                end = ed.buf.rope.next_char_boundary(end)
+                end = ed.buffers[ed.active_buf].buf.rope.next_char_boundary(end)
                 k += 1
             }
             if end > ed.cursor {
-                let del = ed.buf.replace_range(ed.cursor, end, "", ed.cursor, ed.cursor)
+                let del = ed.buffers[ed.active_buf].buf.replace_range(ed.cursor, end, "", ed.cursor, ed.cursor)
                 store_register(mut ed, del, false, false)
-                ed.cursor = clamp_normal_cursor(ed.buf.rope, ed.cursor)
+                ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, ed.cursor)
                 update_desired_col(mut ed)
                 refresh_search_marks(mut ed)
             }
@@ -817,13 +1038,13 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
             let start = ed.cursor
             let k: u64 = 0
             while k < cnt && start > line_start {
-                start = ed.buf.rope.prev_char_boundary(start)
+                start = ed.buffers[ed.active_buf].buf.rope.prev_char_boundary(start)
                 k += 1
             }
             if start < ed.cursor {
-                let del = ed.buf.replace_range(start, ed.cursor, "", ed.cursor, start)
+                let del = ed.buffers[ed.active_buf].buf.replace_range(start, ed.cursor, "", ed.cursor, start)
                 store_register(mut ed, del, false, false)
-                ed.cursor = clamp_normal_cursor(ed.buf.rope, start)
+                ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, start)
                 update_desired_col(mut ed)
                 refresh_search_marks(mut ed)
             }
@@ -841,8 +1062,8 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     if ch == 68 {
         // D: delete to end of line
         start_edit_recording(mut ed, key)
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        let line_end = ed.buf.rope.line_end_byte(line)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
         apply_operator_range(mut ed, .Delete, Range { start: ed.cursor, end: line_end, linewise: false })
         clear_pending(mut ed)
         return .None
@@ -850,16 +1071,16 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     if ch == 67 {
         // C: change to end of line
         start_edit_recording(mut ed, key)
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        let line_end = ed.buf.rope.line_end_byte(line)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
         apply_operator_range(mut ed, .Change, Range { start: ed.cursor, end: line_end, linewise: false })
         clear_pending(mut ed)
         return .None
     }
     if ch == 89 {
         // Y: yank current line
-        let cur_line = ed.buf.rope.byte_to_line(ed.cursor)
-        let rng = line_range_bytes(ed.buf.rope, cur_line, cur_line)
+        let cur_line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let rng = line_range_bytes(ed.buffers[ed.active_buf].buf.rope, cur_line, cur_line)
         apply_operator_range(mut ed, .Yank, rng)
         clear_pending(mut ed)
         return .None
@@ -867,9 +1088,9 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     if ch == 115 {
         // s: substitute char
         start_edit_recording(mut ed, key)
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        let line_end = ed.buf.rope.line_end_byte(line)
-        let end = if ed.cursor < line_end { ed.buf.rope.next_char_boundary(ed.cursor) } else { ed.cursor }
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
+        let end = if ed.cursor < line_end { ed.buffers[ed.active_buf].buf.rope.next_char_boundary(ed.cursor) } else { ed.cursor }
         apply_operator_range(mut ed, .Change, Range { start: ed.cursor, end, linewise: false })
         clear_pending(mut ed)
         return .None
@@ -877,8 +1098,8 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     if ch == 83 {
         // S: substitute line
         start_edit_recording(mut ed, key)
-        let cur_line = ed.buf.rope.byte_to_line(ed.cursor)
-        let rng = line_range_bytes(ed.buf.rope, cur_line, cur_line)
+        let cur_line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let rng = line_range_bytes(ed.buffers[ed.active_buf].buf.rope, cur_line, cur_line)
         apply_operator_range(mut ed, .Change, rng)
         clear_pending(mut ed)
         return .None
@@ -903,34 +1124,34 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
             let payload = rep.to_str() ?? ""
             let before = ed.cursor
             if linewise {
-                let line = ed.buf.rope.byte_to_line(ed.cursor)
+                let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
                 let clean = strip_trailing_newline(payload)
                 if ch == 112 {
-                    let eol = ed.buf.rope.line_end_byte(line)
+                    let eol = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
                     let ins = "\n$clean"
                     let target = line_first_non_blank_in_str(clean)
                     let new_cur = eol + 1 + target
-                    let _ = ed.buf.replace_range(eol, eol, ins, before, new_cur)
-                    ed.cursor = clamp_normal_cursor(ed.buf.rope, new_cur)
+                    let _ = ed.buffers[ed.active_buf].buf.replace_range(eol, eol, ins, before, new_cur)
+                    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, new_cur)
                 } else {
-                    let sol = ed.buf.rope.line_to_byte(line)
+                    let sol = ed.buffers[ed.active_buf].buf.rope.line_to_byte(line)
                     let ins = "$clean\n"
                     let target = line_first_non_blank_in_str(clean)
                     let new_cur = sol + target
-                    let _ = ed.buf.replace_range(sol, sol, ins, before, new_cur)
-                    ed.cursor = clamp_normal_cursor(ed.buf.rope, new_cur)
+                    let _ = ed.buffers[ed.active_buf].buf.replace_range(sol, sol, ins, before, new_cur)
+                    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, new_cur)
                 }
             } else {
-                let line = ed.buf.rope.byte_to_line(ed.cursor)
-                let line_end = ed.buf.rope.line_end_byte(line)
+                let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+                let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
                 let ins_at: u64 = if ch == 112 && ed.cursor < line_end {
-                    ed.buf.rope.next_char_boundary(ed.cursor)
+                    ed.buffers[ed.active_buf].buf.rope.next_char_boundary(ed.cursor)
                 } else {
                     ed.cursor
                 }
                 let end_cur = ins_at + payload.len()
-                let _ = ed.buf.replace_range(ins_at, ins_at, payload, before, end_cur)
-                ed.cursor = clamp_normal_cursor(ed.buf.rope, ed.buf.rope.prev_char_boundary(end_cur))
+                let _ = ed.buffers[ed.active_buf].buf.replace_range(ins_at, ins_at, payload, before, end_cur)
+                ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, ed.buffers[ed.active_buf].buf.rope.prev_char_boundary(end_cur))
             }
             update_desired_col(mut ed)
             refresh_search_marks(mut ed)
@@ -941,17 +1162,17 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     }
     if ch == 74 {
         // J: join current line with next line
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        if line + 1 < ed.buf.rope.line_count() {
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        if line + 1 < ed.buffers[ed.active_buf].buf.rope.line_count() {
             start_edit_recording(mut ed, key)
-            let eol = ed.buf.rope.line_end_byte(line)
-            let next_start = ed.buf.rope.line_to_byte(line + 1)
-            let next_nonblank = line_first_non_blank(ed.buf.rope, line + 1)
-            let next_line_empty = ed.buf.rope.line_len_bytes(line + 1) == 0
+            let eol = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
+            let next_start = ed.buffers[ed.active_buf].buf.rope.line_to_byte(line + 1)
+            let next_nonblank = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, line + 1)
+            let next_line_empty = ed.buffers[ed.active_buf].buf.rope.line_len_bytes(line + 1) == 0
             let del_end = if next_line_empty { next_start } else { next_nonblank }
-            let sep = if ed.buf.rope.line_len_bytes(line) > 0 && !next_line_empty { " " } else { "" }
-            let _ = ed.buf.replace_range(eol, del_end, sep, ed.cursor, eol)
-            ed.cursor = clamp_normal_cursor(ed.buf.rope, eol)
+            let sep = if ed.buffers[ed.active_buf].buf.rope.line_len_bytes(line) > 0 && !next_line_empty { " " } else { "" }
+            let _ = ed.buffers[ed.active_buf].buf.replace_range(eol, del_end, sep, ed.cursor, eol)
+            ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, eol)
             update_desired_col(mut ed)
             refresh_search_marks(mut ed)
             finish_edit_recording(mut ed)
@@ -962,8 +1183,8 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     if ch == 117 {
         // u: undo
         clear_pending(mut ed)
-        if ed.buf.undo_step(ed.cursor) is .Some(c) {
-            ed.cursor = clamp_normal_cursor(ed.buf.rope, c)
+        if ed.buffers[ed.active_buf].buf.undo_step(ed.cursor) is .Some(c) {
+            ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, c)
             update_desired_col(mut ed)
             refresh_search_marks(mut ed)
             ed.set_message("Undo", false)
@@ -999,6 +1220,17 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         ed.mode = .VisualLine
         return .None
     }
+    if ch == 109 {
+        // m{a-z}: set buffer-local mark
+        clear_pending(mut ed)
+        ed.awaiting = .MarkSet
+        return .None
+    }
+    if ch == 96 || ch == 39 {
+        // `{a-z} or '{a-z}: jump to mark
+        ed.awaiting = .MarkJump { linewise: ch == 39 }
+        return .None
+    }
     if ch == 58 {
         // : command line
         clear_pending(mut ed)
@@ -1023,7 +1255,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     if ch == 42 {
         // * search word under cursor
         clear_pending(mut ed)
-        let word = word_under_cursor(ed.buf.rope, ed.cursor)
+        let word = word_under_cursor(ed.buffers[ed.active_buf].buf.rope, ed.cursor)
         if !word.is_empty() {
             ed.search_pattern = word
             ed.search_forward = true
@@ -1038,7 +1270,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
 }
 
 priv fn enter_insert(mut ed: Editor) {
-    ed.buf.begin_group(ed.cursor)
+    ed.buffers[ed.active_buf].buf.begin_group(ed.cursor)
     ed.mode = .Insert
     update_desired_col(mut ed)
 }
@@ -1047,13 +1279,13 @@ priv fn handle_insert(mut ed: Editor, key: KeyEvent) -> IoRequest {
     push_edit_recording(mut ed, key)
     if key.code == .Escape {
         ed.mode = .Normal
-        let line = ed.buf.rope.byte_to_line(ed.cursor)
-        let line_start = ed.buf.rope.line_to_byte(line)
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let line_start = ed.buffers[ed.active_buf].buf.rope.line_to_byte(line)
         if ed.cursor > line_start {
-            ed.cursor = ed.buf.rope.prev_char_boundary(ed.cursor)
+            ed.cursor = ed.buffers[ed.active_buf].buf.rope.prev_char_boundary(ed.cursor)
         }
-        ed.cursor = clamp_normal_cursor(ed.buf.rope, ed.cursor)
-        ed.buf.commit_group(ed.cursor)
+        ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, ed.cursor)
+        ed.buffers[ed.active_buf].buf.commit_group(ed.cursor)
         update_desired_col(mut ed)
         finish_edit_recording(mut ed)
         refresh_search_marks(mut ed)
@@ -1063,24 +1295,24 @@ priv fn handle_insert(mut ed: Editor, key: KeyEvent) -> IoRequest {
     match key.code {
         .Backspace => {
             if ed.cursor > 0 {
-                let prev = ed.buf.rope.prev_char_boundary(ed.cursor)
-                let _ = ed.buf.replace_range(prev, ed.cursor, "", ed.cursor, prev)
+                let prev = ed.buffers[ed.active_buf].buf.rope.prev_char_boundary(ed.cursor)
+                let _ = ed.buffers[ed.active_buf].buf.replace_range(prev, ed.cursor, "", ed.cursor, prev)
                 ed.cursor = prev
                 update_desired_col(mut ed)
             }
         },
         .Delete => {
-            if ed.cursor < ed.buf.rope.byte_len() {
-                let next = ed.buf.rope.next_char_boundary(ed.cursor)
-                let _ = ed.buf.replace_range(ed.cursor, next, "", ed.cursor, ed.cursor)
+            if ed.cursor < ed.buffers[ed.active_buf].buf.rope.byte_len() {
+                let next = ed.buffers[ed.active_buf].buf.rope.next_char_boundary(ed.cursor)
+                let _ = ed.buffers[ed.active_buf].buf.replace_range(ed.cursor, next, "", ed.cursor, ed.cursor)
             }
         },
         .Enter => {
-            let line = ed.buf.rope.byte_to_line(ed.cursor)
-            let indent = leading_whitespace(ed.buf.rope.line_str(line))
+            let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+            let indent = leading_whitespace(ed.buffers[ed.active_buf].buf.rope.line_str(line))
             let ins = "\n$indent"
             let next = ed.cursor + ins.len()
-            let _ = ed.buf.replace_range(ed.cursor, ed.cursor, ins, ed.cursor, next)
+            let _ = ed.buffers[ed.active_buf].buf.replace_range(ed.cursor, ed.cursor, ins, ed.cursor, next)
             ed.cursor = next
             update_desired_col(mut ed)
         },
@@ -1091,29 +1323,29 @@ priv fn handle_insert(mut ed: Editor, key: KeyEvent) -> IoRequest {
                 "\t"
             }
             let next = ed.cursor + ins.len()
-            let _ = ed.buf.replace_range(ed.cursor, ed.cursor, ins, ed.cursor, next)
+            let _ = ed.buffers[ed.active_buf].buf.replace_range(ed.cursor, ed.cursor, ins, ed.cursor, next)
             ed.cursor = next
             update_desired_col(mut ed)
         },
         .Left => {
-            ed.cursor = move_left(ed.buf.rope, ed.cursor, 1)
+            ed.cursor = move_left(ed.buffers[ed.active_buf].buf.rope, ed.cursor, 1)
             update_desired_col(mut ed)
         },
         .Right => {
-            ed.cursor = move_right(ed.buf.rope, ed.cursor, 1, true)
+            ed.cursor = move_right(ed.buffers[ed.active_buf].buf.rope, ed.cursor, 1, true)
             update_desired_col(mut ed)
         },
         .Up => {
-            ed.cursor = move_vertical(ed.buf.rope, ed.cursor, false, 1, ed.desired_col, true)
+            ed.cursor = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, false, 1, ed.desired_col, true)
         },
         .Down => {
-            ed.cursor = move_vertical(ed.buf.rope, ed.cursor, true, 1, ed.desired_col, true)
+            ed.cursor = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, true, 1, ed.desired_col, true)
         },
         .Char { ch } => {
             if !key.ctrl && !key.alt {
                 let s = scalar_to_str(ch)
                 let next = ed.cursor + s.len()
-                let _ = ed.buf.replace_range(ed.cursor, ed.cursor, s, ed.cursor, next)
+                let _ = ed.buffers[ed.active_buf].buf.replace_range(ed.cursor, ed.cursor, s, ed.cursor, next)
                 ed.cursor = next
                 update_desired_col(mut ed)
             }
@@ -1208,44 +1440,44 @@ priv fn handle_normal_visual_motion(mut ed: Editor, key: KeyEvent) -> bool {
     let cnt = effective_count(ed)
     ed.pending_count = 0
     match key.code {
-        .Left => { ed.cursor = move_left(ed.buf.rope, ed.cursor, cnt); update_desired_col(mut ed); return true },
-        .Right => { ed.cursor = move_right(ed.buf.rope, ed.cursor, cnt, false); update_desired_col(mut ed); return true },
-        .Up => { ed.cursor = move_vertical(ed.buf.rope, ed.cursor, false, cnt, ed.desired_col, false); return true },
-        .Down => { ed.cursor = move_vertical(ed.buf.rope, ed.cursor, true, cnt, ed.desired_col, false); return true },
+        .Left => { ed.cursor = move_left(ed.buffers[ed.active_buf].buf.rope, ed.cursor, cnt); update_desired_col(mut ed); return true },
+        .Right => { ed.cursor = move_right(ed.buffers[ed.active_buf].buf.rope, ed.cursor, cnt, false); update_desired_col(mut ed); return true },
+        .Up => { ed.cursor = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, false, cnt, ed.desired_col, false); return true },
+        .Down => { ed.cursor = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, true, cnt, ed.desired_col, false); return true },
         .Char { ch } => {
-            if ch == 104 { ed.cursor = move_left(ed.buf.rope, ed.cursor, cnt); update_desired_col(mut ed); return true }
-            if ch == 108 { ed.cursor = move_right(ed.buf.rope, ed.cursor, cnt, false); update_desired_col(mut ed); return true }
-            if ch == 106 { ed.cursor = move_vertical(ed.buf.rope, ed.cursor, true, cnt, ed.desired_col, false); return true }
-            if ch == 107 { ed.cursor = move_vertical(ed.buf.rope, ed.cursor, false, cnt, ed.desired_col, false); return true }
-            if ch == 119 { ed.cursor = move_word_forward(ed.buf.rope, ed.cursor, cnt); update_desired_col(mut ed); return true }
-            if ch == 98 { ed.cursor = move_word_backward(ed.buf.rope, ed.cursor, cnt); update_desired_col(mut ed); return true }
-            if ch == 101 { ed.cursor = move_word_end(ed.buf.rope, ed.cursor, cnt); update_desired_col(mut ed); return true }
+            if ch == 104 { ed.cursor = move_left(ed.buffers[ed.active_buf].buf.rope, ed.cursor, cnt); update_desired_col(mut ed); return true }
+            if ch == 108 { ed.cursor = move_right(ed.buffers[ed.active_buf].buf.rope, ed.cursor, cnt, false); update_desired_col(mut ed); return true }
+            if ch == 106 { ed.cursor = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, true, cnt, ed.desired_col, false); return true }
+            if ch == 107 { ed.cursor = move_vertical(ed.buffers[ed.active_buf].buf.rope, ed.cursor, false, cnt, ed.desired_col, false); return true }
+            if ch == 119 { ed.cursor = move_word_forward(ed.buffers[ed.active_buf].buf.rope, ed.cursor, cnt); update_desired_col(mut ed); return true }
+            if ch == 98 { ed.cursor = move_word_backward(ed.buffers[ed.active_buf].buf.rope, ed.cursor, cnt); update_desired_col(mut ed); return true }
+            if ch == 101 { ed.cursor = move_word_end(ed.buffers[ed.active_buf].buf.rope, ed.cursor, cnt); update_desired_col(mut ed); return true }
             if ch == 48 {
-                let l = ed.buf.rope.byte_to_line(ed.cursor)
-                ed.cursor = ed.buf.rope.line_to_byte(l)
+                let l = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+                ed.cursor = ed.buffers[ed.active_buf].buf.rope.line_to_byte(l)
                 update_desired_col(mut ed)
                 return true
             }
             if ch == 94 {
-                let l = ed.buf.rope.byte_to_line(ed.cursor)
-                ed.cursor = line_first_non_blank(ed.buf.rope, l)
+                let l = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+                ed.cursor = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, l)
                 update_desired_col(mut ed)
                 return true
             }
             if ch == 36 {
-                let l = ed.buf.rope.byte_to_line(ed.cursor)
-                ed.cursor = clamp_normal_cursor(ed.buf.rope, ed.buf.rope.line_end_byte(l))
+                let l = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+                ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, ed.buffers[ed.active_buf].buf.rope.line_end_byte(l))
                 update_desired_col(mut ed)
                 return true
             }
             if ch == 71 {
-                let last = ed.buf.rope.line_count() - 1
-                ed.cursor = line_first_non_blank(ed.buf.rope, last)
+                let last = ed.buffers[ed.active_buf].buf.rope.line_count() - 1
+                ed.cursor = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, last)
                 update_desired_col(mut ed)
                 return true
             }
             if ch == 37 {
-                if match_bracket(ed.buf.rope, ed.cursor) is .Some(d) {
+                if match_bracket(ed.buffers[ed.active_buf].buf.rope, ed.cursor) is .Some(d) {
                     ed.cursor = d
                     update_desired_col(mut ed)
                     return true
@@ -1303,24 +1535,32 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     // Numeric line jump (`:42`)
     if (try std.num.parse_u64(cmd)).ok() is .Some(line_1) {
-        let lc = ed.buf.rope.line_count()
+        record_current_jump(mut ed)
+        let lc = ed.buffers[ed.active_buf].buf.rope.line_count()
         let target: u64 = if line_1 == 0 { 0 } else if line_1 - 1 >= lc { lc - 1 } else { line_1 - 1 }
-        ed.cursor = line_first_non_blank(ed.buf.rope, target)
+        ed.cursor = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, target)
         update_desired_col(mut ed)
         return .None
     }
     if cmd == "q" || cmd == "quit" {
-        if ed.buf.is_dirty() {
+        if ed.any_dirty() {
             ed.set_message("No write since last change (add ! to override)", true)
             return .None
         }
         return .Quit
     }
-    if cmd == "q!" || cmd == "quit!" {
+    if cmd == "q!" || cmd == "quit!" || cmd == "qa!" {
+        return .Quit
+    }
+    if cmd == "qa" || cmd == "qall" {
+        if ed.any_dirty() {
+            ed.set_message("No write since last change (add ! to override)", true)
+            return .None
+        }
         return .Quit
     }
     if cmd == "w" || cmd == "write" {
-        match ed.path {
+        match ed.buffers[ed.active_buf].path {
             .Some(p) => return .Write { path: p.clone(), quit_after: false },
             .None => {
                 ed.set_message("No file name", true)
@@ -1336,7 +1576,7 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
         }
     }
     if cmd == "wq" || cmd == "x" {
-        match ed.path {
+        match ed.buffers[ed.active_buf].path {
             .Some(p) => return .Write { path: p.clone(), quit_after: true },
             .None => {
                 ed.set_message("No file name", true)
@@ -1348,12 +1588,61 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
         let rest_v: view str = cmd[2..cmd.len()]
         let p = rest_v.to_owned().trim()
         if !p.is_empty() {
+            if ed.find_buffer_by_path(p) is .Some(existing) {
+                record_current_jump(mut ed)
+                ed.switch_buffer_idx(existing)
+                return .None
+            }
             return .Open { path: p }
         }
     }
+    if cmd == "enew" {
+        let _ = ed.open_buffer("", .None)
+        return .None
+    }
+    if cmd == "bn" || cmd == "bnext" {
+        let n = ed.buffers.len()
+        if n > 1 {
+            record_current_jump(mut ed)
+            ed.switch_buffer_idx((ed.active_buf + 1) % n)
+        }
+        return .None
+    }
+    if cmd == "bp" || cmd == "bprev" {
+        let n = ed.buffers.len()
+        if n > 1 {
+            record_current_jump(mut ed)
+            let prev = if ed.active_buf == 0 { n - 1 } else { ed.active_buf - 1 }
+            ed.switch_buffer_idx(prev)
+        }
+        return .None
+    }
+    if cmd == "bd" || cmd == "bdelete" {
+        let _ = ed.close_active_buffer(false)
+        return .None
+    }
+    if cmd == "bd!" || cmd == "bdelete!" {
+        let _ = ed.close_active_buffer(true)
+        return .None
+    }
+    if cmd == "ls" || cmd == "buffers" {
+        ed.set_message(ed.buffer_list_summary(), false)
+        return .None
+    }
+    if cmd.starts_with("b ") {
+        let rest_v: view str = cmd[2..cmd.len()]
+        let arg = rest_v.to_owned().trim()
+        if (try std.num.parse_u64(arg)).ok() is .Some(num_1) && num_1 >= 1 && num_1 <= ed.buffers.len() {
+            record_current_jump(mut ed)
+            ed.switch_buffer_idx(num_1 - 1)
+            return .None
+        }
+        ed.set_message("No such buffer: $arg", true)
+        return .None
+    }
     if cmd == "noh" || cmd == "nohlsearch" {
         ed.search_matches = []
-        ed.buf.marks.clear_namespace(SEARCH_MARK_NS)
+        ed.buffers[ed.active_buf].buf.marks.clear_namespace(SEARCH_MARK_NS)
         return .None
     }
     if cmd == "set nu" || cmd == "set number" {
@@ -1378,11 +1667,11 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
 
 priv fn apply_motion(mut ed: Editor, dest: u64, inclusive: bool, linewise: bool) {
     if ed.pending_op is .Some(op) {
-        let rng = motion_to_range(ed.buf.rope, ed.cursor, dest, inclusive, linewise)
+        let rng = motion_to_range(ed.buffers[ed.active_buf].buf.rope, ed.cursor, dest, inclusive, linewise)
         apply_operator_range(mut ed, op, rng)
         clear_pending(mut ed)
     } else {
-        ed.cursor = clamp_normal_cursor(ed.buf.rope, dest)
+        ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, dest)
         update_desired_col(mut ed)
         clear_pending(mut ed)
     }
@@ -1390,11 +1679,11 @@ priv fn apply_motion(mut ed: Editor, dest: u64, inclusive: bool, linewise: bool)
 
 priv fn apply_motion_preserve_col(mut ed: Editor, dest: u64, linewise: bool) {
     if ed.pending_op is .Some(op) {
-        let rng = motion_to_range(ed.buf.rope, ed.cursor, dest, false, linewise)
+        let rng = motion_to_range(ed.buffers[ed.active_buf].buf.rope, ed.cursor, dest, false, linewise)
         apply_operator_range(mut ed, op, rng)
         clear_pending(mut ed)
     } else {
-        ed.cursor = clamp_normal_cursor(ed.buf.rope, dest)
+        ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, dest)
         clear_pending(mut ed)
     }
 }
@@ -1420,9 +1709,9 @@ priv fn motion_to_range(rope: bvim.text.Rope, from: u64, to: u64, inclusive: boo
 priv fn apply_operator_range(mut ed: Editor, op: Operator, rng: Range) {
     match op {
         .Yank => {
-            let text = ed.buf.rope.slice_to_str(rng.start, rng.end)
+            let text = ed.buffers[ed.active_buf].buf.rope.slice_to_str(rng.start, rng.end)
             store_register(mut ed, text, rng.linewise, true)
-            ed.cursor = clamp_normal_cursor(ed.buf.rope, rng.start)
+            ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, rng.start)
             update_desired_col(mut ed)
             ed.set_message("Yanked ${rng.end - rng.start}B", false)
         },
@@ -1433,19 +1722,19 @@ priv fn apply_operator_range(mut ed: Editor, op: Operator, rng: Range) {
                 let del_start = start
                 let del_end = end
                 // If deleting a trailing line that has no trailing `\n` and there is a preceding newline, consume that `\n`.
-                let ends_with_nl = del_end > del_start && ed.buf.rope.slice_to_str(del_end - 1, del_end) == "\n"
-                if !ends_with_nl && del_end == ed.buf.rope.byte_len() && del_start > 0 {
+                let ends_with_nl = del_end > del_start && ed.buffers[ed.active_buf].buf.rope.slice_to_str(del_end - 1, del_end) == "\n"
+                if !ends_with_nl && del_end == ed.buffers[ed.active_buf].buf.rope.byte_len() && del_start > 0 {
                     del_start -= 1
                 }
-                let yanked = ed.buf.rope.slice_to_str(start, end)
-                let _ = ed.buf.replace_range(del_start, del_end, "", ed.cursor, del_start)
+                let yanked = ed.buffers[ed.active_buf].buf.rope.slice_to_str(start, end)
+                let _ = ed.buffers[ed.active_buf].buf.replace_range(del_start, del_end, "", ed.cursor, del_start)
                 store_register(mut ed, yanked, true, false)
-                let cur_line = ed.buf.rope.byte_to_line(if del_start > ed.buf.rope.byte_len() { ed.buf.rope.byte_len() } else { del_start })
-                ed.cursor = line_first_non_blank(ed.buf.rope, cur_line)
+                let cur_line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(if del_start > ed.buffers[ed.active_buf].buf.rope.byte_len() { ed.buffers[ed.active_buf].buf.rope.byte_len() } else { del_start })
+                ed.cursor = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, cur_line)
             } else {
-                let del = ed.buf.replace_range(rng.start, rng.end, "", ed.cursor, rng.start)
+                let del = ed.buffers[ed.active_buf].buf.replace_range(rng.start, rng.end, "", ed.cursor, rng.start)
                 store_register(mut ed, del, false, false)
-                ed.cursor = clamp_normal_cursor(ed.buf.rope, rng.start)
+                ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, rng.start)
             }
             update_desired_col(mut ed)
             refresh_search_marks(mut ed)
@@ -1453,20 +1742,20 @@ priv fn apply_operator_range(mut ed: Editor, op: Operator, rng: Range) {
         },
         .Change => {
             let before = ed.cursor
-            ed.buf.begin_group(before)
+            ed.buffers[ed.active_buf].buf.begin_group(before)
             if rng.linewise {
                 let start = rng.start
                 let end = rng.end
-                let indent = leading_whitespace(ed.buf.rope.line_str(ed.buf.rope.byte_to_line(start)))
-                let keep_nl = end > start && end <= ed.buf.rope.byte_len() && ed.buf.rope.slice_to_str(end - 1, end) == "\n"
+                let indent = leading_whitespace(ed.buffers[ed.active_buf].buf.rope.line_str(ed.buffers[ed.active_buf].buf.rope.byte_to_line(start)))
+                let keep_nl = end > start && end <= ed.buffers[ed.active_buf].buf.rope.byte_len() && ed.buffers[ed.active_buf].buf.rope.slice_to_str(end - 1, end) == "\n"
                 let repl = if keep_nl { "$indent\n" } else { indent.clone() }
-                let del = ed.buf.replace_range(start, end, repl, before, start + indent.len())
+                let del = ed.buffers[ed.active_buf].buf.replace_range(start, end, repl, before, start + indent.len())
                 store_register(mut ed, del, true, false)
                 ed.cursor = start + indent.len()
             } else {
-                let del = ed.buf.replace_range(rng.start, rng.end, "", before, rng.start)
+                let del = ed.buffers[ed.active_buf].buf.replace_range(rng.start, rng.end, "", before, rng.start)
                 store_register(mut ed, del, false, false)
-                ed.cursor = clamp_insert_cursor(ed.buf.rope, rng.start)
+                ed.cursor = clamp_insert_cursor(ed.buffers[ed.active_buf].buf.rope, rng.start)
             }
             ed.mode = .Insert
             update_desired_col(mut ed)
@@ -1483,21 +1772,21 @@ priv fn apply_operator_range(mut ed: Editor, op: Operator, rng: Range) {
 }
 
 priv fn indent_lines(mut ed: Editor, rng: Range, indent: bool) {
-    let l0 = ed.buf.rope.byte_to_line(rng.start)
+    let l0 = ed.buffers[ed.active_buf].buf.rope.byte_to_line(rng.start)
     let end_probe = if rng.end > rng.start { rng.end - 1 } else { rng.start }
-    let l1 = ed.buf.rope.byte_to_line(end_probe)
+    let l1 = ed.buffers[ed.active_buf].buf.rope.byte_to_line(end_probe)
     let pad = if ed.options.expandtab { spaces_str(ed.options.tabstop) } else { "\t" }
     let before = ed.cursor
-    ed.buf.begin_group(before)
+    ed.buffers[ed.active_buf].buf.begin_group(before)
     let ln = l0
     while ln <= l1 {
-        let sol = ed.buf.rope.line_to_byte(ln)
+        let sol = ed.buffers[ed.active_buf].buf.rope.line_to_byte(ln)
         if indent {
-            if ed.buf.rope.line_len_bytes(ln) > 0 {
-                let _ = ed.buf.replace_range(sol, sol, pad, before, sol)
+            if ed.buffers[ed.active_buf].buf.rope.line_len_bytes(ln) > 0 {
+                let _ = ed.buffers[ed.active_buf].buf.replace_range(sol, sol, pad, before, sol)
             }
         } else {
-            let line_s = ed.buf.rope.line_str(ln)
+            let line_s = ed.buffers[ed.active_buf].buf.rope.line_str(ln)
             let remove_n: u64 = 0
             if !line_s.is_empty() && line_s.byte(0) == 9 {
                 remove_n = 1
@@ -1507,24 +1796,24 @@ priv fn indent_lines(mut ed: Editor, rng: Range, indent: bool) {
                 }
             }
             if remove_n > 0 {
-                let _ = ed.buf.replace_range(sol, sol + remove_n, "", before, sol)
+                let _ = ed.buffers[ed.active_buf].buf.replace_range(sol, sol + remove_n, "", before, sol)
             }
         }
         ln += 1
     }
-    ed.cursor = line_first_non_blank(ed.buf.rope, l0)
-    ed.buf.commit_group(ed.cursor)
+    ed.cursor = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, l0)
+    ed.buffers[ed.active_buf].buf.commit_group(ed.cursor)
     update_desired_col(mut ed)
     refresh_search_marks(mut ed)
 }
 
 priv fn refresh_search_marks(mut ed: Editor) {
-    ed.buf.marks.clear_namespace(SEARCH_MARK_NS)
+    ed.buffers[ed.active_buf].buf.marks.clear_namespace(SEARCH_MARK_NS)
     ed.search_matches = []
     if ed.search_pattern.is_empty() {
         return
     }
-    let full = ed.buf.rope.to_str()
+    let full = ed.buffers[ed.active_buf].buf.rope.to_str()
     let opts = regex.CompileOptions {}
     let compiled = try regex.Matcher.compile(ed.search_pattern, opts)
     match move compiled {
@@ -1535,7 +1824,7 @@ priv fn refresh_search_marks(mut ed: Editor) {
                 let sp = spans.get(i)
                 if sp.hi > sp.lo {
                     ed.search_matches.push(Range { start: sp.lo, end: sp.hi, linewise: false })
-                    let _ = ed.buf.marks.add(SEARCH_MARK_NS, sp.lo, sp.hi, .SearchMatch, true)
+                    let _ = ed.buffers[ed.active_buf].buf.marks.add(SEARCH_MARK_NS, sp.lo, sp.hi, .SearchMatch, true)
                 }
                 i += 1
             }
@@ -1550,7 +1839,7 @@ priv fn refresh_search_marks(mut ed: Editor) {
                     .Ok(at) => {
                         let end = at + pat.len()
                         ed.search_matches.push(Range { start: at, end, linewise: false })
-                        let _ = ed.buf.marks.add(SEARCH_MARK_NS, at, end, .SearchMatch, true)
+                        let _ = ed.buffers[ed.active_buf].buf.marks.add(SEARCH_MARK_NS, at, end, .SearchMatch, true)
                         pos = if end > at { end } else { at + 1 }
                     },
                     .Err(_) => break,
@@ -1571,14 +1860,14 @@ priv fn jump_search_match(mut ed: Editor, forward: bool) {
     if forward {
         for m in ed.search_matches {
             if m.start > ed.cursor {
-                ed.cursor = clamp_normal_cursor(ed.buf.rope, m.start)
+                ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, m.start)
                 update_desired_col(mut ed)
                 ed.set_message("", false)
                 return
             }
         }
         // Wrap to first match
-        ed.cursor = clamp_normal_cursor(ed.buf.rope, ed.search_matches[0].start)
+        ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, ed.search_matches[0].start)
         update_desired_col(mut ed)
         ed.set_message("Search hit BOTTOM, continuing at TOP", false)
     } else {
@@ -1586,13 +1875,13 @@ priv fn jump_search_match(mut ed: Editor, forward: bool) {
         while i > 0 {
             i -= 1
             if ed.search_matches[i].start < ed.cursor {
-                ed.cursor = clamp_normal_cursor(ed.buf.rope, ed.search_matches[i].start)
+                ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, ed.search_matches[i].start)
                 update_desired_col(mut ed)
                 ed.set_message("", false)
                 return
             }
         }
-        ed.cursor = clamp_normal_cursor(ed.buf.rope, ed.search_matches[n - 1].start)
+        ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, ed.search_matches[n - 1].start)
         update_desired_col(mut ed)
         ed.set_message("Search hit TOP, continuing at BOTTOM", false)
     }
@@ -1621,6 +1910,22 @@ priv fn strip_trailing_newline(s: str) -> str {
         v.to_owned()
     } else {
         s.clone()
+    }
+}
+
+priv fn record_current_jump(mut ed: Editor) {
+    let id = ed.active_buf_id()
+    ed.jumps.record(id, ed.cursor)
+}
+
+priv fn goto_jump_entry(mut ed: Editor, entry: JumpEntry) {
+    if ed.find_buffer_by_id(entry.buf_id) is .Some(idx) {
+        if idx != ed.active_buf {
+            ed.switch_buffer_idx(idx)
+        }
+        ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, entry.byte_pos)
+        update_desired_col(mut ed)
+        ed.sync_viewport()
     }
 }
 

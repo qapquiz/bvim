@@ -26,7 +26,7 @@ pub fn gutter_width(ed: bvim.core.Editor) -> u64 {
     if !ed.options.number && !ed.options.relativenumber {
         return 0
     }
-    let d = digits_u64(ed.buf.rope.line_count())
+    let d = digits_u64(ed.buffers[ed.active_buf].buf.rope.line_count())
     let min_w: u64 = if d < 3 { 3 } else { d }
     min_w + 2
 }
@@ -81,17 +81,17 @@ pub fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palett
     let text_w: u64 = if cols > text_x { cols - text_x } else { 0 }
 
     let cur_pos = ed.cursor_position()
-    let total_lines = ed.buf.rope.line_count()
+    let total_lines = ed.buffers[ed.active_buf].buf.rope.line_count()
     let vis_opt = ed.visual_range()
 
-    let vis_start_byte = ed.buf.rope.line_to_byte(ed.top_line)
+    let vis_start_byte = ed.buffers[ed.active_buf].buf.rope.line_to_byte(ed.top_line)
     let last_vis_line = ed.top_line + text_rows
     let vis_end_byte: u64 = if last_vis_line < total_lines {
-        ed.buf.rope.line_to_byte(last_vis_line)
+        ed.buffers[ed.active_buf].buf.rope.line_to_byte(last_vis_line)
     } else {
-        ed.buf.rope.byte_len()
+        ed.buffers[ed.active_buf].buf.rope.byte_len()
     }
-    let visible_marks = ed.buf.marks.marks_in_range(vis_start_byte, vis_end_byte)
+    let visible_marks = ed.buffers[ed.active_buf].buf.marks.marks_in_range(vis_start_byte, vis_end_byte)
 
     let screen_row: u64 = 0
     while screen_row < text_rows {
@@ -115,8 +115,8 @@ pub fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palett
         }
 
         // Line contents with selection / search highlighting
-        let line_start = ed.buf.rope.line_to_byte(line_idx)
-        let line_text = ed.buf.rope.line_str(line_idx)
+        let line_start = ed.buffers[ed.active_buf].buf.rope.line_to_byte(line_idx)
+        let line_text = ed.buffers[ed.active_buf].buf.rope.line_str(line_idx)
         let i: u64 = 0
         let col_offset: u64 = 0
         while i < line_text.len() && col_offset < text_w {
@@ -165,7 +165,7 @@ pub fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palett
         let pill_style = style_for_mode(ed.mode, palette)
         let x = terminal.put_str_clipped(mut g, 0, status_row, cols, mode_pill, pill_style)
 
-        let dirty_flag = if ed.buf.is_dirty() { " [+]" } else { "" }
+        let dirty_flag = if ed.buffers[ed.active_buf].buf.is_dirty() { " [+]" } else { "" }
         let file_info = " ${ed.display_name()}$dirty_flag"
         let _ = terminal.put_str_clipped(mut g, x, status_row, if cols > x { cols - x } else { 0 }, file_info, palette.status_bg)
 

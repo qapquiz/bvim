@@ -1,0 +1,101 @@
+namespace bvim.core
+
+/// Generational handle identifying an open buffer.
+@derive(std.Eq, std.Ord, std.Hash, std.Show, Copy)
+pub struct BufId {
+    pub id: u64,
+}
+
+/// Stored buffer slot with its own path, saved cursor/viewport, and local marks (`m{a-z}`).
+pub struct BufferSlot {
+    pub id: BufId,
+    pub buf: bvim.text.Buffer,
+    pub path: Option<str>,
+    pub saved_cursor: u64,
+    pub saved_top_line: u64,
+    pub marks: Map<u32, u64>,
+}
+
+pub fn BufferSlot.new(id: BufId, text: str, path: Option<str>) -> BufferSlot {
+    BufferSlot {
+        id,
+        buf: bvim.text.Buffer.from_str(text),
+        path: path.clone(),
+        saved_cursor: 0,
+        saved_top_line: 0,
+        marks: Map.new<u32, u64>(),
+    }
+}
+
+pub fn BufferSlot.display_name(slot: BufferSlot) -> str {
+    match slot.path {
+        .Some(p) => p.clone(),
+        .None => "[No Name]",
+    }
+}
+
+/// Single jump location in the editor's jump list (`<C-o>` / `<C-i>`).
+@derive(std.Eq, std.Show, Copy)
+pub struct JumpEntry {
+    pub buf_id: BufId,
+    pub byte_pos: u64,
+}
+
+/// Bounded Vim-style jump list supporting `<C-o>` (older) and `<C-i>` (newer).
+pub struct JumpList {
+    priv entries: Vec<JumpEntry>,
+    priv index: u64,
+}
+
+priv const MAX_JUMPS: u64 = 100
+
+pub fn JumpList.new() -> JumpList {
+    JumpList { entries: [], index: 0 }
+}
+
+pub fn JumpList.record(mut j: JumpList, buf_id: BufId, byte_pos: u64) {
+    // Drop forward history when recording a new jump from mid-list.
+    if j.index < j.entries.len() {
+        j.entries.truncate(j.index)
+    }
+    // Avoid duplicate consecutive entries at the same location.
+    let n = j.entries.len()
+    if n > 0 && j.entries[n - 1].buf_id == buf_id && j.entries[n - 1].byte_pos == byte_pos {
+        return
+    }
+    j.entries.push(JumpEntry { buf_id, byte_pos })
+    if j.entries.len() > MAX_JUMPS {
+        let kept: Vec<JumpEntry> = []
+        for k in 1u64..j.entries.len() {
+            kept.push(j.entries[k])
+        }
+        j.entries = move kept
+    }
+    j.index = j.entries.len()
+}
+
+pub fn JumpList.jump_back(mut j: JumpList, cur_buf: BufId, cur_pos: u64) -> Option<JumpEntry> {
+    if j.index == 0 || j.entries.is_empty() {
+        return .None
+    }
+    // If at the tip, save current position so `<C-i>` can return to it.
+    if j.index == j.entries.len() {
+        let last = j.entries[j.index - 1]
+        if last.buf_id != cur_buf || last.byte_pos != cur_pos {
+            j.entries.push(JumpEntry { buf_id: cur_buf, byte_pos: cur_pos })
+        }
+    }
+    if j.index == 0 {
+        return .None
+    }
+    j.index -= 1
+    .Some(j.entries[j.index])
+}
+
+pub fn JumpList.jump_forward(mut j: JumpList) -> Option<JumpEntry> {
+    if j.index + 1 >= j.entries.len() {
+        return .None
+    }
+    j.index += 1
+    .Some(j.entries[j.index])
+}

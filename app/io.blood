@@ -47,12 +47,7 @@ pub fn translate_terminal_key(code: u32, mods: u8) -> Option<bvim.core.KeyEvent>
 /// Open `path` into `ed` via `std.sys.Fs` (creating a clean `[New File]` buffer if absent).
 pub fn open_file_into(mut ed: bvim.core.Editor, path: str) needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(path) ?? false) {
-        ed.buf = bvim.text.Buffer.new()
-        ed.path = .Some(path.clone())
-        ed.cursor = 0
-        ed.desired_col = 0
-        ed.top_line = 0
-        ed.set_message("\"$path\" [New File]", false)
+        ed.open_empty_file(path)
         return
     }
     let read_opt: Option<str> = try std.sys.Fs.read_text(path)
@@ -72,7 +67,7 @@ pub fn execute_io_request(mut ed: bvim.core.Editor, req: bvim.core.IoRequest) ->
             false
         },
         .Write { path, quit_after } => {
-            let content = ed.buf.rope.to_str()
+            let content = ed.text()
             let write_res = try std.sys.write_text(path, content)
             match write_res {
                 .Ok(_) => {
