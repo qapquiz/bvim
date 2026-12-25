@@ -91,3 +91,37 @@ test "session handles initialize diagnostics hover definition and completion" {
         assert false
     }
 }
+
+test "stdio client completes initialize handshake against live blood lsp" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bvim-lsp-")?
+        let root = td.path().clone()
+        let w1 = try std.sys.write_text("$root/package.blood", "Package { name: \"demo\" }\n")
+        let w2 = try std.sys.write_text("$root/main.blood", "namespace demo\npub fn add(a: u64, b: u64) -> u64 { a + b }\n")
+        assert w1.is_ok() && w2.is_ok()
+
+        let spawned = try Client.spawn("blood", ["lsp"], root, "blood")
+        let got_init: bool = false
+        match move spawned {
+            .Ok(client) => {
+                let attempts: u64 = 0
+                while !got_init && attempts < 50 {
+                    let evs = client.poll_events(100_000_000)
+                    for ev in evs {
+                        if ev == .Initialized {
+                            got_init = true
+                        }
+                    }
+                    attempts += 1
+                }
+                client.open_document("$root/main.blood", "blood", "namespace demo\npub fn add(a: u64, b: u64) -> u64 { a + b }\n")
+                client.request_hover("$root/main.blood", Position { line: 1, character: 8 })
+                let _ = client.poll_events(250_000_000)
+                client.shutdown()
+            },
+            .Err(_) => {},
+        }
+        td.close()?
+        assert got_init
+    }
+}

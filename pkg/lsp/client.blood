@@ -1,0 +1,180 @@
+namespace bvim.lsp
+
+/// Map a file extension / language tag to its default LSP server command and args.
+pub fn server_for_language(lang: str) -> Option<(str, Vec<str>)> {
+    if lang == "blood" {
+        return .Some(("blood", ["lsp"]))
+    }
+    if lang == "rs" || lang == "rust" {
+        return .Some(("rust-analyzer", []))
+    }
+    if lang == "py" || lang == "python" {
+        return .Some(("pyright-langserver", ["--stdio"]))
+    }
+    if lang == "ts" || lang == "tsx" || lang == "js" || lang == "jsx" {
+        return .Some(("typescript-language-server", ["--stdio"]))
+    }
+    if lang == "c" || lang == "cpp" || lang == "cc" || lang == "h" || lang == "hpp" {
+        return .Some(("clangd", []))
+    }
+    .None
+}
+
+/// Live stdio Language Server Protocol client wrapping a `std.sys.PipeChild`.
+/// Structurally linear via `child`: call `Client.shutdown(move c)` when done.
+pub struct Client {
+    pub session: Session,
+    pub root_dir: str,
+    pub language_id: str,
+    pub alive: bool,
+    priv child: std.sys.PipeChild,
+    priv framer: Framer,
+    priv read_scratch: std.bytes.Bytes,
+}
+
+/// Spawn a language server process over stdio and immediately send `initialize`.
+pub fn Client.spawn(
+    program: str,
+    args: Vec<str>,
+    root_dir: str,
+    language_id: str,
+) -> Client needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = root_dir.clone()
+    let child = std.sys.spawn_stdin(cmd)?
+    let session = Session.new()
+    let init_json = session.build_initialize(path_to_uri(root_dir))
+    let c = Client {
+        session: move session,
+        root_dir: root_dir.clone(),
+        language_id: language_id.clone(),
+        alive: true,
+        child: move child,
+        framer: Framer.new(),
+        read_scratch: std.bytes.Bytes.with_capacity(8192),
+    }
+    let _ = c.send_raw(init_json)
+    c
+}
+
+/// Write a framed JSON-RPC message to the server's stdin.
+pub fn Client.send_raw(mut c: Client, json_payload: str) -> bool needs { std.sys.Process } {
+    if !c.alive || json_payload.is_empty() {
+        return false
+    }
+    let framed = encode_frame(json_payload)
+    let res = try c.child.write_all(framed.view_of())
+    match res {
+        .Ok(_) => true,
+        .Err(_) => {
+            c.alive = false
+            false
+        },
+    }
+}
+
+/// Poll stdout for up to `timeout_ns` (0 = non-blocking poll), decode all complete
+/// messages, auto-handle `initialized` and server-to-client requests, and return events.
+pub fn Client.poll_events(mut c: Client, timeout_ns: u64) -> Vec<Event> needs { std.sys.Process } {
+    let out: Vec<Event> = []
+    if !c.alive {
+        return out
+    }
+    // Drain all immediately available chunks (first call uses timeout_ns, follow-ups use 0).
+    let cur_timeout = timeout_ns
+    let reads: u64 = 0
+    while reads < 16 {
+        c.read_scratch.clear()
+        let res = try c.child.read_within(mut c.read_scratch, cur_timeout)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    c.alive = false
+                    break
+                }
+                c.framer.push(c.read_scratch.view_of())
+                cur_timeout = 0
+                reads += 1
+            },
+            .Err(err) => {
+                if err.kind != .TimedOut && err.kind != .WouldBlock {
+                    c.alive = false
+                }
+                break
+            },
+        }
+    }
+
+    while c.framer.next_message() is .Some(msg) {
+        let evs = c.session.handle_message(msg)
+        evs.reverse()
+        while (try evs.pop()).ok() is .Some(ev) {
+            match move ev {
+                .Initialized => {
+                    let _ = c.send_raw(build_initialized_notification())
+                    out.push(.Initialized)
+                },
+                .ReplyJson { payload } => {
+                    let _ = c.send_raw(payload)
+                },
+                other => {
+                    out.push(move other)
+                },
+            }
+        }
+    }
+    out
+}
+
+pub fn Client.open_document(mut c: Client, abs_path: str, language_id: str, text: str) needs { std.sys.Process } {
+    let uri = path_to_uri(abs_path)
+    if c.session.is_doc_open(uri) {
+        return
+    }
+    let msg = c.session.build_did_open(uri, language_id, text)
+    let _ = c.send_raw(msg)
+}
+
+pub fn Client.change_document(mut c: Client, abs_path: str, full_text: str) needs { std.sys.Process } {
+    let uri = path_to_uri(abs_path)
+    if c.session.build_did_change(uri, full_text) is .Some(msg) {
+        let _ = c.send_raw(msg)
+    }
+}
+
+pub fn Client.save_document(mut c: Client, abs_path: str) needs { std.sys.Process } {
+    let uri = path_to_uri(abs_path)
+    if c.session.build_did_save(uri) is .Some(msg) {
+        let _ = c.send_raw(msg)
+    }
+}
+
+pub fn Client.request_hover(mut c: Client, abs_path: str, pos: Position) needs { std.sys.Process } {
+    let uri = path_to_uri(abs_path)
+    let msg = c.session.build_hover(uri, pos)
+    let _ = c.send_raw(msg)
+}
+
+pub fn Client.request_definition(mut c: Client, abs_path: str, pos: Position) needs { std.sys.Process } {
+    let uri = path_to_uri(abs_path)
+    let msg = c.session.build_definition(uri, pos)
+    let _ = c.send_raw(msg)
+}
+
+pub fn Client.request_completion(mut c: Client, abs_path: str, pos: Position) needs { std.sys.Process } {
+    let uri = path_to_uri(abs_path)
+    let msg = c.session.build_completion(uri, pos)
+    let _ = c.send_raw(msg)
+}
+
+/// Gracefully shut down and reap the child language server process.
+pub fn Client.shutdown(move c: Client) needs { std.sys.Process } {
+    if c.alive {
+        let sd = c.session.build_shutdown()
+        let _ = c.send_raw(sd)
+        let _ = c.send_raw(build_exit_notification())
+        c.child.close_stdin()
+    }
+    c.child.abort()
+}
