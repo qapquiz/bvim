@@ -75,6 +75,8 @@ pub enum IoRequest {
     LspCompletion,
     LspNextDiag,
     LspPrevDiag,
+    ReloadConfig,
+    SetTheme { light: bool },
 }
 
 @derive(Copy)
@@ -1959,6 +1961,15 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "Def" || cmd == "def" {
         return .LspDefinition
+    }
+    if cmd == "reload" {
+        return .ReloadConfig
+    }
+    if cmd == "set theme=light" {
+        return .SetTheme { light: true }
+    }
+    if cmd == "set theme=dark" {
+        return .SetTheme { light: false }
     }
     if cmd == "ls" || cmd == "buffers" {
         ed.set_message(ed.buffer_list_summary(), false)

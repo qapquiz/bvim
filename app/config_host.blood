@@ -1,0 +1,126 @@
+namespace bvim
+
+/// Parsed CLI flags (`--config <path>`, `--clean`, and positional files).
+pub struct CliArgs {
+    pub files: Vec<str>,
+    pub config_path: Option<str>,
+    pub clean: bool,
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
+    let files: Vec<str> = []
+    let config_path: Option<str> = .None
+    let clean: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--clean" {
+            clean = true
+            i += 1
+        } else if a == "--config" && i + 1 < args.len() {
+            config_path = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            files.push(a.clone())
+            i += 1
+        }
+    }
+    CliArgs { files: move files, config_path, clean }
+}
+
+/// Resolve default `config.toml` path (`$XDG_CONFIG_HOME/bvim/config.toml` or `~/.config/bvim/config.toml`).
+pub fn default_config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) && !xdg.is_empty() {
+        return .Some(std.path.join(xdg, "bvim/config.toml"))
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        return .Some(std.path.join(home, ".config/bvim/config.toml"))
+    }
+    .None
+}
+
+/// Runtime config manager tracking the active `Settings` and live on-disk reload state.
+pub struct ConfigRuntime {
+    pub path: Option<str>,
+    pub settings: bvim.config.Settings,
+    pub last_raw: str,
+}
+
+pub fn ConfigRuntime.new(path: Option<str>) -> ConfigRuntime {
+    ConfigRuntime {
+        path: path.clone(),
+        settings: bvim.config.Settings.default(),
+        last_raw: "",
+    }
+}
+
+/// Apply parsed editor options to `ed`.
+pub fn apply_settings_to_editor(settings: bvim.config.Settings, mut ed: bvim.core.Editor) {
+    ed.options.number = settings.number
+    ed.options.relativenumber = settings.relativenumber
+    ed.options.tabstop = settings.tabstop
+    ed.options.expandtab = settings.expandtab
+    ed.options.scrolloff = settings.scrolloff
+}
+
+/// Load `config.toml` if present; on invalid TOML keep last-good settings and show a status error.
+/// Returns `true` when settings changed.
+pub fn ConfigRuntime.reload(mut rt: ConfigRuntime, mut ed: bvim.core.Editor, announce: bool) -> bool needs { std.sys.Fs } {
+    let .Some(p) = rt.path else {
+        return false
+    }
+    if !(std.sys.Fs.exists(p) ?? false) {
+        return false
+    }
+    let read_opt: Option<str> = try std.sys.Fs.read_text(p)
+    let .Some(raw) = read_opt else {
+        return false
+    }
+    if raw == rt.last_raw {
+        return false
+    }
+    rt.last_raw = raw.clone()
+    let parsed = try bvim.config.parse_settings(raw)
+    match move parsed {
+        .Ok(next_settings) => {
+            apply_settings_to_editor(next_settings, mut ed)
+            rt.settings = move next_settings
+            if announce {
+                ed.set_message("Config reloaded", false)
+            }
+            true
+        },
+        .Err(err) => {
+            ed.set_message(err.message, true)
+            false
+        },
+    }
+}
+
+/// Look up a single-key user keymap for the current editor mode.
+pub fn lookup_custom_keymap(
+    settings: bvim.config.Settings,
+    mode: bvim.core.Mode,
+    key: bvim.core.KeyEvent,
+) -> Option<Vec<bvim.core.KeyEvent>> {
+    let list: Vec<bvim.config.KeymapEntry> = match mode {
+        .Normal => settings.normal_keymaps.clone(),
+        .Insert => settings.insert_keymaps.clone(),
+        _ => return .None,
+    }
+    for entry in list {
+        let lhs_keys = bvim.core.parse_key_seq(entry.lhs)
+        if lhs_keys.len() == 1 && lhs_keys[0] == key {
+            return .Some(bvim.core.parse_key_seq(entry.rhs))
+        }
+    }
+    .None
+}
+
+/// Resolve the LSP server command for `lang`, preferring `[lsp.<lang>]` overrides from `config.toml`.
+pub fn resolve_lsp_server(settings: bvim.config.Settings, lang: str) -> Option<(str, Vec<str>)> {
+    if settings.lsp_servers.lookup(lang) is .Some(custom) {
+        return .Some((custom.command, custom.args))
+    }
+    bvim.lsp.server_for_language(lang)
+}

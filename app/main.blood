@@ -3,14 +3,25 @@ namespace bvim
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
         let cwd = std.sys.Env.var("PWD") ?? "."
-        let args = std.os.args()
+        let cli = parse_cli_args(std.os.args())
+        let cfg_path: Option<str> = if cli.clean {
+            .None
+        } else {
+            match cli.config_path {
+                .Some(p) => .Some(p),
+                .None => default_config_path(),
+            }
+        }
         let ed = bvim.core.Editor.new()
+        let cfg_rt = ConfigRuntime.new(cfg_path)
+        let _ = cfg_rt.reload(mut ed, false)
+
         let arg_i: u64 = 0
-        while arg_i < args.len() {
-            open_file_into(mut ed, args[arg_i])
+        while arg_i < cli.files.len() {
+            open_file_into(mut ed, cli.files[arg_i])
             arg_i += 1
         }
-        if args.len() > 1 {
+        if cli.files.len() > 1 {
             ed.switch_buffer_idx(0)
         }
 
@@ -26,7 +37,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let rows: u16 = if ws.ws_row > 0 { ws.ws_row } else { 24 }
         let caps = terminal.caps_from_env()
         let scr = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, cols, rows)
-        let palette = dark_palette()
+        let palette = palette_for_theme(cfg_rt.settings.theme)
         let rev: u64 = 1
         let read_buf: Vec<u8> = Vec.filled<u8>(4096, 0)
         let running: bool = true
@@ -41,17 +52,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let text_rows: u64 = if rows > 2 { rows.to_u64() - 2 } else { 1 }
         ed.set_viewport(text_rows, cols.to_u64())
 
+        let last_cfg_poll: u64 = 0
+
         // Auto-start LSP server for initial file if supported.
-        lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cwd)
+        lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cfg_rt.settings, cwd)
 
         while running {
             sync_git_gutters(ed, mut gutters)
-            lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cwd)
+            lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cfg_rt.settings, cwd)
             let (next_client, lsp_changed) = pump_lsp(mut ed, move lsp_client, mut lsp_ui, mut lsp_revs, cwd)
             lsp_client = move next_client
             if lsp_changed {
                 rev += 1
                 scr.dirty = true
+            }
+            let now_tick = host.now()
+            if cfg_rt.path is .Some(_) && (last_cfg_poll == 0 || now_tick >= last_cfg_poll + 250_000_000) {
+                last_cfg_poll = now_tick
+                if cfg_rt.reload(mut ed, true) {
+                    palette = palette_for_theme(cfg_rt.settings.theme)
+                    rev += 1
+                    scr.dirty = true
+                }
             }
 
             let cur_shape = if picker is .Some(_) {
@@ -72,7 +94,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                 break
             }
             let now_before = host.now()
-            let poll_due: u64 = if lsp_client is .Some(_) { now_before + 50_000_000 } else { 0 }
+            let poll_due: u64 = if lsp_client is .Some(_) {
+                now_before + 50_000_000
+            } else if cfg_rt.path is .Some(_) {
+                now_before + 250_000_000
+            } else {
+                0
+            }
             let deadline = scr.wait_deadline(poll_due)
             let n = host.read(deadline, mut read_buf.items.slice_mut(0, 4096))
             if n < 0 && n != terminal.HOST_READ_SHORT_BUF {
@@ -105,40 +133,60 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                             } else if lsp_ui.completion is .Some(_) {
                                 lsp_ui.completion = handle_completion_key(mut ed, move lsp_ui.completion, ke)
                             } else {
-                                let req = ed.handle_key(ke)
-                                match req {
-                                    .OpenPicker { kind: pk } => {
-                                        picker = .Some(open_picker_by_kind(ed, pk))
-                                    },
-                                    .LspHover => {
-                                        lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 0)
-                                    },
-                                    .LspDefinition => {
-                                        lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 1)
-                                    },
-                                    .LspCompletion => {
-                                        lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
-                                    },
-                                    .LspNextDiag => {
-                                        jump_diagnostic(mut ed, lsp_ui, true)
-                                    },
-                                    .LspPrevDiag => {
-                                        jump_diagnostic(mut ed, lsp_ui, false)
-                                    },
-                                    .Write { path, quit_after } => {
-                                        let should_quit = execute_io_request(mut ed, .Write { path: path.clone(), quit_after })
-                                        lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
-                                        if should_quit {
-                                            running = false
-                                            break
-                                        }
-                                    },
-                                    _ => {
-                                        if execute_io_request(mut ed, req) {
-                                            running = false
-                                            break
-                                        }
-                                    },
+                                let mapped = lookup_custom_keymap(cfg_rt.settings, ed.mode, ke)
+                                let seq: Vec<bvim.core.KeyEvent> = match move mapped {
+                                    .Some(keys) => move keys,
+                                    .None => [ke],
+                                }
+                                for step_key in seq {
+                                    let req = ed.handle_key(step_key)
+                                    match req {
+                                        .OpenPicker { kind: pk } => {
+                                            picker = .Some(open_picker_by_kind(ed, pk))
+                                        },
+                                        .LspHover => {
+                                            lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 0)
+                                        },
+                                        .LspDefinition => {
+                                            lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 1)
+                                        },
+                                        .LspCompletion => {
+                                            lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
+                                        },
+                                        .LspNextDiag => {
+                                            jump_diagnostic(mut ed, lsp_ui, true)
+                                        },
+                                        .LspPrevDiag => {
+                                            jump_diagnostic(mut ed, lsp_ui, false)
+                                        },
+                                        .ReloadConfig => {
+                                            cfg_rt.last_raw = ""
+                                            if cfg_rt.reload(mut ed, true) {
+                                                palette = palette_for_theme(cfg_rt.settings.theme)
+                                            }
+                                        },
+                                        .SetTheme { light } => {
+                                            cfg_rt.settings.theme = if light { .Light } else { .Dark }
+                                            palette = palette_for_theme(cfg_rt.settings.theme)
+                                        },
+                                        .Write { path, quit_after } => {
+                                            let should_quit = execute_io_request(mut ed, .Write { path: path.clone(), quit_after })
+                                            lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
+                                            if should_quit {
+                                                running = false
+                                                break
+                                            }
+                                        },
+                                        _ => {
+                                            if execute_io_request(mut ed, req) {
+                                                running = false
+                                                break
+                                            }
+                                        },
+                                    }
+                                    if !running {
+                                        break
+                                    }
                                 }
                             }
                         }
@@ -180,6 +228,7 @@ priv fn maybe_start_lsp(
     ed: bvim.core.Editor,
     move existing: Option<bvim.lsp.Client>,
     mut lsp_ui: LspUiState,
+    settings: bvim.config.Settings,
     cwd: str,
 ) -> Option<bvim.lsp.Client> needs { std.sys.Process } {
     match move existing {
@@ -187,7 +236,7 @@ priv fn maybe_start_lsp(
         .None => {},
     }
     let lang = bvim.highlight.language_for_path(ed.buffers[ed.active_buf].path)
-    if bvim.lsp.server_for_language(lang) is .Some((prog, args)) {
+    if resolve_lsp_server(settings, lang) is .Some((prog, args)) {
         let spawned = try bvim.lsp.Client.spawn(prog, args, cwd, lang)
         match move spawned {
             .Ok(client) => {

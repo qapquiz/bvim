@@ -87,6 +87,65 @@ pub fn dark_palette() -> Palette {
     }
 }
 
+pub fn light_palette() -> Palette {
+    let bg = terminal.Color.Rgb { r: 239, g: 241, b: 245 }
+    let fg = terminal.Color.Rgb { r: 76, g: 79, b: 105 }
+    let muted = terminal.Color.Rgb { r: 140, g: 143, b: 161 }
+    let bar_bg = terminal.Color.Rgb { r: 204, g: 208, b: 218 }
+    let popup = terminal.Color.Rgb { r: 230, g: 233, b: 239 }
+    let light_ink = terminal.Color.Rgb { r: 239, g: 241, b: 245 }
+    let blue = terminal.Color.Rgb { r: 30, g: 102, b: 245 }
+    let green = terminal.Color.Rgb { r: 64, g: 160, b: 43 }
+    let mauve = terminal.Color.Rgb { r: 136, g: 57, b: 239 }
+    let yellow = terminal.Color.Rgb { r: 223, g: 142, b: 29 }
+    let peach = terminal.Color.Rgb { r: 254, g: 100, b: 11 }
+    let sky = terminal.Color.Rgb { r: 4, g: 165, b: 229 }
+    let teal = terminal.Color.Rgb { r: 23, g: 146, b: 153 }
+    let red = terminal.Color.Rgb { r: 210, g: 15, b: 57 }
+    let sel_bg = terminal.Color.Rgb { r: 188, g: 192, b: 204 }
+    let search_bg = terminal.Color.Rgb { r: 249, g: 226, b: 175 }
+
+    Palette {
+        text: terminal.style_fg_bg(fg, bg),
+        gutter: terminal.style_fg_bg(muted, bg),
+        gutter_active: terminal.style_full(yellow, bg, terminal.ATTR_BOLD),
+        tilde: terminal.style_fg_bg(muted, bg),
+        selection: terminal.style_fg_bg(fg, sel_bg),
+        search: terminal.style_full(fg, search_bg, terminal.ATTR_BOLD),
+        status_bg: terminal.style_fg_bg(fg, bar_bg),
+        status_normal: terminal.style_full(light_ink, blue, terminal.ATTR_BOLD),
+        status_insert: terminal.style_full(light_ink, green, terminal.ATTR_BOLD),
+        status_visual: terminal.style_full(light_ink, mauve, terminal.ATTR_BOLD),
+        status_command: terminal.style_full(light_ink, yellow, terminal.ATTR_BOLD),
+        cmdline: terminal.style_fg_bg(fg, bg),
+        error_msg: terminal.style_full(red, bg, terminal.ATTR_BOLD),
+        info_msg: terminal.style_fg_bg(green, bg),
+        syn_keyword: terminal.style_fg_bg(mauve, bg),
+        syn_string: terminal.style_fg_bg(green, bg),
+        syn_comment: terminal.style_full(muted, bg, terminal.ATTR_ITALIC),
+        syn_number: terminal.style_fg_bg(peach, bg),
+        syn_type: terminal.style_fg_bg(yellow, bg),
+        syn_function: terminal.style_fg_bg(blue, bg),
+        syn_constant: terminal.style_fg_bg(peach, bg),
+        syn_operator: terminal.style_fg_bg(sky, bg),
+        syn_property: terminal.style_fg_bg(teal, bg),
+        syn_addition: terminal.style_fg_bg(green, bg),
+        syn_deletion: terminal.style_fg_bg(red, bg),
+        diag_error: terminal.style_full(red, bg, terminal.ATTR_UNDERCURL),
+        diag_warn: terminal.style_full(yellow, bg, terminal.ATTR_UNDERCURL),
+        gutter_diag_err: terminal.style_full(red, bg, terminal.ATTR_BOLD),
+        gutter_diag_warn: terminal.style_full(yellow, bg, terminal.ATTR_BOLD),
+        popup_bg: terminal.style_fg_bg(fg, popup),
+    }
+}
+
+pub fn palette_for_theme(theme: bvim.config.ThemeChoice) -> Palette {
+    match theme {
+        .Dark => dark_palette(),
+        .Light => light_palette(),
+    }
+}
+
 /// Extract the visible text of a single rendered grid row (trimming trailing spaces)
 /// for deterministic headless snapshot assertions.
 priv fn grid_row_text(g: terminal.Grid, row: u64) -> str {

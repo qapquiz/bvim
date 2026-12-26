@@ -183,3 +183,31 @@ test "render_editor_full renders LSP diagnostics undercurl hover card and comple
     assert all.contains("Hover")
     assert all.contains("fn demo() -> u64")
 }
+
+test "MemFs config hot-reload applies options theme keymaps and preserves last-good on error" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("config.toml", "[editor]\nrelativenumber = true\ntabstop = 2\ntheme = \"light\"\n[keys.normal]\n\"<C-s>\" = \":w<CR>\"\n")?
+        let ed = bvim.core.Editor.from_str("hello", .Some("a.txt"))
+        let rt = ConfigRuntime.new(.Some("config.toml"))
+        assert rt.reload(mut ed, false)
+        assert ed.options.relativenumber
+        assert ed.options.tabstop == 2
+        assert rt.settings.theme == .Light
+
+        // Custom <C-s> keymap expands to :w<CR>
+        let mapped = lookup_custom_keymap(rt.settings, .Normal, bvim.core.KeyEvent.ctrl_ch(115))
+        assert mapped is .Some(keys) && keys.len() == 3
+
+        // Invalid TOML edit keeps last-good settings and sets error message
+        std.sys.write_text("config.toml", "[editor]\ntheme = \"broken\"")?
+        assert !rt.reload(mut ed, true)
+        assert rt.settings.theme == .Light
+        assert ed.status_is_err
+
+        // Fixing TOML hot-reloads cleanly
+        std.sys.write_text("config.toml", "[editor]\nrelativenumber = false\ntheme = \"dark\"\n")?
+        assert rt.reload(mut ed, true)
+        assert !ed.options.relativenumber
+        assert rt.settings.theme == .Dark
+    }
+}
