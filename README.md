@@ -1,5 +1,7 @@
 # `bvim`
 
+[![CI & Release](https://github.com/qapquiz/bvim/actions/workflows/ci-release.yml/badge.svg)](https://github.com/qapquiz/bvim/actions/workflows/ci-release.yml)
+
 A fast, batteries-included, Neovim-inspired modal text editor written in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.23`).
 
 `bvim` pairs Vim modal editing, split windows, fuzzy picking, 13-language syntax highlighting, native Git diff signs, an async LSP client, declarative TOML configuration with live hot-reload, and an embedded `:terminal` emulator — built on a pure, capability-free headless core (`caps: []`) with zero garbage collector and no embedded scripting VM.
@@ -20,7 +22,11 @@ A fast, batteries-included, Neovim-inspired modal text editor written in **[Bloo
 
 ## Quick Start
 
-### Prerequisites
+### Prebuilt Binaries
+
+Prebuilt archives for **Linux (`x86_64`, `arm64`)** and **macOS (`arm64`)** (including `bvim`, `bvim-wordcount`, and `SHA256SUMS.txt`) are published automatically on every push to `main` and every `v*` tag on the [GitHub Releases](https://github.com/qapquiz/bvim/releases) page.
+
+### Prerequisites (Build from Source)
 
 - **Blood `0.0.23`** (`blood --version`)
 - **Clang 16+** (for native builds)
