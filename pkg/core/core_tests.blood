@@ -211,4 +211,18 @@ test "LSP keybindings emit hover definition completion and diagnostic requests" 
     assert ed.feed_keys(" ef") == .OpenExplorer { from_file: true }
     assert ed.feed_keys("-") == .OpenExplorer { from_file: true }
     assert ed.feed_keys(":Ex<CR>") == .OpenExplorer { from_file: true }
+    assert ed.feed_keys(":Plugins<CR>") == .ListPlugins
+    assert ed.feed_keys(":WordCount<CR>") == .PluginCommand { name: "WordCount", args: "" }
+    assert ed.feed_keys(":SortLines reverse<CR>") == .PluginCommand { name: "SortLines", args: "reverse" }
+
+    // Undoable plugin edit helpers
+    ed.replace_all_text("alpha\nbeta\n")
+    assert ed.text() == "alpha\nbeta\n"
+    let _ = ed.feed_keys("u")
+    assert ed.text() == "fn hello() {\n    println\n}"
+    let _ = ed.feed_keys("gg0")
+    ed.insert_text_at_cursor("// ")
+    assert ed.text().starts_with("// fn hello")
+    ed.replace_byte_range(0, 3, "/* */ ")
+    assert ed.text().starts_with("/* */ fn hello")
 }

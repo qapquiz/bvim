@@ -1,7 +1,8 @@
 namespace bvim
 
-/// Hover popup card anchored near the cursor.
+/// Floating popup card anchored near the cursor (LSP hover, `:Plugins`, plugin `ShowPopup`).
 pub struct HoverPopup {
+    pub title: str,
     pub text: str,
 }
 

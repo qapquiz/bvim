@@ -161,7 +161,7 @@ test "render_editor_full renders LSP diagnostics undercurl hover card and comple
     let lsp_ui = LspUiState.new()
     lsp_ui.server_label = "LSP:blood"
     lsp_ui.diagnostics.insert(bid, move diags)
-    lsp_ui.hover = .Some(HoverPopup { text: "fn demo() -> u64" })
+    lsp_ui.hover = .Some(HoverPopup { title: "Hover", text: "fn demo() -> u64" })
 
     let palette = dark_palette()
     let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
@@ -245,5 +245,32 @@ test "render_explorer_overlay draws Miller columns and live file preview" {
         assert all.contains("pkg/")
         assert all.contains("> demo.blood")
         assert all.contains("fn demo() -> u64 { 7 }")
+    }
+}
+
+test "apply_plugin_actions mutates buffer and renders titled plugin popup" {
+    provide { std.sys.MemFs } {
+        let ed = bvim.core.Editor.from_str("cherry\napple\n", .Some("fruits.txt"))
+        let lsp_ui = LspUiState.new()
+        let acts: Vec<bvim.plugin.Action> = [
+            .ReplaceBuffer { text: "apple\ncherry\n" },
+            .ShowPopup { title: "WordCount", text: "Lines: 2\nWords: 2" },
+            .Notify { message: "Sorted 2 lines", is_error: false },
+        ]
+        apply_plugin_actions(mut ed, mut lsp_ui, move acts)
+        assert ed.text() == "apple\ncherry\n"
+        assert ed.status_msg == "Sorted 2 lines"
+
+        let g = terminal.new_grid(60, 10)
+        let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
+        render_editor_full(mut g, ed, gutters, lsp_ui, 0, dark_palette())
+        let dump = std.bytes.Bytes.new()
+        for r in 0u64..10u64 {
+            dump.push_str(grid_row_text(g, r))
+            dump.push_byte(10)
+        }
+        let all = dump.to_str() ?? ""
+        assert all.contains("WordCount")
+        assert all.contains("Lines: 2")
     }
 }

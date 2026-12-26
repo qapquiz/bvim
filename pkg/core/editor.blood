@@ -81,6 +81,8 @@ pub enum IoRequest {
     SetTheme { light: bool },
     OpenTerminal { cmd: Option<str> },
     OpenExplorer { from_file: bool },
+    PluginCommand { name: str, args: str },
+    ListPlugins,
 }
 
 @derive(Copy)
@@ -486,6 +488,56 @@ pub fn Editor.apply_completion(mut ed: Editor, insert_text: str) {
     let _ = ed.buffers[ed.active_buf].buf.replace_range(word_start, ed.cursor, insert_text, ed.cursor, next)
     ed.cursor = next
     update_desired_col(mut ed)
+    ed.sync_viewport()
+    sync_active_window(mut ed)
+}
+
+/// Insert `text` at the current cursor byte offset as a single undoable edit.
+pub fn Editor.insert_text_at_cursor(mut ed: Editor, text: str) {
+    if text.is_empty() {
+        return
+    }
+    let before = ed.cursor
+    let next = before + text.len()
+    let _ = ed.buffers[ed.active_buf].buf.replace_range(before, before, text, before, next)
+    ed.cursor = if ed.mode == .Insert {
+        next
+    } else {
+        clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, next)
+    }
+    ed.buffers[ed.active_buf].buf.commit_group(ed.cursor)
+    update_desired_col(mut ed)
+    refresh_search_marks(mut ed)
+    ed.sync_viewport()
+    sync_active_window(mut ed)
+}
+
+/// Replace the entire active buffer with `text` as a single undoable edit.
+pub fn Editor.replace_all_text(mut ed: Editor, text: str) {
+    let before = ed.cursor
+    let total = ed.buffers[ed.active_buf].buf.rope.byte_len()
+    let _ = ed.buffers[ed.active_buf].buf.replace_range(0, total, text, before, 0)
+    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, before)
+    ed.buffers[ed.active_buf].buf.commit_group(ed.cursor)
+    update_desired_col(mut ed)
+    refresh_search_marks(mut ed)
+    ed.sync_viewport()
+    sync_active_window(mut ed)
+}
+
+/// Replace byte range `[start_byte, end_byte)` in the active buffer as a single undoable edit.
+pub fn Editor.replace_byte_range(mut ed: Editor, start_byte: u64, end_byte: u64, text: str) {
+    let before = ed.cursor
+    let total = ed.buffers[ed.active_buf].buf.rope.byte_len()
+    let s = if start_byte > total { total } else { start_byte }
+    let e0 = if end_byte > total { total } else { end_byte }
+    let e = if e0 < s { s } else { e0 }
+    let after = s + text.len()
+    let _ = ed.buffers[ed.active_buf].buf.replace_range(s, e, text, before, after)
+    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, after)
+    ed.buffers[ed.active_buf].buf.commit_group(ed.cursor)
+    update_desired_col(mut ed)
+    refresh_search_marks(mut ed)
     ed.sync_viewport()
     sync_active_window(mut ed)
 }
@@ -2060,8 +2112,25 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
         ed.options.relativenumber = false
         return .None
     }
-    ed.set_message("Not an editor command: $cmd", true)
-    .None
+    if cmd == "Plugins" || cmd == "plugins" {
+        return .ListPlugins
+    }
+    let (pname, pargs) = split_ex_command_name(cmd)
+    .PluginCommand { name: pname, args: pargs }
+}
+
+priv fn split_ex_command_name(cmd: str) -> (str, str) {
+    let i: u64 = 0
+    while i < cmd.len() {
+        let b = cmd.byte(i)
+        if b == 32 || b == 9 {
+            let name_v: view str = cmd[0..i]
+            let rest_v: view str = cmd[i..cmd.len()]
+            return (name_v.to_owned(), rest_v.to_owned().trim())
+        }
+        i += 1
+    }
+    (cmd.clone(), "")
 }
 
 priv fn apply_motion(mut ed: Editor, dest: u64, inclusive: bool, linewise: bool) {

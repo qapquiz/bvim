@@ -15,6 +15,7 @@ A fast, batteries-included, Neovim-inspired modal text editor written in **[Bloo
 - **Async LSP Client (`bvim.lsp`):** Stdio Language Server Protocol client on `pkg/jsonrpc` + `std.sys.PipeChild` with automatic `blood lsp` startup (plus Rust, Python, TypeScript, and C/C++ defaults), live diagnostics (`E`/`W` gutter signs + SGR undercurl + active-line messages), floating Hover cards, go-to-definition, and Insert completion popups.
 - **Declarative TOML Config (`bvim.config`, `caps: []`):** Schema-validated `config.toml` (`pkg/toml`) with live hot-reload and safe fallback to the last valid configuration on syntax/validation errors.
 - **Embedded `:terminal` (`bvim.term_pane`):** Interactive bottom split terminal powered by `pkg/pty` and pure-Blood `pkg/vt` VT500/xterm emulation with Terminal-Insert and Terminal-Normal modes.
+- **Blood Plugin System (`bvim.plugin`):** Write native Blood plugins compiled with `blood build` and running out-of-process over `Content-Length`-framed JSON-RPC 2.0 stdio — crash-isolated, non-blocking, and declared via `[[plugins]]` in `config.toml`. Includes an example plugin under `plugins/wordcount/` (`:WordCount`, `:SortLines`).
 
 ## Quick Start
 
@@ -58,7 +59,23 @@ args = ["lsp"]
 
 [keys.insert]
 "<C-s>" = "<Esc>:w<CR>"
+
+[[plugins]]
+name = "wordcount"
+command = "./plugins/wordcount/wordcount"
 ```
+
+## Writing Plugins in Blood
+
+`bvim` supports out-of-process plugins written in Blood via the `bvim.plugin` SDK (`pkg/plugin`). Plugins communicate over framed JSON-RPC 2.0 on stdio, register custom `:Commands` and buffer lifecycle events (`BufOpen`, `BufSave`), and return atomic editor actions (`Notify`, `ShowPopup`, `InsertText`, `ReplaceBuffer`, `ReplaceRange`, `Goto`, `OpenFile`).
+
+Build the bundled example plugin (`plugins/wordcount/`) and enable it in `config.toml`:
+
+```sh
+blood build bvim_wordcount.main -o ./plugins/wordcount/wordcount
+```
+
+Then run `:Plugins`, `:WordCount`, or `:SortLines` inside `bvim`. See [docs/plugin-plan.md](docs/plugin-plan.md) for the full protocol and SDK design.
 
 ## Keybindings & Commands
 
@@ -75,6 +92,7 @@ args = ["lsp"]
 | **LSP** | `K` / `:Hover`, `gd` / `:Def`, `<C-n>` / `<C-Space>` (Insert completion), `]d` / `[d` (next/prev diagnostic) |
 | **Search & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set theme=light\|dark`, `:reload` |
 | **Embedded Terminal** | `:term [cmd]` / `:terminal [cmd]`, `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close), `<Esc>` (focus editor) |
+| **Plugins** | `:Plugins` (list loaded plugins & commands), plus any plugin-registered `:Command [args]` (e.g. `:WordCount`, `:SortLines`) |
 
 ## Workspace Layout
 
@@ -91,7 +109,12 @@ bvim/
     ├── explorer/            # bvim.explorer — mini.files-style Miller-column explorer
     ├── git_gutter/          # bvim.git_gutter — pkg/git + pkg/diff branch & gutter signs
     ├── lsp/                 # bvim.lsp — pkg/jsonrpc + PipeChild stdio LSP client
-    └── term_pane/           # bvim.term_pane — pkg/pty + pkg/vt embedded terminal
+    ├── term_pane/           # bvim.term_pane — pkg/pty + pkg/vt embedded terminal
+    └── plugin/              # bvim.plugin — JSON-RPC 2.0 plugin protocol, SDK & host manager
+├── plugins/
+│   └── wordcount/           # Example Blood plugin (:WordCount, :SortLines)
+└── docs/
+    └── plugin-plan.md       # Out-of-process Blood plugin architecture & protocol
 ```
 
 ## Development

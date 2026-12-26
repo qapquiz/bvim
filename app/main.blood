@@ -47,6 +47,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let lsp_ui = LspUiState.new()
         let lsp_client: Option<bvim.lsp.Client> = .None
         let lsp_revs = Map.new<u64, u64>()
+        let plugin_mgr = bvim.plugin.Manager.new()
         let term_pane: Option<bvim.term_pane.Pane> = .None
         let term_focused: bool = false
         let term_insert: bool = true
@@ -59,6 +60,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let last_cfg_poll: u64 = 0
 
         lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cfg_rt.settings, cwd)
+        start_configured_plugins(mut plugin_mgr, cfg_rt.settings, cwd, mut ed)
+        if !plugin_mgr.is_empty() {
+            let init_acts = plugin_mgr.poll_all(25_000_000)
+            if !init_acts.is_empty() {
+                apply_plugin_actions(mut ed, mut lsp_ui, move init_acts)
+            }
+        }
 
         while running {
             sync_git_gutters(ed, mut gutters)
@@ -66,6 +74,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             let (next_client, lsp_changed) = pump_lsp(mut ed, move lsp_client, mut lsp_ui, mut lsp_revs, cwd)
             lsp_client = move next_client
             if lsp_changed {
+                rev += 1
+                scr.dirty = true
+            }
+
+            let plugin_acts = plugin_mgr.poll_all(0)
+            if !plugin_acts.is_empty() {
+                apply_plugin_actions(mut ed, mut lsp_ui, move plugin_acts)
                 rev += 1
                 scr.dirty = true
             }
@@ -125,7 +140,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             let now_before = host.now()
             let poll_due: u64 = if term_pane is .Some(_) {
                 now_before + 25_000_000
-            } else if lsp_client is .Some(_) {
+            } else if lsp_client is .Some(_) || !plugin_mgr.is_empty() {
                 now_before + 50_000_000
             } else if cfg_rt.path is .Some(_) {
                 now_before + 250_000_000
@@ -236,9 +251,35 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                         .Write { path, quit_after } => {
                                             let should_quit = execute_io_request(mut ed, .Write { path: path.clone(), quit_after })
                                             lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
+                                            plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed))
                                             if should_quit {
                                                 running = false
                                                 break
+                                            }
+                                        },
+                                        .Open { path } => {
+                                            open_file_into(mut ed, path)
+                                            plugin_mgr.broadcast_event("BufOpen", build_plugin_context(ed))
+                                        },
+                                        .ListPlugins => {
+                                            let pre_acts = plugin_mgr.poll_all(0)
+                                            if !pre_acts.is_empty() {
+                                                apply_plugin_actions(mut ed, mut lsp_ui, move pre_acts)
+                                            }
+                                            lsp_ui.hover = .Some(HoverPopup { title: "Plugins", text: plugin_mgr.summary_text() })
+                                        },
+                                        .PluginCommand { name, args } => {
+                                            let pre_acts = plugin_mgr.poll_all(0)
+                                            if !pre_acts.is_empty() {
+                                                apply_plugin_actions(mut ed, mut lsp_ui, move pre_acts)
+                                            }
+                                            if plugin_mgr.dispatch_command(name, args, build_plugin_context(ed)) {
+                                                let quick = plugin_mgr.poll_all(50_000_000)
+                                                if !quick.is_empty() {
+                                                    apply_plugin_actions(mut ed, mut lsp_ui, move quick)
+                                                }
+                                            } else {
+                                                ed.set_message("Not an editor command: $name", true)
                                             }
                                         },
                                         _ => {
@@ -285,6 +326,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             }
         }
 
+        plugin_mgr.shutdown_all()
         match move term_pane {
             .Some(tp) => tp.close(),
             .None => {},
@@ -492,7 +534,7 @@ priv fn pump_lsp(
                 if text.is_empty() {
                     ed.set_message("No hover information", false)
                 } else {
-                    lsp_ui.hover = .Some(HoverPopup { text })
+                    lsp_ui.hover = .Some(HoverPopup { title: "Hover", text })
                 }
             },
             .Definition { locations } => {
@@ -868,4 +910,85 @@ priv fn handle_picker_key(
         st.set_query(next_q)
     }
     .Some(move st)
+}
+
+priv fn resolve_plugin_program(cmd: str, cwd: str) -> str needs { std.sys.Env } {
+    if cmd.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            let rest_v: view str = cmd[2..cmd.len()]
+            return std.path.join(home, rest_v.to_owned())
+        }
+    }
+    if cmd.contains("/") {
+        return resolve_abs_path(cwd, cmd)
+    }
+    cmd.clone()
+}
+
+priv fn start_configured_plugins(
+    mut mgr: bvim.plugin.Manager,
+    settings: bvim.config.Settings,
+    cwd: str,
+    mut ed: bvim.core.Editor,
+) needs { std.sys.Env, std.sys.Process } {
+    for pcfg in settings.plugins {
+        if !pcfg.enabled {
+            continue
+        }
+        let prog = resolve_plugin_program(pcfg.command, cwd)
+        match mgr.spawn_plugin(pcfg.name, prog, pcfg.args, cwd) {
+            .Ok(_) => {},
+            .Err(msg) => {
+                ed.set_message(msg, true)
+            },
+        }
+    }
+}
+
+priv fn build_plugin_context(ed: bvim.core.Editor) -> bvim.plugin.Context {
+    let pos = ed.cursor_position()
+    let path: Option<str> = match ed.buffers[ed.active_buf].path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    bvim.plugin.Context {
+        buf_id: ed.active_buf_id().id,
+        path,
+        line: pos.line,
+        col: pos.utf16_col,
+        text: ed.text(),
+    }
+}
+
+priv fn apply_plugin_actions(
+    mut ed: bvim.core.Editor,
+    mut lsp_ui: LspUiState,
+    move actions: Vec<bvim.plugin.Action>,
+) needs { std.sys.Fs } {
+    actions.reverse()
+    while (try actions.pop()).ok() is .Some(act) {
+        match move act {
+            .Notify { message, is_error } => {
+                ed.set_message(message, is_error)
+            },
+            .ShowPopup { title, text } => {
+                lsp_ui.hover = .Some(HoverPopup { title, text })
+            },
+            .InsertText { text } => {
+                ed.insert_text_at_cursor(text)
+            },
+            .ReplaceBuffer { text } => {
+                ed.replace_all_text(text)
+            },
+            .ReplaceRange { start_byte, end_byte, text } => {
+                ed.replace_byte_range(start_byte, end_byte, text)
+            },
+            .Goto { line, col } => {
+                ed.goto_position(line, col)
+            },
+            .OpenFile { path } => {
+                open_file_into(mut ed, path)
+            },
+        }
+    }
 }
