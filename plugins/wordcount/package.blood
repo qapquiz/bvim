@@ -1,0 +1,13 @@
+/// Example out-of-process `bvim` plugin written in Blood.
+///
+/// Communicates with `bvim` over `Content-Length`-framed JSON-RPC 2.0 on stdio
+/// (`main` only needs `std.sys.Stdio` — no filesystem or network effects).
+Package {
+    name: "bvim_wordcount"
+    version: "0.1.0"
+    entry: "bvim_wordcount.main"
+    caps: [.Process, .Stdio]
+    deps: [
+        Dep { name: "bvim.plugin", caps: [.Process, .Stdio] }
+    ]
+}

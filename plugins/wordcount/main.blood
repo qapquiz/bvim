@@ -1,0 +1,118 @@
+namespace bvim_wordcount
+
+@derive(Copy)
+priv struct Stats {
+    lines: u64,
+    words: u64,
+    chars: u64,
+    bytes: u64,
+}
+
+priv fn manifest() -> bvim.plugin.Manifest {
+    bvim.plugin.Manifest {
+        name: "wordcount",
+        version: "0.1.0",
+        commands: [
+            bvim.plugin.CommandSpec {
+                name: "WordCount",
+                description: "Show line, word, character, and byte counts for the active buffer",
+            },
+            bvim.plugin.CommandSpec {
+                name: "SortLines",
+                description: "Sort all lines in the active buffer lexicographically",
+            },
+        ],
+        events: [],
+    }
+}
+
+priv fn compute_stats(text: str) -> Stats {
+    let bytes = text.len()
+    if bytes == 0 {
+        return Stats { lines: 0, words: 0, chars: 0, bytes: 0 }
+    }
+    let newlines: u64 = 0
+    let words: u64 = 0
+    let in_word: bool = false
+    let i: u64 = 0
+    while i < bytes {
+        let b = text.byte(i)
+        if b == 10 {
+            newlines += 1
+        }
+        let is_ws = b == 32 || b == 9 || b == 10 || b == 13
+        if is_ws {
+            in_word = false
+        } else if !in_word {
+            words += 1
+            in_word = true
+        }
+        i += 1
+    }
+    let lines = if text.ends_with("\n") { newlines } else { newlines + 1 }
+    let chars: u64 = 0
+    for _ in text.chars() {
+        chars += 1
+    }
+    Stats { lines, words, chars, bytes }
+}
+
+priv fn sort_lines_text(text: str) -> (str, u64) {
+    if text.is_empty() {
+        return ("", 0)
+    }
+    let trailing_nl = text.ends_with("\n")
+    let body: str = if trailing_nl {
+        text[0..text.len() - 1].clone()
+    } else {
+        text.clone()
+    }
+    let lines = body.split("\n")
+    let count = lines.len()
+    lines.sort()
+    let joined = std.text.join(lines, "\n")
+    if trailing_nl {
+        joined.push("\n")
+    }
+    (joined, count)
+}
+
+priv fn handle_command(name: str, _args: str, ctx: bvim.plugin.Context) -> Vec<bvim.plugin.Action> {
+    if name == "WordCount" {
+        let st = compute_stats(ctx.text)
+        let label: str = match ctx.path {
+            .Some(p) => p.clone(),
+            .None => "[No Name]",
+        }
+        let detail = "File:  $label\nLines: ${st.lines}\nWords: ${st.words}\nChars: ${st.chars}\nBytes: ${st.bytes}"
+        let summary = "WordCount: ${st.lines}L ${st.words}W ${st.chars}C ${st.bytes}B"
+        return [
+            .ShowPopup { title: "WordCount", text: detail },
+            .Notify { message: summary, is_error: false },
+        ]
+    }
+    if name == "SortLines" {
+        if ctx.text.is_empty() {
+            return [.Notify { message: "SortLines: buffer is empty", is_error: false }]
+        }
+        let (sorted, count) = sort_lines_text(ctx.text)
+        return [
+            .ReplaceBuffer { text: sorted },
+            .Notify { message: "Sorted $count lines", is_error: false },
+        ]
+    }
+    [.Notify { message: "wordcount: unknown command '$name'", is_error: true }]
+}
+
+priv fn handle_event(_kind: str, _ctx: bvim.plugin.Context) -> Vec<bvim.plugin.Action> {
+    []
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    bvim.plugin.run_stdio(
+        manifest(),
+        { name, args, ctx => handle_command(name, args, ctx) },
+        { kind, ctx => handle_event(kind, ctx) },
+    )
+    0
+}

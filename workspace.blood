@@ -12,5 +12,6 @@ Workspace {
         "pkg/term_pane"
         "pkg/explorer"
         "pkg/plugin"
+        "plugins/wordcount"
     ]
 }

@@ -1,0 +1,58 @@
+namespace bvim_wordcount
+
+test "manifest declares WordCount and SortLines" {
+    let m = manifest()
+    assert m.name == "wordcount"
+    assert m.commands.len() == 2
+    assert m.commands[0].name == "WordCount"
+    assert m.commands[1].name == "SortLines"
+}
+
+test "WordCount reports lines words chars and bytes including UTF-8" {
+    let empty_ctx = bvim.plugin.Context {
+        buf_id: 1,
+        path: .None,
+        line: 0,
+        col: 0,
+        text: "",
+    }
+    let empty_actions = handle_command("WordCount", "", empty_ctx)
+    assert empty_actions.len() == 2
+    assert empty_actions[1] == .Notify { message: "WordCount: 0L 0W 0C 0B", is_error: false }
+
+    let utf8_ctx = bvim.plugin.Context {
+        buf_id: 2,
+        path: .Some("notes.txt"),
+        line: 0,
+        col: 0,
+        text: "hello café\nworld\n",
+    }
+    let actions = handle_command("WordCount", "", utf8_ctx)
+    assert actions.len() == 2
+    assert actions[1] == .Notify { message: "WordCount: 2L 3W 17C 18B", is_error: false }
+    assert actions[0] is .ShowPopup { title: "WordCount", .. }
+}
+
+test "SortLines sorts lexicographically and preserves trailing newline" {
+    let ctx1 = bvim.plugin.Context {
+        buf_id: 1,
+        path: .Some("fruits.txt"),
+        line: 0,
+        col: 0,
+        text: "cherry\napple\nbanana\n",
+    }
+    let actions1 = handle_command("SortLines", "", ctx1)
+    assert actions1.len() == 2
+    assert actions1[0] == .ReplaceBuffer { text: "apple\nbanana\ncherry\n" }
+    assert actions1[1] == .Notify { message: "Sorted 3 lines", is_error: false }
+
+    let ctx2 = bvim.plugin.Context {
+        buf_id: 1,
+        path: .None,
+        line: 0,
+        col: 0,
+        text: "zeta\nalpha",
+    }
+    let actions2 = handle_command("SortLines", "", ctx2)
+    assert actions2[0] == .ReplaceBuffer { text: "alpha\nzeta" }
+}
