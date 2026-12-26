@@ -1,0 +1,82 @@
+namespace bvim.format
+
+test "resolve_spec uses presets, honors config overrides, and respects enabled = false" {
+    let settings = bvim.config.FormatSettings.default()
+    assert resolve_spec(settings, "rs") == .Some(.External { command: "rustfmt", args: [] })
+    assert resolve_spec(settings, "json") == .Some(.BuiltinJson)
+    assert resolve_spec(settings, "unknown_ext") == .None
+
+    let parsed = bvim.config.parse_settings("""
+[format.rs]
+command = "my-rustfmt"
+args = ["--edition", "2024"]
+
+[format.json]
+enabled = false
+""")?
+    assert resolve_spec(parsed.format, "rs") == .Some(.External { command: "my-rustfmt", args: ["--edition", "2024"] })
+    assert resolve_spec(parsed.format, "json") == .None
+}
+
+test "expand_args substitutes FILENAME, DIRNAME, and CWD placeholders" {
+    let expanded = expand_args(
+        ["--stdin-filepath", "$$FILENAME", "--dir=$$DIRNAME", "--root=$$CWD"],
+        "/repo/src/app.ts",
+        "/repo/src",
+        "/repo",
+    )
+    assert expanded.len() == 4
+    assert expanded[1] == "/repo/src/app.ts"
+    assert expanded[2] == "--dir=/repo/src"
+    assert expanded[3] == "--root=/repo"
+}
+
+test "builtin JSON formatter pretty-prints, detects no-op, and rejects invalid JSON" {
+    provide { std.sys.SystemProcess } {
+        let settings = bvim.config.FormatSettings.default()
+        let r1 = format_buffer(settings, "json", .Some("data.json"), ".", "{\"b\":2,\"a\":1}")
+        let expected = "{\n  \"b\": 2,\n  \"a\": 1\n}\n"
+        assert r1 == .Formatted { text: expected.clone(), formatter: "json" }
+
+        let r2 = format_buffer(settings, "json", .Some("data.json"), ".", expected)
+        assert r2 == .Unchanged { formatter: "json" }
+
+        let r3 = format_buffer(settings, "json", .Some("data.json"), ".", "{broken")
+        assert r3 is .Failed { formatter: "json", .. }
+    }
+}
+
+test "external formatter runner pipes stdin/stdout and handles errors cleanly" {
+    provide { std.sys.SystemProcess } {
+        let parsed = bvim.config.parse_settings("""
+[format]
+timeout_ms = 2000
+
+[format.upper]
+command = "tr"
+args = ["a-z", "A-Z"]
+
+[format.noop]
+command = "cat"
+
+[format.fail]
+command = "sh"
+args = ["-c", "echo 'syntax error at line 3' >&2; exit 1"]
+
+[format.missing]
+command = "__bvim_nonexistent_formatter_bin__"
+""")?
+
+        let r_ok = format_buffer(parsed.format, "upper", .Some("note.upper"), ".", "hello\nworld\n")
+        assert r_ok == .Formatted { text: "HELLO\nWORLD\n", formatter: "tr" }
+
+        let r_same = format_buffer(parsed.format, "noop", .Some("note.noop"), ".", "same\n")
+        assert r_same == .Unchanged { formatter: "cat" }
+
+        let r_err = format_buffer(parsed.format, "fail", .Some("bad.fail"), ".", "x")
+        assert r_err == .Failed { formatter: "sh", detail: "syntax error at line 3" }
+
+        let r_miss = format_buffer(parsed.format, "missing", .Some("a.missing"), ".", "x")
+        assert r_miss == .NotInstalled { command: "__bvim_nonexistent_formatter_bin__" }
+    }
+}

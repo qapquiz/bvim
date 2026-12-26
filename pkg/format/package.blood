@@ -1,0 +1,11 @@
+/// `bvim.format`: conform.nvim-style external stdin/stdout code formatter runner,
+/// built-in language presets, and pure-Blood JSON formatter fallback.
+Package {
+    name: "bvim.format"
+    version: "0.1.0"
+    caps: [.Process]
+    test_caps: [.Process]
+    deps: [
+        Dep { name: "bvim.config" }
+    ]
+}

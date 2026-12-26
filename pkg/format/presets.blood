@@ -1,0 +1,64 @@
+namespace bvim.format
+
+/// Resolved formatter strategy for a buffer's language.
+@derive(std.Eq, std.Show)
+pub enum Spec {
+    External { command: str, args: Vec<str> },
+    BuiltinJson,
+}
+
+/// Built-in default formatter preset for common file extensions / language IDs.
+pub fn preset_for_language(lang: str) -> Option<Spec> {
+    if lang == "rs" {
+        return .Some(.External { command: "rustfmt", args: [] })
+    }
+    if lang == "py" {
+        return .Some(.External { command: "ruff", args: ["format", "--stdin-filename", "$$FILENAME", "-"] })
+    }
+    if lang == "js" || lang == "jsx" || lang == "ts" || lang == "tsx" ||
+        lang == "css" || lang == "html" || lang == "md" || lang == "yaml" || lang == "yml" {
+        return .Some(.External { command: "prettier", args: ["--stdin-filepath", "$$FILENAME"] })
+    }
+    if lang == "go" {
+        return .Some(.External { command: "gofmt", args: [] })
+    }
+    if lang == "c" || lang == "h" || lang == "cc" || lang == "cpp" || lang == "hpp" {
+        return .Some(.External { command: "clang-format", args: ["--assume-filename=$$FILENAME"] })
+    }
+    if lang == "sh" || lang == "bash" {
+        return .Some(.External { command: "shfmt", args: [] })
+    }
+    if lang == "toml" {
+        return .Some(.External { command: "taplo", args: ["fmt", "-"] })
+    }
+    if lang == "json" {
+        return .Some(.BuiltinJson)
+    }
+    .None
+}
+
+/// Resolve the formatter for `lang`, honoring `[format.<lang>]` overrides and `enabled = false`.
+pub fn resolve_spec(settings: bvim.config.FormatSettings, lang: str) -> Option<Spec> {
+    if lang.is_empty() {
+        return .None
+    }
+    if settings.formatters.lookup(lang) is .Some(fc) {
+        if !fc.enabled {
+            return .None
+        }
+        return .Some(.External { command: fc.command, args: fc.args })
+    }
+    preset_for_language(lang)
+}
+
+/// Expand `$FILENAME`, `$DIRNAME`, and `$CWD` placeholders inside formatter CLI arguments.
+pub fn expand_args(args: Vec<str>, filename: str, dirname: str, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        let s = a.replace("$$FILENAME", filename)
+        let s2 = s.replace("$$DIRNAME", dirname)
+        let s3 = s2.replace("$$CWD", cwd)
+        out.push(s3)
+    }
+    out
+}

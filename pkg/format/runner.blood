@@ -1,0 +1,152 @@
+namespace bvim.format
+
+/// Result of attempting to format a buffer.
+@derive(std.Eq, std.Show)
+pub enum Outcome {
+    Formatted { text: str, formatter: str },
+    Unchanged { formatter: str },
+    NoFormatter,
+    NotInstalled { command: str },
+    Failed { formatter: str, detail: str },
+}
+
+/// Format `text` using the configured or built-in formatter for `lang`.
+pub fn format_buffer(
+    settings: bvim.config.FormatSettings,
+    lang: str,
+    file_path: Option<str>,
+    cwd: str,
+    text: str,
+) -> Outcome needs { std.sys.Process } {
+    let .Some(spec) = resolve_spec(settings, lang) else {
+        return .NoFormatter
+    }
+    match spec {
+        .BuiltinJson => format_builtin_json(text),
+        .External { command, args } => {
+            let filename: str = match file_path {
+                .Some(p) => p.clone(),
+                .None => if lang.is_empty() { "untitled" } else { "untitled.$lang" },
+            }
+            let dirname: str = match (try std.path.parent(filename)).ok() {
+                .Some(par) => if par.is_empty() { cwd.clone() } else { par },
+                .None => cwd.clone(),
+            }
+            let expanded = expand_args(args, filename, dirname, cwd)
+            run_external(command, expanded, cwd, settings.timeout_ms, text)
+        },
+    }
+}
+
+priv fn format_builtin_json(text: str) -> Outcome {
+    if text.trim().is_empty() {
+        return .Unchanged { formatter: "json" }
+    }
+    let res = try std.json.format_pretty(text)
+    match res {
+        .Ok(pretty) => {
+            let formatted = if pretty.ends_with("\n") {
+                pretty
+            } else {
+                "$pretty\n"
+            }
+            if formatted == text {
+                .Unchanged { formatter: "json" }
+            } else {
+                .Formatted { text: formatted, formatter: "json" }
+            }
+        },
+        .Err(_) => .Failed { formatter: "json", detail: "invalid JSON syntax" },
+    }
+}
+
+priv fn run_external(
+    command: str,
+    args: Vec<str>,
+    cwd: str,
+    timeout_ms: u64,
+    input: str,
+) -> Outcome needs { std.sys.Process } {
+    let cmd = std.sys.command(command)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    cmd.timeout_ns = timeout_ms * 1_000_000
+
+    let spawned = try std.sys.spawn_stdin(cmd)
+    let child = match move spawned {
+        .Ok(c) => move c,
+        .Err(err) => {
+            if err.kind == .NotFound {
+                return .NotInstalled { command: command.clone() }
+            }
+            return .Failed { formatter: command.clone(), detail: "failed to spawn formatter" }
+        },
+    }
+
+    // Write stdin in chunks while opportunistically draining stdout so large files
+    // cannot deadlock on OS pipe buffers.
+    let in_bytes = std.bytes.of_str(input)
+    let out_buf = std.bytes.Bytes.with_capacity(input.len() + 64)
+    let tmp = std.bytes.Bytes.with_capacity(8192)
+    let off: u64 = 0
+    let chunk_size: u64 = 16384
+    while off < in_bytes.len() {
+        let end = if off + chunk_size < in_bytes.len() { off + chunk_size } else { in_bytes.len() }
+        let wres = try child.write_all(in_bytes.view_of()[off..end])
+        if wres.is_err() {
+            // Formatter exited early (likely syntax error); continue to close() to capture stderr.
+            break
+        }
+        off = end
+        tmp.clear()
+        let rres = try child.read_within(mut tmp, 0)
+        if rres is .Ok(n) {
+            if n > 0 {
+                out_buf.push_bytes(tmp.view_of())
+            }
+        }
+    }
+
+    child.close_stdin()
+    let closed = try child.close()
+    match closed {
+        .Err(err) => {
+            if err.kind == .TimedOut {
+                return .Failed { formatter: command.clone(), detail: "timed out after ${timeout_ms}ms" }
+            }
+            .Failed { formatter: command.clone(), detail: "I/O error running formatter" }
+        },
+        .Ok(output) => {
+            if output.timed_out {
+                return .Failed { formatter: command.clone(), detail: "timed out after ${timeout_ms}ms" }
+            }
+            if output.status != (std.sys.Exit.Code { code: 0 }) {
+                let detail = first_non_empty_line(output.stderr)
+                let msg = if detail.is_empty() { "exited with error" } else { detail }
+                return .Failed { formatter: command.clone(), detail: msg }
+            }
+            out_buf.push_str(output.stdout)
+            let decoded = try out_buf.to_str()
+            match decoded {
+                .Ok(formatted) => {
+                    if formatted == input {
+                        .Unchanged { formatter: command.clone() }
+                    } else {
+                        .Formatted { text: formatted, formatter: command.clone() }
+                    }
+                },
+                .Err(_) => .Failed { formatter: command.clone(), detail: "formatter output is not valid UTF-8" },
+            }
+        },
+    }
+}
+
+priv fn first_non_empty_line(s: str) -> str {
+    for ln in s.lines() {
+        let t = ln.trim()
+        if !t.is_empty() {
+            return t
+        }
+    }
+    ""
+}
