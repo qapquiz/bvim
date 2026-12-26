@@ -1,0 +1,61 @@
+namespace bvim.config
+
+test "empty config produces default settings" {
+    let s = parse_settings("")?
+    assert s.number
+    assert !s.relativenumber
+    assert s.tabstop == 4
+    assert s.expandtab
+    assert s.scrolloff == 3
+    assert s.theme == .Dark
+    assert s.normal_keymaps.is_empty()
+}
+
+test "full config.toml parses options theme custom lsp and keymaps" {
+    let raw = """
+[editor]
+number = true
+relativenumber = true
+tabstop = 2
+expandtab = false
+scrolloff = 5
+theme = "light"
+
+[lsp.blood]
+command = "blood"
+args = ["lsp", "--all-errors"]
+
+[keys.normal]
+"<C-s>" = ":w<CR>"
+"<Space>q" = ":q<CR>"
+
+[keys.insert]
+"<C-s>" = "<Esc>:w<CR>"
+"""
+    let s = parse_settings(raw)?
+    assert s.number
+    assert s.relativenumber
+    assert s.tabstop == 2
+    assert !s.expandtab
+    assert s.scrolloff == 5
+    assert s.theme == .Light
+
+    let blood_lsp = s.lsp_servers.lookup("blood")
+    assert blood_lsp is .Some(cfg) && cfg.command == "blood" && cfg.args.len() == 2 && cfg.args[1] == "--all-errors"
+    assert s.normal_keymaps.len() == 2
+    assert s.insert_keymaps.len() == 1
+}
+
+test "invalid config returns descriptive errors" {
+    let bad_syntax = try parse_settings("[editor\nnumber = true")
+    assert bad_syntax.is_err()
+
+    let bad_theme = try parse_settings("[editor]\ntheme = \"neon\"")
+    assert bad_theme.is_err()
+
+    let bad_ts = try parse_settings("[editor]\ntabstop = 0")
+    assert bad_ts.is_err()
+
+    let bad_section = try parse_settings("[mystery]\nx = 1")
+    assert bad_section.is_err()
+}

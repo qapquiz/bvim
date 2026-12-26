@@ -1,0 +1,10 @@
+/// `bvim.config`: pure, capability-free declarative TOML configuration schema
+/// and validator (`config.toml`: editor options, themes, custom LSP servers, and keymaps).
+Package {
+    name: "bvim.config"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "toml", source: .Blood }
+    ]
+}

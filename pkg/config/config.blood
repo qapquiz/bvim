@@ -1,0 +1,207 @@
+namespace bvim.config
+
+/// Supported built-in color palettes.
+@derive(std.Eq, std.Show, Copy)
+pub enum ThemeChoice {
+    Dark,
+    Light,
+}
+
+/// Custom language server command configured under `[lsp.<lang>]`.
+@derive(std.Eq, std.Show)
+pub struct LspServerConfig {
+    pub command: str,
+    pub args: Vec<str>,
+}
+
+/// Declarative keybinding mapping `lhs` (Vim key notation) to `rhs` (key sequence).
+@derive(std.Eq, std.Show)
+pub struct KeymapEntry {
+    pub lhs: str,
+    pub rhs: str,
+}
+
+/// Validated configuration error with human-readable message.
+@derive(std.Eq, std.Show)
+pub struct Error {
+    pub message: str,
+}
+
+/// Complete declarative configuration loaded from `config.toml`.
+@derive(std.Eq, std.Show)
+pub struct Settings {
+    pub number: bool,
+    pub relativenumber: bool,
+    pub tabstop: u64,
+    pub expandtab: bool,
+    pub scrolloff: u64,
+    pub theme: ThemeChoice,
+    pub lsp_servers: Map<str, LspServerConfig>,
+    pub normal_keymaps: Vec<KeymapEntry>,
+    pub insert_keymaps: Vec<KeymapEntry>,
+}
+
+pub fn Settings.default() -> Settings {
+    Settings {
+        number: true,
+        relativenumber: false,
+        tabstop: 4,
+        expandtab: true,
+        scrolloff: 3,
+        theme: .Dark,
+        lsp_servers: Map.new<str, LspServerConfig>(),
+        normal_keymaps: [],
+        insert_keymaps: [],
+    }
+}
+
+/// Parse and validate a `config.toml` document into `Settings`.
+pub fn parse_settings(text: str) -> Settings fails { Error } {
+    let settings = Settings.default()
+    if text.trim().is_empty() {
+        return settings
+    }
+    let root = try {
+        toml.parse(text)?
+    } catch {
+        toml.Error { line, col, msg, .. } => {
+            fail Error { message: "config.toml:${line}:${col}: $msg" }
+        },
+    }
+
+    let toml.Value.Table { entries } = root else {
+        fail Error { message: "config.toml root must be a table" }
+    }
+
+    for entry in entries {
+        if entry.key == "editor" {
+            parse_editor_section(mut settings, entry.value)?
+        } else if entry.key == "lsp" {
+            parse_lsp_section(mut settings, entry.value)?
+        } else if entry.key == "keys" {
+            parse_keys_section(mut settings, entry.value)?
+        } else {
+            fail Error { message: "unknown top-level section [${entry.key}]" }
+        }
+    }
+    settings
+}
+
+priv fn expect_bool(field: str, val: toml.Value) -> bool fails { Error } {
+    match val {
+        .Bool { v } => v,
+        _ => fail Error { message: "$field must be a boolean" },
+    }
+}
+
+priv fn expect_u64(field: str, val: toml.Value) -> u64 fails { Error } {
+    match val {
+        .Int { v } => {
+            if v < 0 {
+                fail Error { message: "$field must be non-negative" }
+            }
+            v.to_u64()
+        },
+        _ => fail Error { message: "$field must be an integer" },
+    }
+}
+
+priv fn expect_str(field: str, val: toml.Value) -> str fails { Error } {
+    match val {
+        .Str { v } => v.clone(),
+        _ => fail Error { message: "$field must be a string" },
+    }
+}
+
+priv fn parse_editor_section(mut settings: Settings, val: toml.Value) fails { Error } {
+    let toml.Value.Table { entries } = val else {
+        fail Error { message: "[editor] must be a table" }
+    }
+    for entry in entries {
+        if entry.key == "number" {
+            settings.number = expect_bool("editor.number", entry.value)?
+        } else if entry.key == "relativenumber" {
+            settings.relativenumber = expect_bool("editor.relativenumber", entry.value)?
+        } else if entry.key == "expandtab" {
+            settings.expandtab = expect_bool("editor.expandtab", entry.value)?
+        } else if entry.key == "tabstop" {
+            let ts = expect_u64("editor.tabstop", entry.value)?
+            if ts == 0 || ts > 16 {
+                fail Error { message: "editor.tabstop must be between 1 and 16" }
+            }
+            settings.tabstop = ts
+        } else if entry.key == "scrolloff" {
+            settings.scrolloff = expect_u64("editor.scrolloff", entry.value)?
+        } else if entry.key == "theme" {
+            let name = expect_str("editor.theme", entry.value)?
+            if name == "dark" {
+                settings.theme = .Dark
+            } else if name == "light" {
+                settings.theme = .Light
+            } else {
+                fail Error { message: "unknown editor.theme '$name' (expected 'dark' or 'light')" }
+            }
+        } else {
+            fail Error { message: "unknown key editor.${entry.key}" }
+        }
+    }
+}
+
+priv fn parse_lsp_section(mut settings: Settings, val: toml.Value) fails { Error } {
+    let toml.Value.Table { entries } = val else {
+        fail Error { message: "[lsp] must be a table" }
+    }
+    for lang_entry in entries {
+        let lang = lang_entry.key.clone()
+        let toml.Value.Table { entries: fields } = lang_entry.value else {
+            fail Error { message: "[lsp.$lang] must be a table" }
+        }
+        let command: str = ""
+        let args: Vec<str> = []
+        for f in fields {
+            if f.key == "command" {
+                command = expect_str("lsp.$lang.command", f.value)?
+            } else if f.key == "args" {
+                let toml.Value.Array { items } = f.value else {
+                    fail Error { message: "lsp.$lang.args must be an array of strings" }
+                }
+                for item in items {
+                    args.push(expect_str("lsp.$lang.args[]", item)?)
+                }
+            } else {
+                fail Error { message: "unknown key lsp.$lang.${f.key}" }
+            }
+        }
+        if command.is_empty() {
+            fail Error { message: "lsp.$lang.command is required" }
+        }
+        settings.lsp_servers.insert(move lang, LspServerConfig { command, args: move args })
+    }
+}
+
+priv fn parse_keys_section(mut settings: Settings, val: toml.Value) fails { Error } {
+    let toml.Value.Table { entries } = val else {
+        fail Error { message: "[keys] must be a table" }
+    }
+    for mode_entry in entries {
+        if mode_entry.key == "normal" {
+            let toml.Value.Table { entries: binds } = mode_entry.value else {
+                fail Error { message: "[keys.normal] must be a table" }
+            }
+            for b in binds {
+                let rhs = expect_str("keys.normal.${b.key}", b.value)?
+                settings.normal_keymaps.push(KeymapEntry { lhs: b.key.clone(), rhs })
+            }
+        } else if mode_entry.key == "insert" {
+            let toml.Value.Table { entries: binds } = mode_entry.value else {
+                fail Error { message: "[keys.insert] must be a table" }
+            }
+            for b in binds {
+                let rhs = expect_str("keys.insert.${b.key}", b.value)?
+                settings.insert_keymaps.push(KeymapEntry { lhs: b.key.clone(), rhs })
+            }
+        } else {
+            fail Error { message: "unknown keymap mode [keys.${mode_entry.key}]" }
+        }
+    }
+}

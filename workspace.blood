@@ -8,5 +8,6 @@ Workspace {
         "pkg/highlight"
         "pkg/git_gutter"
         "pkg/lsp"
+        "pkg/config"
     ]
 }
