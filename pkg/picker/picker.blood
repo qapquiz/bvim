@@ -5,6 +5,7 @@ pub enum Kind {
     Files,
     Buffers,
     Grep,
+    References,
 }
 
 pub fn Kind.title(k: Kind) -> str {
@@ -12,6 +13,7 @@ pub fn Kind.title(k: Kind) -> str {
         .Files => "Files",
         .Buffers => "Buffers",
         .Grep => "Live Grep",
+        .References => "References",
     }
 }
 
@@ -153,6 +155,18 @@ pub fn State.open_buffers(move items: Vec<Item>) -> State {
     }
 }
 
+pub fn State.open_references(move items: Vec<Item>) -> State {
+    let filtered = rank_items("", items, 200)
+    State {
+        kind: .References,
+        query: "",
+        items: move items,
+        filtered: move filtered,
+        selected: 0,
+        root: ".",
+    }
+}
+
 pub fn State.open_grep(root: str) -> State needs { std.sys.Fs } {
     let items = collect_files(root, 2000)
     State {
@@ -171,6 +185,7 @@ pub fn State.set_query(mut st: State, query: str) needs { std.sys.Fs } {
         .Files => rank_items(query, st.items, 100),
         .Buffers => rank_items(query, st.items, 100),
         .Grep => grep_files(query, st.items, 100),
+        .References => rank_items(query, st.items, 200),
     }
     if st.filtered.is_empty() {
         st.selected = 0

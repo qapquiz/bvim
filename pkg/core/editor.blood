@@ -74,6 +74,7 @@ pub enum IoRequest {
     OpenPicker { kind: u8 },
     LspHover,
     LspDefinition,
+    LspReferences,
     LspCompletion,
     LspNextDiag,
     LspPrevDiag,
@@ -838,6 +839,11 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                     // gd: LSP go-to-definition
                     clear_pending(mut ed)
                     return .LspDefinition
+                }
+                if ch == 114 && ed.pending_op is .None {
+                    // gr: LSP find references
+                    clear_pending(mut ed)
+                    return .LspReferences
                 }
             }
             clear_pending(mut ed)
@@ -2057,6 +2063,9 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "Def" || cmd == "def" {
         return .LspDefinition
+    }
+    if cmd == "Ref" || cmd == "Refs" || cmd == "References" || cmd == "refs" {
+        return .LspReferences
     }
     if cmd == "reload" {
         return .ReloadConfig

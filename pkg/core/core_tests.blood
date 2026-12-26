@@ -192,6 +192,8 @@ test "LSP keybindings emit hover definition completion and diagnostic requests" 
     let ed = Editor.from_str("fn hello() {\n    pri\n}", .Some("demo.blood"))
     assert ed.feed_keys("K") == .LspHover
     assert ed.feed_keys("gd") == .LspDefinition
+    assert ed.feed_keys("gr") == .LspReferences
+    assert ed.feed_keys(":Refs<CR>") == .LspReferences
     assert ed.feed_keys("]d") == .LspNextDiag
     assert ed.feed_keys("[d") == .LspPrevDiag
 

@@ -71,7 +71,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         while running {
             sync_git_gutters(ed, mut gutters)
             lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cfg_rt.settings, cwd)
-            let (next_client, lsp_changed) = pump_lsp(mut ed, move lsp_client, mut lsp_ui, mut lsp_revs, cwd)
+            let (next_client, lsp_changed) = pump_lsp(mut ed, move lsp_client, mut lsp_ui, mut lsp_revs, mut picker, cwd)
             lsp_client = move next_client
             if lsp_changed {
                 rev += 1
@@ -211,6 +211,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                         },
                                         .LspDefinition => {
                                             lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 1)
+                                        },
+                                        .LspReferences => {
+                                            lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 3)
                                         },
                                         .LspCompletion => {
                                             lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
@@ -505,6 +508,7 @@ priv fn pump_lsp(
     move client_opt: Option<bvim.lsp.Client>,
     mut lsp_ui: LspUiState,
     mut synced_revs: Map<u64, u64>,
+    mut picker: Option<bvim.picker.State>,
     cwd: str,
 ) -> (Option<bvim.lsp.Client>, bool) needs { std.sys.Process, std.sys.Fs } {
     let .Some(client) = client_opt else {
@@ -578,6 +582,42 @@ priv fn pump_lsp(
                     ed.set_message("Definition not found", false)
                 }
             },
+            .References { locations } => {
+                if locations.is_empty() {
+                    ed.set_message("No references found", false)
+                } else if locations.len() == 1 {
+                    let loc = locations[0].clone()
+                    if bvim.lsp.uri_to_path(loc.uri) is .Some(target_path) {
+                        open_file_into(mut ed, target_path)
+                        ed.goto_position(loc.range.start.line, loc.range.start.character)
+                    }
+                } else {
+                    let ref_items: Vec<bvim.picker.Item> = []
+                    for loc in locations {
+                        if bvim.lsp.uri_to_path(loc.uri) is .Some(target_path) {
+                            let rel = std.path.relative(cwd, target_path)
+                            let display_p = if rel.is_empty() { target_path.clone() } else { rel }
+                            let snippet = read_line_snippet(target_path, loc.range.start.line)
+                            let label = if snippet.is_empty() {
+                                "$display_p:${loc.range.start.line + 1}:${loc.range.start.character + 1}"
+                            } else {
+                                "$display_p:${loc.range.start.line + 1}:${loc.range.start.character + 1}: $snippet"
+                            }
+                            ref_items.push(bvim.picker.Item {
+                                label,
+                                path: target_path,
+                                line: loc.range.start.line,
+                                buf_idx: .None,
+                            })
+                        }
+                    }
+                    if ref_items.is_empty() {
+                        ed.set_message("No references found", false)
+                    } else {
+                        picker = .Some(bvim.picker.State.open_references(move ref_items))
+                    }
+                }
+            },
             .Completion { items } => {
                 if !items.is_empty() {
                     lsp_ui.completion = .Some(CompletionMenu { items: move items, selected: 0 })
@@ -617,6 +657,8 @@ priv fn send_lsp_cursor_request(
                 client.request_hover(abs_p, pos)
             } else if kind == 1 {
                 client.request_definition(abs_p, pos)
+            } else if kind == 3 {
+                client.request_references(abs_p, pos)
             } else {
                 client.request_completion(abs_p, pos)
             }
@@ -872,7 +914,7 @@ priv fn handle_picker_key(
                 ed.switch_buffer_idx(bidx)
             } else {
                 open_file_into(mut ed, item.path)
-                if item.line > 0 {
+                if item.line > 0 || st.kind == .References || st.kind == .Grep {
                     ed.goto_line(item.line)
                 }
             }
@@ -1019,5 +1061,18 @@ priv fn format_active_buffer(
             ed.set_message(msg, true)
             .Some(msg)
         },
+    }
+}
+
+priv fn read_line_snippet(path: str, line_0: u64) -> str needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(content) = text_opt else {
+        return ""
+    }
+    let lines = content.lines()
+    if line_0 < lines.len() {
+        lines[line_0].trim()
+    } else {
+        ""
     }
 }

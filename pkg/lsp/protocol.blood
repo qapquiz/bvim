@@ -49,6 +49,7 @@ pub enum Event {
     Diagnostics { uri: str, items: Vec<Diagnostic> },
     Hover { text: str },
     Definition { locations: Vec<Location> },
+    References { locations: Vec<Location> },
     Completion { items: Vec<CompletionItem> },
     ServerMessage { text: str },
     Error { text: str },

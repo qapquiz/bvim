@@ -81,6 +81,20 @@ test "session handles initialize diagnostics hover definition and completion" {
         assert false
     }
 
+    // References request (id=5)
+    let ref_req = s.build_references("file:///repo/a.blood", Position { line: 0, character: 3 })
+    assert ref_req.contains("textDocument/references")
+    assert ref_req.contains("\"includeDeclaration\":true")
+    let ev_ref = s.handle_message("{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":[{\"uri\":\"file:///repo/a.blood\",\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":6}}},{\"uri\":\"file:///repo/b.blood\",\"range\":{\"start\":{\"line\":8,\"character\":4},\"end\":{\"line\":8,\"character\":8}}}]}")
+    assert ev_ref.len() == 1
+    if ev_ref[0] is .References { locations } {
+        assert locations.len() == 2
+        assert locations[1].uri == "file:///repo/b.blood"
+        assert locations[1].range.start.line == 8
+    } else {
+        assert false
+    }
+
     // Server-to-client request gets automatic null reply
     let ev6 = s.handle_message("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"window/workDoneProgress/create\",\"params\":{\"token\":\"t\"}}")
     assert ev6.len() == 1

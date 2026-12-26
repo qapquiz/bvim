@@ -5,6 +5,7 @@ priv enum PendingKind {
     Initialize,
     Hover,
     Definition,
+    References,
     Completion,
     Shutdown,
 }
@@ -143,6 +144,18 @@ pub fn Session.build_definition(mut s: Session, uri: str, pos: Position) -> str 
     alloc_request(mut s, .Definition, "textDocument/definition", .Some(text_doc_pos_params(uri, pos)))
 }
 
+pub fn Session.build_references(mut s: Session, uri: str, pos: Position) -> str {
+    let p = std.bytes.Bytes.with_capacity(uri.len() + 128)
+    p.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut p, uri)
+    p.push_str("},\"position\":{\"line\":")
+    p.push_u64(pos.line)
+    p.push_str(",\"character\":")
+    p.push_u64(pos.character)
+    p.push_str("},\"context\":{\"includeDeclaration\":true}}")
+    alloc_request(mut s, .References, "textDocument/references", .Some(p.to_str() ?? "{}"))
+}
+
 pub fn Session.build_completion(mut s: Session, uri: str, pos: Position) -> str {
     alloc_request(mut s, .Completion, "textDocument/completion", .Some(text_doc_pos_params(uri, pos)))
 }
@@ -192,6 +205,10 @@ pub fn Session.handle_message(mut s: Session, json_text: str) -> Vec<Event> {
                         .Definition => {
                             let locs = parse_definition_result(raw)
                             events.push(.Definition { locations: move locs })
+                        },
+                        .References => {
+                            let locs = parse_definition_result(raw)
+                            events.push(.References { locations: move locs })
                         },
                         .Completion => {
                             let items = parse_completion_result(raw)

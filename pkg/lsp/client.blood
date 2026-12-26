@@ -162,6 +162,12 @@ pub fn Client.request_definition(mut c: Client, abs_path: str, pos: Position) ne
     let _ = c.send_raw(msg)
 }
 
+pub fn Client.request_references(mut c: Client, abs_path: str, pos: Position) needs { std.sys.Process } {
+    let uri = path_to_uri(abs_path)
+    let msg = c.session.build_references(uri, pos)
+    let _ = c.send_raw(msg)
+}
+
 pub fn Client.request_completion(mut c: Client, abs_path: str, pos: Position) needs { std.sys.Process } {
     let uri = path_to_uri(abs_path)
     let msg = c.session.build_completion(uri, pos)
