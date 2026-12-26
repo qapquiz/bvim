@@ -1,0 +1,14 @@
+/// `bvim.term_pane`: embedded interactive `:terminal` pane combining Blood's
+/// `pkg/pty` (POSIX PTY / Windows ConPTY) and pure-Blood `pkg/vt` VT500/xterm emulator.
+Package {
+    name: "bvim.term_pane"
+    version: "0.1.0"
+    ffi: Ffi {}
+    caps: [.Env, .Process]
+    test_caps: [.Env, .Process]
+    deps: [
+        Dep { name: "bvim.core" }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+    ]
+}

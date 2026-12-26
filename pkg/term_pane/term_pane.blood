@@ -1,0 +1,184 @@
+namespace bvim.term_pane
+
+/// Encode a pure `bvim.core.KeyEvent` into VT/xterm stdin bytes for a PTY child.
+pub fn encode_key_bytes(key: bvim.core.KeyEvent) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8)
+    match key.code {
+        .Enter => out.push_byte(13),
+        .Escape => out.push_byte(27),
+        .Backspace => out.push_byte(127),
+        .Tab => out.push_byte(9),
+        .Delete => out.push_str("\x1b[3~"),
+        .Up => out.push_str("\x1b[A"),
+        .Down => out.push_str("\x1b[B"),
+        .Right => out.push_str("\x1b[C"),
+        .Left => out.push_str("\x1b[D"),
+        .Home => out.push_str("\x1b[H"),
+        .End => out.push_str("\x1b[F"),
+        .PageUp => out.push_str("\x1b[5~"),
+        .PageDown => out.push_str("\x1b[6~"),
+        .Char { ch } => {
+            if key.ctrl {
+                if ch >= 97 && ch <= 122 {
+                    out.push_byte((ch - 96).to_u8())
+                } else if ch >= 65 && ch <= 90 {
+                    out.push_byte((ch - 64).to_u8())
+                } else if ch == 92 {
+                    // Ctrl-\ (FS = 0x1c)
+                    out.push_byte(28)
+                } else if ch == 32 {
+                    out.push_byte(0)
+                }
+            } else {
+                if key.alt {
+                    out.push_byte(27)
+                }
+                out.push_str(bvim.core.scalar_to_str(ch))
+            }
+        },
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Embedded interactive `:terminal` pane backed by `pkg/pty` and `pkg/vt`.
+/// Structurally linear via `pty_handle`: call `Pane.close(move p)` on teardown.
+pub struct Pane {
+    pub vt: vt.Terminal,
+    pub title: str,
+    pub alive: bool,
+    pub rows: u16,
+    pub cols: u16,
+    priv pty_handle: pty.Pty,
+    priv scratch: std.bytes.Bytes,
+}
+
+/// Spawn `program` with `args` attached to a fresh pseudo-terminal of size `(rows, cols)`.
+pub fn Pane.spawn(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    rows: u16,
+    cols: u16,
+) -> Pane needs { pty.PtySys } fails { std.sys.IoError } {
+    let r = if rows > 0 { rows } else { 10 }
+    let c = if cols > 0 { cols } else { 80 }
+    let opts = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        size: pty.WinSize.new(r, c),
+    }
+    let handle = pty.Pty.spawn(program, args.view_of(), opts)?
+    Pane {
+        vt: vt.Terminal.new(r.to_u64(), c.to_u64()),
+        title: program.clone(),
+        alive: true,
+        rows: r,
+        cols: c,
+        pty_handle: move handle,
+        scratch: std.bytes.Bytes.with_capacity(8192),
+    }
+}
+
+/// Spawn either a command via `/bin/sh -c <cmd>` or the user's default `$SHELL`.
+pub fn Pane.spawn_shell(
+    cmd_opt: Option<str>,
+    cwd: str,
+    rows: u16,
+    cols: u16,
+) -> Pane needs { std.sys.Env, pty.PtySys } fails { std.sys.IoError } {
+    match cmd_opt {
+        .Some(cmd) => {
+            if !cmd.trim().is_empty() {
+                let p = Pane.spawn("/bin/sh", ["-c", cmd.clone()], cwd, rows, cols)?
+                p.title = "term: $cmd"
+                return p
+            }
+        },
+        .None => {},
+    }
+    let shell = std.sys.Env.var("SHELL") ?? "/bin/sh"
+    let p = Pane.spawn(shell, [], cwd, rows, cols)?
+    p.title = "term: $shell"
+    p
+}
+
+/// Drain available PTY output into `p.vt`. `timeout_ms == 0` performs a non-blocking poll.
+/// Returns `true` when new output was fed into the terminal grid.
+pub fn Pane.poll_output(mut p: Pane, timeout_ms: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    if !p.alive {
+        return false
+    }
+    let got_any: bool = false
+    let cur_ms = timeout_ms
+    let reads: u64 = 0
+    while reads < 16 {
+        p.scratch.clear()
+        let dur = std.time.millis(cur_ms.to_i64())
+        let res = try p.pty_handle.read_within(mut p.scratch, dur)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    p.alive = false
+                    break
+                }
+                p.vt.feed(p.scratch.view_of())
+                got_any = true
+                cur_ms = 0
+                reads += 1
+            },
+            .Err(err) => {
+                if err.kind != .TimedOut && err.kind != .WouldBlock {
+                    p.alive = false
+                }
+                break
+            },
+        }
+    }
+    if p.pty_handle.is_eof() {
+        p.alive = false
+    }
+    got_any
+}
+
+/// Write raw bytes to the child shell's PTY stdin.
+pub fn Pane.send_bytes(mut p: Pane, data: [u8]) -> bool needs { pty.PtySys, std.os.Libc } {
+    if !p.alive || data.len == 0 {
+        return false
+    }
+    let res = try p.pty_handle.write_all(data)
+    match res {
+        .Ok(_) => true,
+        .Err(_) => {
+            p.alive = false
+            false
+        },
+    }
+}
+
+/// Encode and forward a `bvim.core.KeyEvent` to the child shell's PTY stdin.
+pub fn Pane.send_key(mut p: Pane, key: bvim.core.KeyEvent) -> bool needs { pty.PtySys, std.os.Libc } {
+    let bytes = encode_key_bytes(key)
+    p.send_bytes(bytes.view_of())
+}
+
+/// Resize both the OS PTY and the `pkg/vt` grid when dimensions change.
+pub fn Pane.resize(mut p: Pane, rows: u16, cols: u16) needs { pty.PtySys } {
+    let r = if rows > 0 { rows } else { 1 }
+    let c = if cols > 0 { cols } else { 1 }
+    if r == p.rows && c == p.cols {
+        return
+    }
+    p.rows = r
+    p.cols = c
+    p.vt.resize(r.to_u64(), c.to_u64())
+    if p.alive {
+        let resized = try p.pty_handle.resize(pty.WinSize.new(r, c))
+        if resized.is_err() {
+            p.alive = false
+        }
+    }
+}
+
+/// Terminate the child shell (if still running) and close the PTY handle cleanly.
+pub fn Pane.close(move p: Pane) needs { pty.PtySys, std.os.Libc } {
+    let _ = p.pty_handle.kill_and_close()
+}

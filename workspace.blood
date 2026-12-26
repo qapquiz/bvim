@@ -9,5 +9,6 @@ Workspace {
         "pkg/git_gutter"
         "pkg/lsp"
         "pkg/config"
+        "pkg/term_pane"
     ]
 }

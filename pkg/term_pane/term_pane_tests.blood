@@ -1,0 +1,34 @@
+namespace bvim.term_pane
+
+test "encode_key_bytes encodes control keys arrows and utf8" {
+    let cc = encode_key_bytes(bvim.core.KeyEvent.ctrl_ch(99))
+    assert cc.len() == 1 && cc[0] == 3
+
+    let cr = encode_key_bytes(bvim.core.KeyEvent.enter())
+    assert cr.len() == 1 && cr[0] == 13
+
+    let up = encode_key_bytes(bvim.core.KeyEvent.plain(.Up))
+    assert up.len() == 3 && up[0] == 27 && up[1] == 91 && up[2] == 65
+
+    let a = encode_key_bytes(bvim.core.KeyEvent.ch(97))
+    assert a.len() == 1 && a[0] == 97
+}
+
+test "live PTY + VT pane runs shell command and renders output into vt grid" {
+    provide { pty.PtySys, std.os.Libc } {
+        let pane = Pane.spawn("/bin/sh", ["-c", "printf 'HELLO_BVIM_TERM\\n'"], "", 10, 60)?
+        let found: bool = false
+        let attempts: u64 = 0
+        while !found && attempts < 40 {
+            let _ = pane.poll_output(50)
+            let row0 = pane.vt.row_text(0)
+            if row0.contains("HELLO_BVIM_TERM") {
+                found = true
+                break
+            }
+            attempts += 1
+        }
+        pane.close()
+        assert found
+    }
+}
