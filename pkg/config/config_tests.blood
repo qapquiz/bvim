@@ -10,6 +10,9 @@ test "empty config produces default settings" {
     assert s.theme == .Dark
     assert s.normal_keymaps.is_empty()
     assert s.plugins.is_empty()
+    assert !s.format.format_on_save
+    assert s.format.timeout_ms == 2000
+    assert s.format.formatters.is_empty()
 }
 
 test "full config.toml parses options theme custom lsp and keymaps" {
@@ -42,6 +45,17 @@ name = "formatter"
 command = "/usr/local/bin/fmt-plugin"
 args = ["--stdio", "--strict"]
 enabled = false
+
+[format]
+format_on_save = true
+timeout_ms = 5000
+
+[format.rs]
+command = "rustfmt"
+args = ["--edition", "2021"]
+
+[format.json]
+enabled = false
 """
     let s = parse_settings(raw)?
     assert s.number
@@ -63,6 +77,13 @@ enabled = false
     assert s.plugins[1].name == "formatter"
     assert s.plugins[1].args.len() == 2 && s.plugins[1].args[0] == "--stdio" && s.plugins[1].args[1] == "--strict"
     assert !s.plugins[1].enabled
+
+    assert s.format.format_on_save
+    assert s.format.timeout_ms == 5000
+    let rs_fmt = s.format.formatters.lookup("rs")
+    assert rs_fmt is .Some(fc) && fc.command == "rustfmt" && fc.args.len() == 2 && fc.enabled
+    let json_fmt = s.format.formatters.lookup("json")
+    assert json_fmt is .Some(jfc) && !jfc.enabled
 }
 
 test "invalid config returns descriptive errors" {
@@ -89,4 +110,13 @@ test "invalid config returns descriptive errors" {
 
     let bad_plugin_key = try parse_settings("[[plugins]]\nname = \"wc\"\ncommand = \"wc\"\nfoo = 1")
     assert bad_plugin_key.is_err()
+
+    let bad_fmt_timeout = try parse_settings("[format]\ntimeout_ms = 10")
+    assert bad_fmt_timeout.is_err()
+
+    let missing_fmt_cmd = try parse_settings("[format.rs]\nargs = []")
+    assert missing_fmt_cmd.is_err()
+
+    let bad_fmt_key = try parse_settings("[format]\nunknown_scalar = 1")
+    assert bad_fmt_key.is_err()
 }

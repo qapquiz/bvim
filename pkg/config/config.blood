@@ -30,6 +30,30 @@ pub struct PluginConfig {
     pub enabled: bool,
 }
 
+/// External formatter configured under `[format.<lang>]`.
+@derive(std.Eq, std.Show)
+pub struct FormatterConfig {
+    pub command: str,
+    pub args: Vec<str>,
+    pub enabled: bool,
+}
+
+/// Code formatting configuration under `[format]` and `[format.<lang>]`.
+@derive(std.Eq, std.Show)
+pub struct FormatSettings {
+    pub format_on_save: bool,
+    pub timeout_ms: u64,
+    pub formatters: Map<str, FormatterConfig>,
+}
+
+pub fn FormatSettings.default() -> FormatSettings {
+    FormatSettings {
+        format_on_save: false,
+        timeout_ms: 2000,
+        formatters: Map.new<str, FormatterConfig>(),
+    }
+}
+
 /// Validated configuration error with human-readable message.
 @derive(std.Eq, std.Show)
 pub struct Error {
@@ -49,6 +73,7 @@ pub struct Settings {
     pub normal_keymaps: Vec<KeymapEntry>,
     pub insert_keymaps: Vec<KeymapEntry>,
     pub plugins: Vec<PluginConfig>,
+    pub format: FormatSettings,
 }
 
 pub fn Settings.default() -> Settings {
@@ -63,6 +88,7 @@ pub fn Settings.default() -> Settings {
         normal_keymaps: [],
         insert_keymaps: [],
         plugins: [],
+        format: FormatSettings.default(),
     }
 }
 
@@ -93,6 +119,8 @@ pub fn parse_settings(text: str) -> Settings fails { Error } {
             parse_keys_section(mut settings, entry.value)?
         } else if entry.key == "plugins" {
             parse_plugins_section(mut settings, entry.value)?
+        } else if entry.key == "format" {
+            parse_format_section(mut settings, entry.value)?
         } else {
             fail Error { message: "unknown top-level section [${entry.key}]" }
         }
@@ -258,5 +286,50 @@ priv fn parse_plugins_section(mut settings: Settings, val: toml.Value) fails { E
         }
         settings.plugins.push(PluginConfig { name, command, args: move args, enabled })
         idx += 1
+    }
+}
+
+priv fn parse_format_section(mut settings: Settings, val: toml.Value) fails { Error } {
+    let toml.Value.Table { entries } = val else {
+        fail Error { message: "[format] must be a table" }
+    }
+    for entry in entries {
+        if entry.key == "format_on_save" {
+            settings.format.format_on_save = expect_bool("format.format_on_save", entry.value)?
+        } else if entry.key == "timeout_ms" {
+            let ms = expect_u64("format.timeout_ms", entry.value)?
+            if ms < 100 || ms > 30000 {
+                fail Error { message: "format.timeout_ms must be between 100 and 30000" }
+            }
+            settings.format.timeout_ms = ms
+        } else {
+            let lang = entry.key.clone()
+            let toml.Value.Table { entries: fields } = entry.value else {
+                fail Error { message: "unknown key format.$lang (expected a [format.$lang] table)" }
+            }
+            let command: str = ""
+            let args: Vec<str> = []
+            let enabled: bool = true
+            for f in fields {
+                if f.key == "command" {
+                    command = expect_str("format.$lang.command", f.value)?
+                } else if f.key == "args" {
+                    let toml.Value.Array { items } = f.value else {
+                        fail Error { message: "format.$lang.args must be an array of strings" }
+                    }
+                    for item in items {
+                        args.push(expect_str("format.$lang.args[]", item)?)
+                    }
+                } else if f.key == "enabled" {
+                    enabled = expect_bool("format.$lang.enabled", f.value)?
+                } else {
+                    fail Error { message: "unknown key format.$lang.${f.key}" }
+                }
+            }
+            if enabled && command.trim().is_empty() {
+                fail Error { message: "format.$lang.command is required" }
+            }
+            settings.format.formatters.insert(move lang, FormatterConfig { command, args: move args, enabled })
+        }
     }
 }
