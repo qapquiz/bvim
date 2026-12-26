@@ -34,6 +34,7 @@ Prebuilt archives for **Linux (`x86_64`, `arm64`)** and **macOS (`arm64`)** (inc
 ### Build & Run
 
 ```sh
+blood pkg fetch
 blood check
 blood test
 blood lint
