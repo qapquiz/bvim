@@ -1,37 +1,104 @@
 # `bvim`
 
-A Neovim-inspired, batteries-included modal text editor written in **Blood (`v0.0.23`)**, built on a pure capability-free headless core (`bvim.text`, `bvim.core`, `bvim.highlight`, `bvim.config`) and a thin `pkg/terminal` host shell (`app`).
+A fast, batteries-included, Neovim-inspired modal text editor written in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.23`).
 
-## Architecture
+`bvim` pairs Vim modal editing, split windows, fuzzy picking, 13-language syntax highlighting, native Git diff signs, an async LSP client, declarative TOML configuration with live hot-reload, and an embedded `:terminal` emulator — built on a pure, capability-free headless core (`caps: []`) with zero garbage collector and no embedded scripting VM.
 
-- **`pkg/text` (`bvim.text`, `caps: []`):** Two-level chunked B-tree rope with cached byte/line/char/UTF-16 summaries, branching undo/redo tree, and anchored extmarks. Property-tested against a string oracle using `std.Tape`.
-- **`pkg/core` (`bvim.core`, `caps: []`):** Modal state machine (Normal, Insert, Visual, Visual-Line, Command, Search), composable counts/motions/operators/text-objects, registers, dot-repeat (`.`), regex search (`pkg/regex`), multi-buffer management, jump list (`<C-o>`/`<C-i>`), buffer-local marks (`m{a-z}`/`` `{a-z} ``/`'{a-z}`), and binary split-window layouts.
-- **`pkg/picker` (`bvim.picker`, `caps: [.Env, .Fs]`):** Built-in fuzzy file finder (`pkg/walk` honoring `.gitignore` + `pkg/fuzzy`), buffer switcher, and live regex grep picker.
-- **`pkg/highlight` (`bvim.highlight`, `caps: []`):** 13-language syntax highlighting built on Blood's zero-allocation `pkg/syntax` line lexer (Blood, Rust, C/C++, Python, TS/JS, JSON, YAML/TOML, SQL, Shell, Diff, Swift, Kotlin).
-- **`pkg/git_gutter` (`bvim.git_gutter`, `caps: [.Env, .Fs]`):** Pure-Blood read-only Git branch detection and live per-line diff gutter signs (`+`, `~`, `_`) via `pkg/git` + `pkg/diff` with zero shell-outs.
-- **`pkg/lsp` (`bvim.lsp`, `caps: [.Process, .Fs, .Env]`):** Async Language Server Protocol client on `pkg/jsonrpc` + `std.sys.PipeChild` (auto-starts `blood lsp` for `.blood` files, diagnostics with undercurl + gutter signs, hover popup, go-to-definition, and insert completion).
-- **`pkg/config` (`bvim.config`, `caps: []`):** Declarative TOML configuration (`config.toml` via `pkg/toml`) for editor options, dark/light themes, custom `[lsp.<lang>]` servers, and declarative keymaps with safe live hot-reload.
-- **`pkg/term_pane` (`bvim.term_pane`, `caps: [.Env, .Process]`):** Embedded `:terminal` split pane combining `pkg/pty` (POSIX PTY / Windows ConPTY) and pure-Blood `pkg/vt` VT500/xterm emulation.
-- **`app` (`bvim`, `bvim.main`):** Terminal shell using `pkg/terminal` (raw mode, alternate screen, Kitty/VT input decoding, bracketed paste, multi-pane diff rendering, floating overlays, mode cursor shapes) and `std.sys.Fs` file I/O.
+## Highlights
 
-## Build & Run
+- **Verified Text Engine (`bvim.text`, `caps: []`):** Two-level chunked B-tree rope over UTF-8 with cached byte, line, char, and UTF-16 summaries, a branching undo/redo tree, and anchored extmarks — property-tested against a string oracle using `std.Tape`.
+- **Vim Modal Core (`bvim.core`, `caps: []`):** Normal, Insert, Visual, Visual-Line, Command, and Search modes; composable counts, motions, operators, text objects, registers, dot-repeat (`.`), jump list (`<C-o>`/`<C-i>`), buffer-local marks (`m{a-z}`/`` `{a-z} ``/`'{a-z}`), regex search (`pkg/regex`), multi-buffer management, and binary split-window layouts.
+- **Built-In Fuzzy Picker (`bvim.picker`):** `.gitignore`-aware file finder (`pkg/walk` + `pkg/fuzzy`), buffer switcher, and live regex grep overlay.
+- **Instant Syntax Highlighting (`bvim.highlight`, `caps: []`):** Zero-allocation line lexer (`pkg/syntax`) covering Blood, Rust, C/C++, Python, TypeScript/JavaScript, JSON, YAML/TOML, SQL, Shell, Diff, Swift, and Kotlin, with built-in Dark (Catppuccin Mocha) and Light (Catppuccin Latte) themes.
+- **Native Git Integration (`bvim.git_gutter`):** Read-only local Git branch detection and live per-line `+`/`~`/`_` gutter diff signs via `pkg/git` + `pkg/diff` — zero shell-outs.
+- **Async LSP Client (`bvim.lsp`):** Stdio Language Server Protocol client on `pkg/jsonrpc` + `std.sys.PipeChild` with automatic `blood lsp` startup (plus Rust, Python, TypeScript, and C/C++ defaults), live diagnostics (`E`/`W` gutter signs + SGR undercurl + active-line messages), floating Hover cards, go-to-definition, and Insert completion popups.
+- **Declarative TOML Config (`bvim.config`, `caps: []`):** Schema-validated `config.toml` (`pkg/toml`) with live hot-reload and safe fallback to the last valid configuration on syntax/validation errors.
+- **Embedded `:terminal` (`bvim.term_pane`):** Interactive bottom split terminal powered by `pkg/pty` and pure-Blood `pkg/vt` VT500/xterm emulation with Terminal-Insert and Terminal-Normal modes.
+
+## Quick Start
+
+### Prerequisites
+
+- **Blood `0.0.23`** (`blood --version`)
+- **Clang 16+** (for native builds)
+
+### Build & Run
 
 ```sh
+blood check
 blood test
-blood check && blood lint
+blood lint
 blood build bvim.main -o ./bvim
-./bvim [--config path/to/config.toml] [--clean] [files...]
+
+./bvim path/to/file.blood
+./bvim --config ./config.toml file1.blood file2.blood
+./bvim --clean file.blood
 ```
 
-## Implemented Keys (Phases 0–7)
+## Configuration (`config.toml`)
 
-- **Modes:** `i`, `a`, `I`, `A`, `o`, `O`, `v`, `V`, `:`, `/`, `?`, `<Esc>`
-- **Motions (with counts):** `h/j/k/l`, arrows, `w/b/e`, `0/^/$`, `gg/G`, `f/F/t/T`, `;`/`,`, `{`/`}`, `%`, `<C-d>`/`<C-u>`, `PageUp`/`PageDown`
-- **Operators & Text Objects:** `d`, `c`, `y`, `>`, `<`, `dd/cc/yy/>>/<<`, `D/C/Y/s/S/x/X/r/J`, `p/P`, `iw/aw`, `i"/a"`, `i'/a'`, `` i`/a` ``, `i(/a(`, `i[/a[`, `i{/a{`, `i</a<`
-- **Registers, Undo, Marks & Jumps:** `"{reg}`, `u`, `<C-r>`, `.`, `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>`
-- **Buffers & Splits:** `:e <file>`, `:enew`, `:bn`, `:bp`, `:b <n>`, `:bd[!]`, `:ls`, `:vsplit [file]`, `:split [file]`, `<C-w>v/s/h/j/k/l/w/q/=`
-- **Fuzzy Picker:** `<C-p>` / `<Space>f` / `:Files`, `<Space>b` / `:Buffers`, `<Space>g` / `:Grep`
-- **LSP:** `K` / `:Hover` (hover popup), `gd` / `:Def` (go to definition), `<C-n>` / `<C-Space>` in Insert (completion menu), `]d` / `[d` (next/prev diagnostic)
-- **Config & Themes:** `~/.config/bvim/config.toml` (auto-reloaded), `:reload`, `:set theme=light|dark`, `--config <path>`, `--clean`
-- **Embedded Terminal:** `:term [cmd]` / `:terminal [cmd]`, `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close pane), `<Esc>` (return focus to editor)
-- **Search & Commands:** `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu|nonu|rnu|nornu`
+By default `bvim` loads `$XDG_CONFIG_HOME/bvim/config.toml` (or `~/.config/bvim/config.toml`) and reloads it live whenever it changes on disk. Pass `--config <path>` to use a custom file or `--clean` to skip loading config.
+
+```toml
+[editor]
+number = true
+relativenumber = false
+tabstop = 4
+expandtab = true
+scrolloff = 3
+theme = "dark" # "dark" or "light"
+
+[lsp.blood]
+command = "blood"
+args = ["lsp"]
+
+[keys.normal]
+"<C-s>" = ":w<CR>"
+
+[keys.insert]
+"<C-s>" = "<Esc>:w<CR>"
+```
+
+## Keybindings & Commands
+
+| Area | Keys / Commands |
+|---|---|
+| **Modes** | `i`, `a`, `I`, `A`, `o`, `O`, `v`, `V`, `:`, `/`, `?`, `<Esc>` |
+| **Motions** | `h/j/k/l`, arrows, `w/b/e`, `0/^/$`, `gg/G`, `f/F/t/T`, `;`/`,`, `{`/`}`, `%`, `<C-d>`/`<C-u>`, `PageUp`/`PageDown` (all with counts) |
+| **Operators & Objects** | `d`, `c`, `y`, `>`, `<`, `dd/cc/yy/>>/<<`, `D/C/Y/s/S/x/X/r/J`, `p/P`, `iw/aw`, `i"/a"`, `i'/a'`, `` i`/a` ``, `i(/a(`, `i[/a[`, `i{/a{`, `i</a<` |
+| **Undo, Repeat & Registers** | `u`, `<C-r>`, `.`, `"{reg}` |
+| **Marks & Jump List** | `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>` |
+| **Buffers & Splits** | `:e <file>`, `:enew`, `:bn`, `:bp`, `:b <n>`, `:bd[!]`, `:ls`, `:vsplit [file]`, `:split [file]`, `<C-w>v/s/h/j/k/l/w/q/=` |
+| **Fuzzy Picker** | `<C-p>` / `<Space>f` / `:Files`, `<Space>b` / `:Buffers`, `<Space>g` / `:Grep` |
+| **LSP** | `K` / `:Hover`, `gd` / `:Def`, `<C-n>` / `<C-Space>` (Insert completion), `]d` / `[d` (next/prev diagnostic) |
+| **Search & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set theme=light\|dark`, `:reload` |
+| **Embedded Terminal** | `:term [cmd]` / `:terminal [cmd]`, `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close), `<Esc>` (focus editor) |
+
+## Workspace Layout
+
+```text
+bvim/
+├── workspace.blood          # Workspace members & toolchain pin (0.0.23)
+├── app/                     # Thin pkg/terminal host shell, renderer, I/O, overlays
+└── pkg/
+    ├── text/                # bvim.text (caps: []) — Rope, UndoTree, Extmarks, Buffer
+    ├── core/                # bvim.core (caps: []) — Modal state machine, motions, buffers, splits
+    ├── highlight/           # bvim.highlight (caps: []) — pkg/syntax 13-language highlighting
+    ├── config/              # bvim.config (caps: []) — pkg/toml config schema & validator
+    ├── picker/              # bvim.picker — pkg/walk + pkg/fuzzy + pkg/regex picker
+    ├── git_gutter/          # bvim.git_gutter — pkg/git + pkg/diff branch & gutter signs
+    ├── lsp/                 # bvim.lsp — pkg/jsonrpc + PipeChild stdio LSP client
+    └── term_pane/           # bvim.term_pane — pkg/pty + pkg/vt embedded terminal
+```
+
+## Development
+
+```sh
+blood test        # Run all unit, property, MemFs, LSP, PTY, and headless grid tests
+blood check       # Type-check and verify capability/ownership rules across all packages
+blood lint        # Check Blood style and idioms (0 findings target)
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
