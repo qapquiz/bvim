@@ -233,3 +233,116 @@ test "LSP keybindings emit hover definition completion and diagnostic requests" 
     ed.replace_byte_range(0, 3, "/* */ ")
     assert ed.text().starts_with("/* */ fn hello")
 }
+
+priv fn make_numbered_lines(count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(count * 12)
+    for i in 0u64..count {
+        if i > 0 {
+            b.push_byte('\n')
+        }
+        b.push_str("line ")
+        b.push_u64(i)
+        b.push_str(" text")
+    }
+    b.to_str() ?? ""
+}
+
+test "viewport scroll positioning zz zt zb respects scrolloff counts visual and splits" {
+    let ed = Editor.from_str(make_numbered_lines(100), .None)
+    ed.set_viewport(20, 80)
+
+    // Move to line 50, col 4 (default scrolloff = 3)
+    let _ = ed.feed_keys("51G4l")
+    assert ed.cursor_position().line == 50
+    assert ed.cursor_position().char_col == 4
+    let cur_before = ed.cursor
+
+    // zz: center line 50 in 20-row viewport -> top_line = 50 - (20-1)/2 = 41
+    let _ = ed.feed_keys("zz")
+    assert ed.top_line == 41
+    assert ed.windows[ed.active_win].top_line == 41
+    assert ed.cursor == cur_before
+
+    // zt: top with scrolloff=3 -> top_line = 50 - 3 = 47
+    let _ = ed.feed_keys("zt")
+    assert ed.top_line == 47
+    assert ed.cursor == cur_before
+
+    // zb: bottom with scrolloff=3 -> top_line = 50 + 3 + 1 - 20 = 34
+    let _ = ed.feed_keys("zb")
+    assert ed.top_line == 34
+    assert ed.cursor == cur_before
+
+    // With scrolloff = 0: zt puts cursor on very top row, zb on very bottom row
+    ed.options.scrolloff = 0
+    let _ = ed.feed_keys("zt")
+    assert ed.top_line == 50
+    assert ed.cursor == cur_before
+    let _ = ed.feed_keys("zb")
+    assert ed.top_line == 31
+    assert ed.cursor == cur_before
+    let _ = ed.feed_keys("zz")
+    assert ed.top_line == 41
+    assert ed.cursor == cur_before
+
+    // Near top of file clamps safely to 0
+    let _ = ed.feed_keys("ggzz")
+    assert ed.top_line == 0
+    let _ = ed.feed_keys("zt")
+    assert ed.top_line == 0
+    let _ = ed.feed_keys("zb")
+    assert ed.top_line == 0
+
+    // Count prefix jumps to line (1-based) preserving desired_col and aligns viewport
+    let _ = ed.feed_keys("4l41zz")
+    assert ed.cursor_position().line == 40
+    assert ed.cursor_position().char_col == 4
+    assert ed.top_line == 31
+
+    let _ = ed.feed_keys("61zt")
+    assert ed.cursor_position().line == 60
+    assert ed.cursor_position().char_col == 4
+    assert ed.top_line == 60
+
+    let _ = ed.feed_keys("71zb")
+    assert ed.cursor_position().line == 70
+    assert ed.cursor_position().char_col == 4
+    assert ed.top_line == 51
+
+    // Visual and VisualLine modes preserve mode and anchor while scrolling
+    let _ = ed.feed_keys("v")
+    let anchor = ed.visual_anchor
+    let _ = ed.feed_keys("zt")
+    assert ed.mode == .Visual
+    assert ed.visual_anchor == anchor
+    assert ed.top_line == 70
+    let _ = ed.feed_keys("zz")
+    assert ed.mode == .Visual
+    assert ed.top_line == 61
+    let _ = ed.feed_keys("zb")
+    assert ed.mode == .Visual
+    assert ed.top_line == 51
+    let _ = ed.feed_keys("Vzt")
+    assert ed.mode == .VisualLine
+    assert ed.top_line == 70
+    let _ = ed.feed_keys("<Esc>")
+    assert ed.mode == .Normal
+
+    // Invalid second key after `z` and operator-pending `dz` are no-ops
+    let text_before = ed.text()
+    let _ = ed.feed_keys("zx")
+    assert ed.text() == text_before
+    let _ = ed.feed_keys("dz")
+    assert ed.text() == text_before
+
+    // Horizontal split uses active pane height (not full editor height)
+    // Total pane height = viewport_rows + 1 = 21 -> split gives 10 and 11 (text_h = 10 for bottom pane)
+    let _ = ed.feed_keys(":split<CR>")
+    assert ed.window_count() == 2
+    let _ = ed.feed_keys("51Gzz")
+    assert ed.top_line == 46
+    let _ = ed.feed_keys("zb")
+    assert ed.top_line == 41
+    let _ = ed.feed_keys("zt")
+    assert ed.top_line == 50
+}

@@ -289,7 +289,7 @@ See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete 
 | Area | Keys / Commands |
 |---|---|
 | **Modes** | `i`, `a`, `I`, `A`, `o`, `O`, `v`, `V`, `:`, `/`, `?`, `<Esc>` |
-| **Motions** | `h/j/k/l`, arrows, `w/b/e`, `0/^/$`, `gg/G`, `f/F/t/T`, `;`/`,`, `{`/`}`, `%`, `<C-d>`/`<C-u>`, `PageUp`/`PageDown` (all with counts) |
+| **Motions** | `h/j/k/l`, arrows, `w/b/e`, `0/^/$`, `gg/G`, `f/F/t/T`, `;`/`,`, `{`/`}`, `%`, `<C-d>`/`<C-u>`, `PageUp`/`PageDown`, `zz`/`zt`/`zb` (all with counts) |
 | **Operators & Objects** | `d`, `c`, `y`, `>`, `<`, `dd/cc/yy/>>/<<`, `D/C/Y/s/S/x/X/r/J`, `p/P`, `iw/aw`, `i"/a"`, `i'/a'`, `` i`/a` ``, `i(/a(`, `i[/a[`, `i{/a{`, `i</a<` |
 | **Undo, Repeat & Registers** | `u`, `<C-r>`, `.`, `"{reg}` |
 | **Marks & Jump List** | `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>` |

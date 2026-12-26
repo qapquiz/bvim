@@ -39,6 +39,7 @@ pub enum Operator {
 priv enum Awaiting {
     None,
     GPrefix,
+    ZPrefix,
     FindChar { forward: bool, till: bool },
     ReplaceChar,
     TextObj { inner: bool },
@@ -51,6 +52,13 @@ priv enum Awaiting {
     LeaderExplore,
     BracketNext,
     BracketPrev,
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum ScrollAlign {
+    Center,
+    Top,
+    Bottom,
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -849,6 +857,11 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
             clear_pending(mut ed)
             return .None
         },
+        .ZPrefix => {
+            ed.awaiting = .None
+            handle_z_prefix(mut ed, key)
+            return .None
+        },
         .MarkSet => {
             ed.awaiting = .None
             if key.code is .Char { ch } && ch >= 97 && ch <= 122 && !key.ctrl && !key.alt {
@@ -934,7 +947,12 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                     // <Space>fw: live grep (find words)
                     return .OpenPicker { kind: 2 }
                 }
-                if ch == 109 {
+                if ch == 'z' {
+        // z prefix (zz center, zt top, zb bottom)
+        ed.awaiting = .ZPrefix
+        return .None
+    }
+    if ch == 109 {
                     // <Space>fm: format active buffer
                     return .FormatBuffer
                 }
@@ -1581,6 +1599,11 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         ed.mode = .VisualLine
         return .None
     }
+    if ch == 'z' {
+        // z prefix (zz center, zt top, zb bottom)
+        ed.awaiting = .ZPrefix
+        return .None
+    }
     if ch == 109 {
         // m{a-z}: set buffer-local mark
         clear_pending(mut ed)
@@ -1761,9 +1784,18 @@ priv fn handle_visual(mut ed: Editor, key: KeyEvent) -> IoRequest {
         }
         return .None
     }
+    if ed.awaiting == .ZPrefix {
+        ed.awaiting = .None
+        handle_z_prefix(mut ed, key)
+        return .None
+    }
     if key.code is .Char { ch } && !key.ctrl && !key.alt {
         if ch == 34 {
             ed.awaiting = .RegName
+            return .None
+        }
+        if ch == 'z' {
+            ed.awaiting = .ZPrefix
             return .None
         }
         if ch == 118 && ed.mode == .Visual {
@@ -2433,6 +2465,49 @@ priv fn active_pane_rows(ed: Editor) -> u64 {
         }
     }
     if ed.viewport_rows > 0 { ed.viewport_rows } else { 1 }
+}
+
+priv fn handle_z_prefix(mut ed: Editor, key: KeyEvent) {
+    if key.code is .Char { ch } && !key.ctrl && !key.alt {
+        if ch == 'z' {
+            scroll_cursor_line(mut ed, .Center)
+        } else if ch == 't' {
+            scroll_cursor_line(mut ed, .Top)
+        } else if ch == 'b' {
+            scroll_cursor_line(mut ed, .Bottom)
+        }
+    }
+    clear_pending(mut ed)
+}
+
+priv fn scroll_cursor_line(mut ed: Editor, align: ScrollAlign) {
+    if ed.pending_count > 0 {
+        let lc = ed.buffers[ed.active_buf].buf.rope.line_count()
+        let target = ed.pending_count - 1
+        let clamped = if target >= lc { lc - 1 } else { target }
+        let b = ed.buffers[ed.active_buf].buf.rope.line_char_to_byte(clamped, ed.desired_col)
+        ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, b)
+    }
+    let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+    let rows = active_pane_rows(ed)
+    let eff_off = if ed.options.scrolloff * 2 >= rows {
+        (rows - 1) / 2
+    } else {
+        ed.options.scrolloff
+    }
+    match align {
+        .Center => {
+            let half = (rows - 1) / 2
+            ed.top_line = if line > half { line - half } else { 0 }
+        },
+        .Top => {
+            ed.top_line = if line > eff_off { line - eff_off } else { 0 }
+        },
+        .Bottom => {
+            let want = line + eff_off + 1
+            ed.top_line = if want > rows { want - rows } else { 0 }
+        },
+    }
 }
 
 priv fn sync_viewport_for_active_pane(mut ed: Editor) {
