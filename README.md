@@ -9,6 +9,7 @@ A fast, batteries-included, Neovim-inspired modal text editor written in **[Bloo
 - **Verified Text Engine (`bvim.text`, `caps: []`):** Two-level chunked B-tree rope over UTF-8 with cached byte, line, char, and UTF-16 summaries, a branching undo/redo tree, and anchored extmarks — property-tested against a string oracle using `std.Tape`.
 - **Vim Modal Core (`bvim.core`, `caps: []`):** Normal, Insert, Visual, Visual-Line, Command, and Search modes; composable counts, motions, operators, text objects, registers, dot-repeat (`.`), jump list (`<C-o>`/`<C-i>`), buffer-local marks (`m{a-z}`/`` `{a-z} ``/`'{a-z}`), regex search (`pkg/regex`), multi-buffer management, and binary split-window layouts.
 - **Built-In Fuzzy Picker (`bvim.picker`):** `.gitignore`-aware file finder (`pkg/walk` + `pkg/fuzzy`), buffer switcher, and live regex grep overlay.
+- **Miller-Column File Explorer (`bvim.explorer`):** `mini.files`-inspired floating 3-column explorer (`[ Parent | Active | Live Preview ]`) with syntax-highlighted file previews, directory drill-down (`h`/`l`), split opening (`v`/`s`), and inline create/rename/delete (`a`/`r`/`d`).
 - **Instant Syntax Highlighting (`bvim.highlight`, `caps: []`):** Zero-allocation line lexer (`pkg/syntax`) covering Blood, Rust, C/C++, Python, TypeScript/JavaScript, JSON, YAML/TOML, SQL, Shell, Diff, Swift, and Kotlin, with built-in Dark (Catppuccin Mocha) and Light (Catppuccin Latte) themes.
 - **Native Git Integration (`bvim.git_gutter`):** Read-only local Git branch detection and live per-line `+`/`~`/`_` gutter diff signs via `pkg/git` + `pkg/diff` — zero shell-outs.
 - **Async LSP Client (`bvim.lsp`):** Stdio Language Server Protocol client on `pkg/jsonrpc` + `std.sys.PipeChild` with automatic `blood lsp` startup (plus Rust, Python, TypeScript, and C/C++ defaults), live diagnostics (`E`/`W` gutter signs + SGR undercurl + active-line messages), floating Hover cards, go-to-definition, and Insert completion popups.
@@ -70,6 +71,7 @@ args = ["lsp"]
 | **Marks & Jump List** | `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>` |
 | **Buffers & Splits** | `:e <file>`, `:enew`, `:bn`, `:bp`, `:b <n>`, `:bd[!]`, `:ls`, `:vsplit [file]`, `:split [file]`, `<C-w>v/s/h/j/k/l/w/q/=` |
 | **Fuzzy Picker** | `<Space>ff` / `<C-p>` / `:Files`, `<Space>fb` / `:Buffers`, `<Space>fw` / `:Grep` |
+| **File Explorer (`mini.files`)** | `<Space>e` / `-` / `:Ex`, `j/k` move, `l`/`Enter` open/drill, `h`/`-` parent, `v`/`s` split, `a` create, `r` rename, `d` delete, `H` hidden, `q`/`<Esc>` close |
 | **LSP** | `K` / `:Hover`, `gd` / `:Def`, `<C-n>` / `<C-Space>` (Insert completion), `]d` / `[d` (next/prev diagnostic) |
 | **Search & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set theme=light\|dark`, `:reload` |
 | **Embedded Terminal** | `:term [cmd]` / `:terminal [cmd]`, `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close), `<Esc>` (focus editor) |
@@ -86,6 +88,7 @@ bvim/
     ├── highlight/           # bvim.highlight (caps: []) — pkg/syntax 13-language highlighting
     ├── config/              # bvim.config (caps: []) — pkg/toml config schema & validator
     ├── picker/              # bvim.picker — pkg/walk + pkg/fuzzy + pkg/regex picker
+    ├── explorer/            # bvim.explorer — mini.files-style Miller-column explorer
     ├── git_gutter/          # bvim.git_gutter — pkg/git + pkg/diff branch & gutter signs
     ├── lsp/                 # bvim.lsp — pkg/jsonrpc + PipeChild stdio LSP client
     └── term_pane/           # bvim.term_pane — pkg/pty + pkg/vt embedded terminal

@@ -42,6 +42,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let read_buf: Vec<u8> = Vec.filled<u8>(4096, 0)
         let running: bool = true
         let picker: Option<bvim.picker.State> = .None
+        let explorer: Option<bvim.explorer.State> = .None
         let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
         let lsp_ui = LspUiState.new()
         let lsp_client: Option<bvim.lsp.Client> = .None
@@ -89,6 +90,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 
             let cur_shape = if picker is .Some(_) {
                 terminal.CursorShape.Bar
+            } else if explorer is .Some(est) {
+                match est.prompt {
+                    .Create => terminal.CursorShape.Bar,
+                    .Rename { .. } => terminal.CursorShape.Bar,
+                    _ => terminal.CursorShape.Block,
+                }
             } else if term_focused && term_pane is .Some(_) {
                 if term_insert { terminal.CursorShape.Bar } else { terminal.CursorShape.Block }
             } else {
@@ -107,6 +114,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             }
             if picker is .Some(pst) {
                 render_picker_overlay(mut scr.grid, pst, palette)
+            }
+            if explorer is .Some(est) {
+                render_explorer_overlay(mut scr.grid, est, palette)
             }
             let bytes = scr.present(rev)
             if !host.show(mut scr, bytes) {
@@ -150,6 +160,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                             }
                             if picker is .Some(_) {
                                 picker = handle_picker_key(mut ed, move picker, ke)
+                            } else if explorer is .Some(_) {
+                                explorer = handle_explorer_key(mut ed, move explorer, ke)
                             } else if term_focused && term_pane is .Some(_) {
                                 term_pane = handle_term_pane_key(
                                     move term_pane,
@@ -196,6 +208,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                         .SetTheme { light } => {
                                             cfg_rt.settings.theme = if light { .Light } else { .Dark }
                                             palette = palette_for_theme(cfg_rt.settings.theme)
+                                        },
+                                        .OpenExplorer => {
+                                            explorer = .Some(open_explorer_for_editor(ed, cwd))
                                         },
                                         .OpenTerminal { cmd } => {
                                             match move term_pane {
@@ -601,6 +616,198 @@ priv fn sync_git_gutters(ed: bvim.core.Editor, mut gutters: Map<u64, bvim.git_gu
             }
         }
         i += 1
+    }
+}
+
+priv fn open_explorer_for_editor(ed: bvim.core.Editor, cwd: str) -> bvim.explorer.State needs { std.sys.Fs } {
+    if ed.buffers[ed.active_buf].path is .Some(p) {
+        let abs = resolve_abs_path(cwd, p)
+        let dir: str = match (try std.path.parent(abs)).ok() {
+            .Some(par) => if par.is_empty() { cwd } else { par },
+            .None => cwd,
+        }
+        let base = path_basename(abs)
+        return bvim.explorer.State.open(dir, .Some(base), false)
+    }
+    bvim.explorer.State.open(cwd, .None, false)
+}
+
+priv fn path_basename(p: str) -> str {
+    let slash: u64 = 0
+    let found: bool = false
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == 47 {
+            slash = i
+            found = true
+        }
+        i += 1
+    }
+    if found && slash + 1 < p.len() {
+        let v: view str = p[(slash + 1)..p.len()]
+        v.to_owned()
+    } else {
+        p.clone()
+    }
+}
+
+priv fn handle_explorer_key(
+    mut ed: bvim.core.Editor,
+    move explorer_opt: Option<bvim.explorer.State>,
+    key: bvim.core.KeyEvent,
+) -> Option<bvim.explorer.State> needs { std.sys.Fs } {
+    let .Some(st) = explorer_opt else {
+        return .None
+    }
+
+    // Handle active inline prompts first (create / rename / delete confirmation).
+    match st.prompt {
+        .ConfirmDelete { .. } => {
+            if key.code == .Enter || (key.code == (.Char { ch: 121 }) && !key.ctrl) || (key.code == (.Char { ch: 89 }) && !key.ctrl) {
+                st.confirm_prompt()
+            } else {
+                st.cancel_prompt()
+            }
+            return .Some(move st)
+        },
+        .Create => {
+            if key.code == .Escape {
+                st.cancel_prompt()
+            } else if key.code == .Enter {
+                st.confirm_prompt()
+            } else if key.code == .Backspace {
+                if !st.prompt_input.is_empty() {
+                    let cut = st.prompt_input.floor_char_boundary(st.prompt_input.len() - 1)
+                    let v: view str = st.prompt_input[0..cut]
+                    st.prompt_input = v.to_owned()
+                }
+            } else if key.code is .Char { ch } && !key.ctrl && !key.alt {
+                st.prompt_input.push(bvim.core.scalar_to_str(ch))
+            }
+            return .Some(move st)
+        },
+        .Rename { .. } => {
+            if key.code == .Escape {
+                st.cancel_prompt()
+            } else if key.code == .Enter {
+                st.confirm_prompt()
+            } else if key.code == .Backspace {
+                if !st.prompt_input.is_empty() {
+                    let cut = st.prompt_input.floor_char_boundary(st.prompt_input.len() - 1)
+                    let v: view str = st.prompt_input[0..cut]
+                    st.prompt_input = v.to_owned()
+                }
+            } else if key.code is .Char { ch } && !key.ctrl && !key.alt {
+                st.prompt_input.push(bvim.core.scalar_to_str(ch))
+            }
+            return .Some(move st)
+        },
+        .None => {},
+    }
+
+    if key.code == .Escape || (key.ctrl && key.code == (.Char { ch: 99 })) {
+        return .None
+    }
+    if key.code == .Down {
+        st.move_down()
+        return .Some(move st)
+    }
+    if key.code == .Up {
+        st.move_up()
+        return .Some(move st)
+    }
+    if key.code == .Left {
+        st.go_out()
+        return .Some(move st)
+    }
+    if key.code == .Right || key.code == .Enter {
+        return apply_explorer_action(mut ed, move st, .Current)
+    }
+    if key.code is .Char { ch } && !key.ctrl && !key.alt {
+        if ch == 113 {
+            // q: close explorer
+            return .None
+        }
+        if ch == 106 {
+            st.move_down()
+            return .Some(move st)
+        }
+        if ch == 107 {
+            st.move_up()
+            return .Some(move st)
+        }
+        if ch == 104 || ch == 45 {
+            // h or -: parent directory
+            st.go_out()
+            return .Some(move st)
+        }
+        if ch == 108 {
+            // l: drill into dir or open file
+            return apply_explorer_action(mut ed, move st, .Current)
+        }
+        if ch == 118 {
+            // v: open in vertical split
+            return apply_explorer_action(mut ed, move st, .VSplit)
+        }
+        if ch == 115 {
+            // s: open in horizontal split
+            return apply_explorer_action(mut ed, move st, .HSplit)
+        }
+        if ch == 103 {
+            st.goto_top()
+            return .Some(move st)
+        }
+        if ch == 71 {
+            st.goto_bottom()
+            return .Some(move st)
+        }
+        if ch == 72 {
+            // H: toggle hidden files
+            st.toggle_hidden()
+            return .Some(move st)
+        }
+        if ch == 97 {
+            // a: create file or dir/
+            st.begin_create()
+            return .Some(move st)
+        }
+        if ch == 114 {
+            // r: rename
+            st.begin_rename()
+            return .Some(move st)
+        }
+        if ch == 100 {
+            // d: delete (with confirm)
+            st.begin_delete()
+            return .Some(move st)
+        }
+        if ch == 82 {
+            // R: refresh
+            st.reload_current(.None)
+            return .Some(move st)
+        }
+    }
+    .Some(move st)
+}
+
+priv fn apply_explorer_action(
+    mut ed: bvim.core.Editor,
+    move st: bvim.explorer.State,
+    mode: bvim.explorer.OpenMode,
+) -> Option<bvim.explorer.State> needs { std.sys.Fs } {
+    let action = st.go_in(mode)
+    match action {
+        .OpenFile { path, mode: om } => {
+            match om {
+                .VSplit => ed.split_active_window(.Vertical),
+                .HSplit => ed.split_active_window(.Horizontal),
+                .Current => {},
+            }
+            open_file_into(mut ed, path)
+            .None
+        },
+        .Close => .None,
+        .Stay => .Some(move st),
     }
 }
 

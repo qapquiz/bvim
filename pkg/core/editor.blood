@@ -79,6 +79,7 @@ pub enum IoRequest {
     ReloadConfig,
     SetTheme { light: bool },
     OpenTerminal { cmd: Option<str> },
+    OpenExplorer,
 }
 
 @derive(Copy)
@@ -827,6 +828,10 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                     ed.awaiting = .LeaderFind
                     return .None
                 }
+                if ch == 101 {
+                    // <Space>e: mini.files-style Miller-column explorer
+                    return .OpenExplorer
+                }
             }
             return .None
         },
@@ -1517,6 +1522,11 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         ed.awaiting = .BracketPrev
         return .None
     }
+    if ch == 45 && ed.pending_op is .None {
+        // -: open mini.files-style explorer in current file's directory
+        clear_pending(mut ed)
+        return .OpenExplorer
+    }
     if ch == 32 && ed.pending_op is .None {
         // <Space> leader prefix
         clear_pending(mut ed)
@@ -1984,6 +1994,9 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "set theme=dark" {
         return .SetTheme { light: false }
+    }
+    if cmd == "Ex" || cmd == "Explorer" || cmd == "FilesTree" {
+        return .OpenExplorer
     }
     if cmd == "term" || cmd == "terminal" {
         return .OpenTerminal { cmd: .None }

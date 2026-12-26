@@ -223,3 +223,27 @@ test "render_vt_pane draws embedded terminal output and mode status bar" {
     assert grid_row_text(g, 4).contains("TERMINAL")
     assert grid_row_text(g, 4).contains("term: /bin/sh")
 }
+
+test "render_explorer_overlay draws Miller columns and live file preview" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("ws/pkg")?
+        std.sys.write_text("ws/pkg/demo.blood", "fn demo() -> u64 { 7 }\n")?
+        std.sys.write_text("ws/README.md", "hi\n")?
+
+        let ed = bvim.core.Editor.from_str("hello", .Some("ws/pkg/demo.blood"))
+        let st = bvim.explorer.State.open("ws/pkg", .Some("demo.blood"), false)
+        let g = terminal.new_grid(80, 14)
+        render_editor(mut g, ed, dark_palette())
+        render_explorer_overlay(mut g, st, dark_palette())
+
+        let dump = std.bytes.Bytes.new()
+        for r in 0u64..14u64 {
+            dump.push_str(grid_row_text(g, r))
+            dump.push_byte(10)
+        }
+        let all = dump.to_str() ?? ""
+        assert all.contains("pkg/")
+        assert all.contains("> demo.blood")
+        assert all.contains("fn demo() -> u64 { 7 }")
+    }
+}

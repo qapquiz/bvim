@@ -679,3 +679,202 @@ priv fn render_vt_pane(
         terminal.set_cursor(mut g, cx, cy, vc.visible)
     }
 }
+
+/// Render a `mini.files`-style floating Miller-column explorer (`[ Parent | Active | Preview ]`).
+pub fn render_explorer_overlay(mut g: terminal.Grid, st: bvim.explorer.State, palette: Palette) {
+    let cols = g.cols
+    let rows = g.rows
+    if cols < 28 || rows < 10 || st.columns.is_empty() {
+        return
+    }
+    let total_w: u64 = if cols > 106 { 100 } else { cols - 4 }
+    let total_h: u64 = if rows > 26 { 22 } else { rows - 4 }
+    let x0: u64 = (cols - total_w) / 2
+    let y0: u64 = (rows - total_h) / 2
+    let body_h: u64 = total_h - 1
+
+    let has_parent = st.columns.len() >= 2 && total_w >= 54
+    let active_idx = st.columns.len() - 1
+
+    let parent_w: u64 = if has_parent { total_w / 4 } else { 0 }
+    let rem_w = total_w - parent_w
+    let active_w: u64 = (rem_w * 45) / 100
+    let preview_w: u64 = rem_w - active_w
+
+    // Clear footer row below columns for prompt / hints
+    let footer_y = y0 + body_h
+    let foot_area = ui.tokens.Area.new(x0.to_u16(), footer_y.to_u16(), total_w.to_u16(), 1)
+    terminal.clear_rect(mut g, foot_area, palette.status_bg)
+
+    if has_parent {
+        let pcol = st.columns[active_idx - 1]
+        draw_explorer_column(mut g, pcol, x0, y0, parent_w, body_h, false, palette)
+    }
+
+    let active_x = x0 + parent_w
+    let acol = st.columns[active_idx]
+    draw_explorer_column(mut g, acol, active_x, y0, active_w, body_h, true, palette)
+
+    let preview_x = active_x + active_w
+    draw_explorer_preview(mut g, st.preview, preview_x, y0, preview_w, body_h, palette)
+
+    // Footer: active inline prompt or status/key hints
+    match st.prompt {
+        .Create => {
+            let prompt = " New (trailing / for dir): ${st.prompt_input}"
+            let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, prompt, palette.status_command)
+            let cx = x0 + prompt.len()
+            let max_cx = x0 + total_w - 1
+            terminal.set_cursor(mut g, if cx < max_cx { cx } else { max_cx }, footer_y, true)
+        },
+        .Rename { .. } => {
+            let prompt = " Rename: ${st.prompt_input}"
+            let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, prompt, palette.status_command)
+            let cx = x0 + prompt.len()
+            let max_cx = x0 + total_w - 1
+            terminal.set_cursor(mut g, if cx < max_cx { cx } else { max_cx }, footer_y, true)
+        },
+        .ConfirmDelete { target_name, .. } => {
+            let prompt = " Delete '$target_name'? [y/N] "
+            let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, prompt, palette.error_msg)
+            terminal.set_cursor(mut g, x0, footer_y, false)
+        },
+        .None => {
+            if !st.status_msg.is_empty() {
+                let st_style = if st.status_is_err { palette.error_msg } else { palette.info_msg }
+                let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, " ${st.status_msg}", st_style)
+            } else {
+                let hints = " h/l:nav  Enter:open  v/s:split  a:new  r:rename  d:del  H:hidden  q:close"
+                let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, hints, palette.status_bg)
+            }
+            terminal.set_cursor(mut g, active_x + 1, y0 + 1, false)
+        },
+    }
+}
+
+priv fn draw_explorer_column(
+    mut g: terminal.Grid,
+    col: bvim.explorer.Column,
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+    is_active: bool,
+    palette: Palette,
+) {
+    if w < 4 || h < 3 {
+        return
+    }
+    let area = ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), w.to_u16(), h.to_u16())
+    terminal.clear_rect(mut g, area, palette.popup_bg)
+    let border_style = if is_active { palette.gutter_active } else { palette.gutter }
+    draw_box_border(mut g, x0, y0, w, h, border_style)
+
+    let title = " ${col.dir} "
+    let _ = terminal.put_str_clipped(mut g, x0 + 1, y0, w - 2, title, border_style)
+
+    let list_h = h - 2
+    let inner_w = w - 2
+    if col.entries.is_empty() {
+        let _ = terminal.put_str_clipped(mut g, x0 + 1, y0 + 1, inner_w, " (empty)", palette.gutter)
+        return
+    }
+    let scroll: u64 = if col.selected >= list_h { col.selected + 1 - list_h } else { 0 }
+    let r: u64 = 0
+    while r < list_h {
+        let idx = scroll + r
+        if idx >= col.entries.len() {
+            break
+        }
+        let e = col.entries[idx]
+        let is_sel = idx == col.selected
+        let row_y = y0 + 1 + r
+        let base_st = if is_sel {
+            palette.selection
+        } else if e.is_dir {
+            palette.syn_function
+        } else {
+            palette.popup_bg
+        }
+        let row_area = ui.tokens.Area.new((x0 + 1).to_u16(), row_y.to_u16(), inner_w.to_u16(), 1)
+        terminal.clear_rect(mut g, row_area, if is_sel { palette.selection } else { palette.popup_bg })
+        let prefix = if is_sel && is_active { "> " } else { "  " }
+        let suffix = if e.is_dir { "/" } else { "" }
+        let label = "$prefix${e.name}$suffix"
+        let _ = terminal.put_str_clipped(mut g, x0 + 1, row_y, inner_w, label, base_st)
+        r += 1
+    }
+}
+
+priv fn draw_explorer_preview(
+    mut g: terminal.Grid,
+    preview: bvim.explorer.Preview,
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+    palette: Palette,
+) {
+    if w < 4 || h < 3 {
+        return
+    }
+    let area = ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), w.to_u16(), h.to_u16())
+    terminal.clear_rect(mut g, area, palette.popup_bg)
+    draw_box_border(mut g, x0, y0, w, h, palette.gutter)
+    let inner_w = w - 2
+    let list_h = h - 2
+
+    match preview {
+        .Empty => {
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, y0, inner_w, " Preview ", palette.gutter)
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, y0 + 1, inner_w, " (empty)", palette.gutter)
+        },
+        .Binary { path } => {
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, y0, inner_w, " $path ", palette.gutter)
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, y0 + 1, inner_w, " [binary file]", palette.gutter)
+        },
+        .Dir { dir, entries } => {
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, y0, inner_w, " $dir/ ", palette.gutter)
+            if entries.is_empty() {
+                let _ = terminal.put_str_clipped(mut g, x0 + 1, y0 + 1, inner_w, " (empty dir)", palette.gutter)
+                return
+            }
+            let r: u64 = 0
+            while r < list_h && r < entries.len() {
+                let e = entries[r]
+                let st = if e.is_dir { palette.syn_function } else { palette.popup_bg }
+                let suffix = if e.is_dir { "/" } else { "" }
+                let _ = terminal.put_str_clipped(mut g, x0 + 1, y0 + 1 + r, inner_w, " ${e.name}$suffix", st)
+                r += 1
+            }
+        },
+        .File { path, lines } => {
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, y0, inner_w, " Preview ", palette.gutter)
+            let lexer = bvim.highlight.lexer_for_path(.Some(path.clone()))
+            let syn_spans: Vec<syntax.Span> = []
+            let r: u64 = 0
+            while r < list_h && r < lines.len() {
+                let ln = lines[r]
+                bvim.highlight.lex_line_into(mut lexer, ln, mut syn_spans)
+                let i: u64 = 0
+                let col_off: u64 = 0
+                while i < ln.len() && col_off < inner_w {
+                    let d = std.text.decode_char(ln, i)
+                    let tone = bvim.highlight.tone_at_byte(syn_spans, i)
+                    let base_st = style_for_syntax_tone(tone, palette)
+                    let st = terminal.style_full(base_st.fg, palette.popup_bg.bg, base_st.attr)
+                    if d.c == 9 {
+                        let _ = terminal.put_str_clipped(mut g, x0 + 1 + col_off, y0 + 1 + r, 1, " ", st)
+                        col_off += 1
+                    } else {
+                        let piece: view str = ln[i..(i + d.len)]
+                        let nx = terminal.put_str_clipped(mut g, x0 + 1 + col_off, y0 + 1 + r, inner_w - col_off, piece.to_owned(), st)
+                        col_off = if nx > x0 + 1 { nx - (x0 + 1) } else { col_off + 1 }
+                    }
+                    i += d.len
+                }
+                r += 1
+            }
+        },
+    }
+}
