@@ -1,15 +1,12 @@
 namespace bvim
 
-test "headless welcome grid renders statusline and tilde rows" {
-    let g = terminal.new_grid(40, 8)
-    let palette = dark_palette()
-    render_welcome_grid(mut g, palette)
-
-    assert grid_row_text(g, 0) == "~"
-    assert grid_row_text(g, 6).starts_with(" NORMAL  [No Name]")
-    assert g.cursor_visible
-    assert g.cursor_col == 0
-    assert g.cursor_row == 0
+priv fn grid_text(g: terminal.Grid) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in 0u64..g.rows {
+        out.push_str(grid_row_text(g, r))
+        out.push_byte(10)
+    }
+    out.to_str() ?? ""
 }
 
 test "headless screen present emits non-empty initial frame and zero bytes when unchanged" {
@@ -18,7 +15,8 @@ test "headless screen present emits non-empty initial frame and zero bytes when 
         depth: terminal.ColorDepth.Truecolor,
     }
     let scr = terminal.Screen.new(look, 40, 8)
-    render_welcome_grid(mut scr.grid, dark_palette())
+    let ed = bvim.core.Editor.new()
+    render_editor(mut scr.grid, ed, dark_palette())
 
     let first_bytes = scr.present(1)
     assert first_bytes > 0
@@ -97,12 +95,7 @@ test "render_picker_overlay draws floating box prompt and ranked results" {
     render_editor(mut g, ed, dark_palette())
     render_picker_overlay(mut g, pst, dark_palette())
 
-    let all_rows = std.bytes.Bytes.new()
-    for r in 0u64..12u64 {
-        all_rows.push_str(grid_row_text(g, r))
-        all_rows.push_byte(10)
-    }
-    let dump = all_rows.to_str() ?? ""
+    let dump = grid_text(g)
     assert dump.contains("Buffers (2)")
     assert dump.contains("> pkg/core/editor.blood")
     assert dump.contains("pkg/text/rope.blood")
@@ -136,7 +129,7 @@ test "render_editor_with_git draws diff signs and branch status" {
     gutters.insert(id, move gg)
 
     let g = terminal.new_grid(50, 6)
-    render_editor_with_git(mut g, ed, gutters, dark_palette())
+    render_editor_full(mut g, ed, gutters, LspUiState.new(), 0, dark_palette())
 
     assert grid_row_text(g, 1).starts_with("~")
     assert grid_row_text(g, 2).starts_with("+")
@@ -174,12 +167,7 @@ test "render_editor_full renders LSP diagnostics undercurl hover card and comple
     assert grid_row_text(g, 8).contains("LSP:blood")
     assert grid_row_text(g, 9).contains("E: unbound name")
 
-    let dump = std.bytes.Bytes.new()
-    for r in 0u64..10u64 {
-        dump.push_str(grid_row_text(g, r))
-        dump.push_byte(10)
-    }
-    let all = dump.to_str() ?? ""
+    let all = grid_text(g)
     assert all.contains("Hover")
     assert all.contains("fn demo() -> u64")
 }
@@ -236,12 +224,7 @@ test "render_explorer_overlay draws Miller columns and live file preview" {
         render_editor(mut g, ed, dark_palette())
         render_explorer_overlay(mut g, st, dark_palette())
 
-        let dump = std.bytes.Bytes.new()
-        for r in 0u64..14u64 {
-            dump.push_str(grid_row_text(g, r))
-            dump.push_byte(10)
-        }
-        let all = dump.to_str() ?? ""
+        let all = grid_text(g)
         assert all.contains("pkg/")
         assert all.contains("> demo.blood")
         assert all.contains("fn demo() -> u64 { 7 }")
@@ -264,12 +247,7 @@ test "apply_plugin_actions mutates buffer and renders titled plugin popup" {
         let g = terminal.new_grid(60, 10)
         let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
         render_editor_full(mut g, ed, gutters, lsp_ui, 0, dark_palette())
-        let dump = std.bytes.Bytes.new()
-        for r in 0u64..10u64 {
-            dump.push_str(grid_row_text(g, r))
-            dump.push_byte(10)
-        }
-        let all = dump.to_str() ?? ""
+        let all = grid_text(g)
         assert all.contains("WordCount")
         assert all.contains("Lines: 2")
     }

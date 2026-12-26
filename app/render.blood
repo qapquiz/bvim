@@ -103,17 +103,6 @@ priv fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palet
     render_editor_full(mut g, ed, empty_gutters, empty_lsp, 0, palette)
 }
 
-/// Test-only helper rendering panes with git gutter but no LSP metadata.
-priv fn render_editor_with_git(
-    mut g: terminal.Grid,
-    ed: bvim.core.Editor,
-    gutters: Map<u64, bvim.git_gutter.Gutter>,
-    palette: Palette,
-) {
-    let empty_lsp = LspUiState.new()
-    render_editor_full(mut g, ed, gutters, empty_lsp, 0, palette)
-}
-
 /// Render all visible split panes with syntax highlighting, git gutter, LSP diagnostics,
 /// hover/completion popups, statuslines, command/message line, and terminal cursor.
 /// `bottom_reserved` leaves rows above the command line for an embedded `:terminal` pane.
@@ -720,36 +709,26 @@ pub fn render_explorer_overlay(mut g: terminal.Grid, st: bvim.explorer.State, pa
     draw_explorer_preview(mut g, st.preview, preview_x, y0, preview_w, body_h, palette)
 
     // Footer: active inline prompt or status/key hints
-    match st.prompt {
-        .Create => {
-            let prompt = " New (trailing / for dir): ${st.prompt_input}"
-            let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, prompt, palette.status_command)
-            let cx = x0 + prompt.len()
-            let max_cx = x0 + total_w - 1
-            terminal.set_cursor(mut g, if cx < max_cx { cx } else { max_cx }, footer_y, true)
-        },
-        .Rename { .. } => {
-            let prompt = " Rename: ${st.prompt_input}"
-            let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, prompt, palette.status_command)
-            let cx = x0 + prompt.len()
-            let max_cx = x0 + total_w - 1
-            terminal.set_cursor(mut g, if cx < max_cx { cx } else { max_cx }, footer_y, true)
-        },
-        .ConfirmDelete { target_name, .. } => {
-            let prompt = " Delete '$target_name'? [y/N] "
-            let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, prompt, palette.error_msg)
-            terminal.set_cursor(mut g, x0, footer_y, false)
-        },
-        .None => {
-            if !st.status_msg.is_empty() {
-                let st_style = if st.status_is_err { palette.error_msg } else { palette.info_msg }
-                let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, " ${st.status_msg}", st_style)
-            } else {
-                let hints = " h/l:nav  Enter:open  v/s:split  a:new  r:rename  d:del  H:hidden  q:close"
-                let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, hints, palette.status_bg)
-            }
-            terminal.set_cursor(mut g, active_x + 1, y0 + 1, false)
-        },
+    if st.prompt is .Create || st.prompt is .Rename { .. } {
+        let prefix = if st.prompt is .Create { " New (trailing / for dir): " } else { " Rename: " }
+        let prompt = "$prefix${st.prompt_input}"
+        let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, prompt, palette.status_command)
+        let cx = x0 + prompt.len()
+        let max_cx = x0 + total_w - 1
+        terminal.set_cursor(mut g, if cx < max_cx { cx } else { max_cx }, footer_y, true)
+    } else if st.prompt is .ConfirmDelete { target_name, .. } {
+        let prompt = " Delete '$target_name'? [y/N] "
+        let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, prompt, palette.error_msg)
+        terminal.set_cursor(mut g, x0, footer_y, false)
+    } else {
+        if !st.status_msg.is_empty() {
+            let st_style = if st.status_is_err { palette.error_msg } else { palette.info_msg }
+            let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, " ${st.status_msg}", st_style)
+        } else {
+            let hints = " h/l:nav  Enter:open  v/s:split  a:new  r:rename  d:del  H:hidden  q:close"
+            let _ = terminal.put_str_clipped(mut g, x0, footer_y, total_w, hints, palette.status_bg)
+        }
+        terminal.set_cursor(mut g, active_x + 1, y0 + 1, false)
     }
 }
 

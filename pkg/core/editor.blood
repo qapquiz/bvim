@@ -1947,16 +1947,7 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     if cmd.starts_with("vsplit ") || cmd.starts_with("vs ") {
         let off: u64 = if cmd.starts_with("vsplit ") { 7 } else { 3 }
         let rest_v: view str = cmd[off..cmd.len()]
-        let p = rest_v.to_owned().trim()
-        ed.split_active_window(.Vertical)
-        if !p.is_empty() {
-            if ed.find_buffer_by_path(p) is .Some(existing) {
-                ed.switch_buffer_idx(existing)
-                return .None
-            }
-            return .Open { path: p }
-        }
-        return .None
+        return open_split_cmd(mut ed, .Vertical, rest_v.to_owned())
     }
     if cmd == "split" || cmd == "sp" {
         ed.split_active_window(.Horizontal)
@@ -1965,16 +1956,7 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     if cmd.starts_with("split ") || cmd.starts_with("sp ") {
         let off: u64 = if cmd.starts_with("split ") { 6 } else { 3 }
         let rest_v: view str = cmd[off..cmd.len()]
-        let p = rest_v.to_owned().trim()
-        ed.split_active_window(.Horizontal)
-        if !p.is_empty() {
-            if ed.find_buffer_by_path(p) is .Some(existing) {
-                ed.switch_buffer_idx(existing)
-                return .None
-            }
-            return .Open { path: p }
-        }
-        return .None
+        return open_split_cmd(mut ed, .Horizontal, rest_v.to_owned())
     }
     if cmd == "q!" || cmd == "quit!" || cmd == "qa!" {
         return .Quit
@@ -2144,6 +2126,19 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     let (pname, pargs) = split_ex_command_name(cmd)
     .PluginCommand { name: pname, args: pargs }
+}
+
+priv fn open_split_cmd(mut ed: Editor, dir: SplitDir, raw_path: str) -> IoRequest {
+    let p = raw_path.trim()
+    ed.split_active_window(dir)
+    if !p.is_empty() {
+        if ed.find_buffer_by_path(p) is .Some(existing) {
+            ed.switch_buffer_idx(existing)
+            return .None
+        }
+        return .Open { path: p }
+    }
+    .None
 }
 
 priv fn split_ex_command_name(cmd: str) -> (str, str) {

@@ -137,59 +137,32 @@ pub fn load_for_file(path: Option<str>, current_text: str, rev: u64) -> Gutter n
         .Some(b) => b,
         .None => .None,
     }
+    let g = Gutter {
+        branch,
+        head_text: .None,
+        signs: Map.new<u64, Sign>(),
+        last_rev: rev,
+    }
     let .Some(file_path) = path else {
-        return Gutter {
-            branch,
-            head_text: .None,
-            signs: Map.new<u64, Sign>(),
-            last_rev: rev,
-        }
+        return g
     }
     let store_opt: Option<git.object.Store> = try git.object.Store.open(repo)
     let .Some(store) = store_opt else {
-        return Gutter {
-            branch,
-            head_text: .None,
-            signs: Map.new<u64, Sign>(),
-            last_rev: rev,
-        }
+        return g
     }
     let rel = repo_relative_path(repo.root, file_path)
-    let spec = "HEAD:$rel"
-    let oid_opt: Option<git.Oid> = try git.rev.rev_parse(repo, mut store, spec)
+    let oid_opt: Option<git.Oid> = try git.rev.rev_parse(repo, mut store, "HEAD:$rel")
     let .Some(oid) = oid_opt else {
-        return Gutter {
-            branch,
-            head_text: .None,
-            signs: Map.new<u64, Sign>(),
-            last_rev: rev,
-        }
+        return g
     }
     let blob_opt: Option<Vec<u8>> = try store.read_blob(oid)
     let .Some(blob) = blob_opt else {
-        return Gutter {
-            branch,
-            head_text: .None,
-            signs: Map.new<u64, Sign>(),
-            last_rev: rev,
-        }
+        return g
     }
     let text_opt: Option<str> = try std.text.from_utf8(blob)
-    match text_opt {
-        .Some(head_str) => {
-            let signs = compute_signs(head_str, current_text)
-            Gutter {
-                branch,
-                head_text: .Some(head_str),
-                signs,
-                last_rev: rev,
-            }
-        },
-        .None => Gutter {
-            branch,
-            head_text: .None,
-            signs: Map.new<u64, Sign>(),
-            last_rev: rev,
-        },
+    if text_opt is .Some(head_str) {
+        g.signs = compute_signs(head_str, current_text)
+        g.head_text = .Some(head_str)
     }
+    g
 }

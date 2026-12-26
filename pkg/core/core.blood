@@ -1,5 +1,0 @@
-namespace bvim.core
-
-pub fn version() -> str {
-    bvim.text.version()
-}

@@ -154,6 +154,17 @@ priv fn expect_str(field: str, val: toml.Value) -> str fails { Error } {
     }
 }
 
+priv fn expect_str_array(field: str, val: toml.Value) -> Vec<str> fails { Error } {
+    let toml.Value.Array { items } = val else {
+        fail Error { message: "$field must be an array of strings" }
+    }
+    let out: Vec<str> = []
+    for item in items {
+        out.push(expect_str("$field[]", item)?)
+    }
+    out
+}
+
 priv fn parse_editor_section(mut settings: Settings, val: toml.Value) fails { Error } {
     let toml.Value.Table { entries } = val else {
         fail Error { message: "[editor] must be a table" }
@@ -203,12 +214,7 @@ priv fn parse_lsp_section(mut settings: Settings, val: toml.Value) fails { Error
             if f.key == "command" {
                 command = expect_str("lsp.$lang.command", f.value)?
             } else if f.key == "args" {
-                let toml.Value.Array { items } = f.value else {
-                    fail Error { message: "lsp.$lang.args must be an array of strings" }
-                }
-                for item in items {
-                    args.push(expect_str("lsp.$lang.args[]", item)?)
-                }
+                args = expect_str_array("lsp.$lang.args", f.value)?
             } else {
                 fail Error { message: "unknown key lsp.$lang.${f.key}" }
             }
@@ -266,12 +272,7 @@ priv fn parse_plugins_section(mut settings: Settings, val: toml.Value) fails { E
             } else if f.key == "command" {
                 command = expect_str("plugins[$idx].command", f.value)?
             } else if f.key == "args" {
-                let toml.Value.Array { items: arg_items } = f.value else {
-                    fail Error { message: "plugins[$idx].args must be an array of strings" }
-                }
-                for arg_item in arg_items {
-                    args.push(expect_str("plugins[$idx].args[]", arg_item)?)
-                }
+                args = expect_str_array("plugins[$idx].args", f.value)?
             } else if f.key == "enabled" {
                 enabled = expect_bool("plugins[$idx].enabled", f.value)?
             } else {
@@ -314,12 +315,7 @@ priv fn parse_format_section(mut settings: Settings, val: toml.Value) fails { Er
                 if f.key == "command" {
                     command = expect_str("format.$lang.command", f.value)?
                 } else if f.key == "args" {
-                    let toml.Value.Array { items } = f.value else {
-                        fail Error { message: "format.$lang.args must be an array of strings" }
-                    }
-                    for item in items {
-                        args.push(expect_str("format.$lang.args[]", item)?)
-                    }
+                    args = expect_str_array("format.$lang.args", f.value)?
                 } else if f.key == "enabled" {
                     enabled = expect_bool("format.$lang.enabled", f.value)?
                 } else {

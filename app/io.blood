@@ -57,52 +57,34 @@ pub fn open_file_into(mut ed: bvim.core.Editor, path: str) needs { std.sys.Fs } 
     }
 }
 
+priv fn write_buffer_to_path(mut ed: bvim.core.Editor, path: str) -> bool needs { std.sys.Fs } {
+    let content = ed.text()
+    match try std.sys.write_text(path, content) {
+        .Ok(_) => {
+            ed.notify_written(path, content.len())
+            true
+        },
+        .Err(_) => {
+            ed.set_message("Error writing \"$path\"", true)
+            false
+        },
+    }
+}
+
 /// Execute an `IoRequest` emitted by `bvim.core.Editor`. Returns `true` when the editor should exit.
 pub fn execute_io_request(mut ed: bvim.core.Editor, req: bvim.core.IoRequest) -> bool needs { std.sys.Fs } {
     match req {
-        .None => false,
         .Quit => true,
         .Open { path } => {
             open_file_into(mut ed, path)
             false
         },
-        .Write { path, quit_after } => {
-            let content = ed.text()
-            let write_res = try std.sys.write_text(path, content)
-            match write_res {
-                .Ok(_) => {
-                    ed.notify_written(path, content.len())
-                    quit_after
-                },
-                .Err(_) => {
-                    ed.set_message("Error writing \"$path\"", true)
-                    false
-                },
-            }
-        },
-        .OpenPicker { .. } => false,
-        .LspHover => false,
-        .LspDefinition => false,
-        .LspCompletion => false,
-        .LspNextDiag => false,
-        .LspPrevDiag => false,
-        .ReloadConfig => false,
-        .SetTheme { .. } => false,
-        .OpenTerminal { .. } => false,
-        .OpenExplorer { .. } => false,
-        .PluginCommand { .. } => false,
-        .ListPlugins => false,
-        .FormatBuffer => false,
-        .ToggleFormatOnSave => false,
+        .Write { path, quit_after } => write_buffer_to_path(mut ed, path) && quit_after,
         .WriteNoFormat { path } => {
-            let content = ed.text()
-            let write_res = try std.sys.write_text(path, content)
-            match write_res {
-                .Ok(_) => ed.notify_written(path, content.len()),
-                .Err(_) => ed.set_message("Error writing \"$path\"", true),
-            }
+            let _ = write_buffer_to_path(mut ed, path)
             false
         },
+        _ => false,
     }
 }
 

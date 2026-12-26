@@ -5,43 +5,10 @@ pub fn language_for_path(path: Option<str>) -> str {
     let .Some(p) = path else {
         return ""
     }
-    if p.is_empty() {
-        return ""
+    if (try std.path.extension(p)).ok() is .Some(ext) {
+        return if ext == "lock" { "toml" } else { ext }
     }
-    // Extract basename after last '/'
-    let slash_pos: u64 = 0
-    let has_slash: bool = false
-    let i: u64 = 0
-    while i < p.len() {
-        if p.byte(i) == 47 {
-            slash_pos = i
-            has_slash = true
-        }
-        i += 1
-    }
-    let base_start: u64 = if has_slash { slash_pos + 1 } else { 0 }
-    let base_v: view str = p[base_start..p.len()]
-    let base = base_v.to_owned()
-
-    // Find last '.' inside basename
-    let dot_pos: u64 = 0
-    let has_dot: bool = false
-    let j: u64 = 0
-    while j < base.len() {
-        if base.byte(j) == 46 {
-            dot_pos = j
-            has_dot = true
-        }
-        j += 1
-    }
-    if has_dot && dot_pos + 1 < base.len() {
-        let ext_v: view str = base[(dot_pos + 1)..base.len()]
-        let ext = ext_v.to_owned()
-        if ext == "lock" {
-            return "toml"
-        }
-        return ext
-    }
+    let base = (try std.path.file_name(p)).ok() ?? ""
     if base == "Makefile" || base == "Dockerfile" {
         return "sh"
     }
@@ -50,8 +17,7 @@ pub fn language_for_path(path: Option<str>) -> str {
 
 /// Create a `syntax.Lexer` configured for `path`.
 pub fn lexer_for_path(path: Option<str>) -> syntax.Lexer {
-    let lang = language_for_path(path)
-    syntax.start(lang)
+    syntax.start(language_for_path(path))
 }
 
 /// Look up the `syntax.Tone` covering byte offset `byte_col` in sorted `spans`.

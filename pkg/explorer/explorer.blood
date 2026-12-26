@@ -90,35 +90,10 @@ pub fn list_directory(dir: str, show_hidden: bool) -> Vec<Entry> needs { std.sys
             files.push(move entry)
         }
     }
-    dirs.sort_by { a, b => cmp_str(a.name, b.name) }
-    files.sort_by { a, b => cmp_str(a.name, b.name) }
+    dirs.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    files.sort_by { a, b => std.text.cmp(a.name, b.name) }
     dirs.append_move(move files)
     dirs
-}
-
-priv fn cmp_str(a: str, b: str) -> Ordering {
-    let na = a.len()
-    let nb = b.len()
-    let lim = if na < nb { na } else { nb }
-    let i: u64 = 0
-    while i < lim {
-        let ba = a.byte(i)
-        let bb = b.byte(i)
-        if ba < bb {
-            return .Less
-        }
-        if ba > bb {
-            return .Greater
-        }
-        i += 1
-    }
-    if na < nb {
-        .Less
-    } else if na > nb {
-        .Greater
-    } else {
-        .Equal
-    }
 }
 
 priv fn build_column(dir: str, show_hidden: bool, select_name: Option<str>) -> Column needs { std.sys.Fs } {
@@ -140,22 +115,7 @@ priv fn build_column(dir: str, show_hidden: bool, select_name: Option<str>) -> C
 
 priv fn basename_of(path: str) -> str {
     let norm = std.path.normalize(path)
-    let slash: u64 = 0
-    let has_slash: bool = false
-    let i: u64 = 0
-    while i < norm.len() {
-        if norm.byte(i) == 47 {
-            slash = i
-            has_slash = true
-        }
-        i += 1
-    }
-    if has_slash && slash + 1 < norm.len() {
-        let v: view str = norm[(slash + 1)..norm.len()]
-        v.to_owned()
-    } else {
-        norm
-    }
+    (try std.path.file_name(norm)).ok() ?? norm
 }
 
 priv fn parent_dir_of(dir: str) -> Option<str> {
@@ -515,13 +475,9 @@ pub fn State.confirm_prompt(mut st: State) needs { std.sys.Fs } {
 }
 
 priv fn first_segment(rel: str) -> str {
-    let i: u64 = 0
-    while i < rel.len() {
-        if rel.byte(i) == 47 {
-            let v: view str = rel[0..i]
-            return v.to_owned()
-        }
-        i += 1
+    if (try rel.find("/")).ok() is .Some(i) {
+        let v: view str = rel[0..i]
+        return v.to_owned()
     }
     rel.clone()
 }

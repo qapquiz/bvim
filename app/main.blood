@@ -197,7 +197,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                     let req = ed.handle_key(step_key)
                                     match req {
                                         .OpenPicker { kind: pk } => {
-                                            picker = .Some(open_picker_by_kind(ed, pk))
+                                            let st = if pk == 1 {
+                                                bvim.picker.State.open_buffers(buffer_picker_items(ed))
+                                            } else if pk == 2 {
+                                                bvim.picker.State.open_grep(".")
+                                            } else {
+                                                bvim.picker.State.open_files(".")
+                                            }
+                                            picker = .Some(move st)
                                         },
                                         .LspHover => {
                                             lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 0)
@@ -692,30 +699,11 @@ priv fn open_explorer_for_editor(ed: bvim.core.Editor, cwd: str, from_file: bool
                 .Some(par) => if par.is_empty() { cwd } else { par },
                 .None => cwd,
             }
-            let base = path_basename(abs)
+            let base = (try std.path.file_name(abs)).ok() ?? abs
             return bvim.explorer.State.open(dir, .Some(base), false)
         }
     }
     bvim.explorer.State.open(cwd, .None, false)
-}
-
-priv fn path_basename(p: str) -> str {
-    let slash: u64 = 0
-    let found: bool = false
-    let i: u64 = 0
-    while i < p.len() {
-        if p.byte(i) == 47 {
-            slash = i
-            found = true
-        }
-        i += 1
-    }
-    if found && slash + 1 < p.len() {
-        let v: view str = p[(slash + 1)..p.len()]
-        v.to_owned()
-    } else {
-        p.clone()
-    }
 }
 
 priv fn handle_explorer_key(
@@ -728,48 +716,29 @@ priv fn handle_explorer_key(
     }
 
     // Handle active inline prompts first (create / rename / delete confirmation).
-    match st.prompt {
-        .ConfirmDelete { .. } => {
-            if key.code == .Enter || (key.code == (.Char { ch: 121 }) && !key.ctrl) || (key.code == (.Char { ch: 89 }) && !key.ctrl) {
-                st.confirm_prompt()
-            } else {
-                st.cancel_prompt()
+    if st.prompt is .ConfirmDelete { .. } {
+        if key.code == .Enter || (key.code == (.Char { ch: 121 }) && !key.ctrl) || (key.code == (.Char { ch: 89 }) && !key.ctrl) {
+            st.confirm_prompt()
+        } else {
+            st.cancel_prompt()
+        }
+        return .Some(move st)
+    }
+    if st.prompt is .Create || st.prompt is .Rename { .. } {
+        if key.code == .Escape {
+            st.cancel_prompt()
+        } else if key.code == .Enter {
+            st.confirm_prompt()
+        } else if key.code == .Backspace {
+            if !st.prompt_input.is_empty() {
+                let cut = st.prompt_input.floor_char_boundary(st.prompt_input.len() - 1)
+                let v: view str = st.prompt_input[0..cut]
+                st.prompt_input = v.to_owned()
             }
-            return .Some(move st)
-        },
-        .Create => {
-            if key.code == .Escape {
-                st.cancel_prompt()
-            } else if key.code == .Enter {
-                st.confirm_prompt()
-            } else if key.code == .Backspace {
-                if !st.prompt_input.is_empty() {
-                    let cut = st.prompt_input.floor_char_boundary(st.prompt_input.len() - 1)
-                    let v: view str = st.prompt_input[0..cut]
-                    st.prompt_input = v.to_owned()
-                }
-            } else if key.code is .Char { ch } && !key.ctrl && !key.alt {
-                st.prompt_input.push(bvim.core.scalar_to_str(ch))
-            }
-            return .Some(move st)
-        },
-        .Rename { .. } => {
-            if key.code == .Escape {
-                st.cancel_prompt()
-            } else if key.code == .Enter {
-                st.confirm_prompt()
-            } else if key.code == .Backspace {
-                if !st.prompt_input.is_empty() {
-                    let cut = st.prompt_input.floor_char_boundary(st.prompt_input.len() - 1)
-                    let v: view str = st.prompt_input[0..cut]
-                    st.prompt_input = v.to_owned()
-                }
-            } else if key.code is .Char { ch } && !key.ctrl && !key.alt {
-                st.prompt_input.push(bvim.core.scalar_to_str(ch))
-            }
-            return .Some(move st)
-        },
-        .None => {},
+        } else if key.code is .Char { ch } && !key.ctrl && !key.alt {
+            st.prompt_input.push(bvim.core.scalar_to_str(ch))
+        }
+        return .Some(move st)
     }
 
     if key.code == .Escape || (key.ctrl && key.code == (.Char { ch: 99 })) {
@@ -875,16 +844,6 @@ priv fn apply_explorer_action(
         },
         .Close => .None,
         .Stay => .Some(move st),
-    }
-}
-
-priv fn open_picker_by_kind(ed: bvim.core.Editor, kind: u8) -> bvim.picker.State needs { std.sys.Fs } {
-    if kind == 1 {
-        bvim.picker.State.open_buffers(buffer_picker_items(ed))
-    } else if kind == 2 {
-        bvim.picker.State.open_grep(".")
-    } else {
-        bvim.picker.State.open_files(".")
     }
 }
 
