@@ -249,13 +249,36 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                             }
                                         },
                                         .Write { path, quit_after } => {
+                                            let fmt_err: Option<str> = if cfg_rt.settings.format.format_on_save {
+                                                format_active_buffer(mut ed, cfg_rt.settings.format, cwd, true)
+                                            } else {
+                                                .None
+                                            }
                                             let should_quit = execute_io_request(mut ed, .Write { path: path.clone(), quit_after })
+                                            if !should_quit {
+                                                if fmt_err is .Some(emsg) {
+                                                    ed.set_message(emsg, true)
+                                                }
+                                            }
                                             lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
                                             plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed))
                                             if should_quit {
                                                 running = false
                                                 break
                                             }
+                                        },
+                                        .WriteNoFormat { path } => {
+                                            let _ = execute_io_request(mut ed, .WriteNoFormat { path: path.clone() })
+                                            lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
+                                            plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed))
+                                        },
+                                        .FormatBuffer => {
+                                            let _ = format_active_buffer(mut ed, cfg_rt.settings.format, cwd, false)
+                                        },
+                                        .ToggleFormatOnSave => {
+                                            cfg_rt.settings.format.format_on_save = !cfg_rt.settings.format.format_on_save
+                                            let state = if cfg_rt.settings.format.format_on_save { "ON" } else { "OFF" }
+                                            ed.set_message("Format on save: $state", false)
                                         },
                                         .Open { path } => {
                                             open_file_into(mut ed, path)
@@ -990,5 +1013,52 @@ priv fn apply_plugin_actions(
                 open_file_into(mut ed, path)
             },
         }
+    }
+}
+
+priv fn format_active_buffer(
+    mut ed: bvim.core.Editor,
+    settings: bvim.config.FormatSettings,
+    cwd: str,
+    on_save: bool,
+) -> Option<str> needs { std.sys.Process } {
+    let lang = bvim.highlight.language_for_path(ed.buffers[ed.active_buf].path)
+    let abs_path: Option<str> = match ed.buffers[ed.active_buf].path {
+        .Some(p) => .Some(resolve_abs_path(cwd, p)),
+        .None => .None,
+    }
+    let outcome = bvim.format.format_buffer(settings, lang, abs_path, cwd, ed.text())
+    match outcome {
+        .Formatted { text, formatter } => {
+            ed.replace_all_text(text)
+            if !on_save {
+                ed.set_message("Formatted ($formatter)", false)
+            }
+            .None
+        },
+        .Unchanged { formatter } => {
+            if !on_save {
+                ed.set_message("Already formatted ($formatter)", false)
+            }
+            .None
+        },
+        .NoFormatter => {
+            if !on_save {
+                let label = if lang.is_empty() { "this buffer" } else { ".$lang" }
+                ed.set_message("No formatter configured for $label", true)
+            }
+            .None
+        },
+        .NotInstalled { command } => {
+            if !on_save {
+                ed.set_message("Formatter '$command' not found in PATH", true)
+            }
+            .None
+        },
+        .Failed { formatter, detail } => {
+            let msg = "Format failed ($formatter): $detail"
+            ed.set_message(msg, true)
+            .Some(msg)
+        },
     }
 }

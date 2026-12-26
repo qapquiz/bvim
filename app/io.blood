@@ -92,6 +92,17 @@ pub fn execute_io_request(mut ed: bvim.core.Editor, req: bvim.core.IoRequest) ->
         .OpenExplorer { .. } => false,
         .PluginCommand { .. } => false,
         .ListPlugins => false,
+        .FormatBuffer => false,
+        .ToggleFormatOnSave => false,
+        .WriteNoFormat { path } => {
+            let content = ed.text()
+            let write_res = try std.sys.write_text(path, content)
+            match write_res {
+                .Ok(_) => ed.notify_written(path, content.len()),
+                .Err(_) => ed.set_message("Error writing \"$path\"", true),
+            }
+            false
+        },
     }
 }
 

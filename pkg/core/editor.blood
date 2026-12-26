@@ -83,6 +83,9 @@ pub enum IoRequest {
     OpenExplorer { from_file: bool },
     PluginCommand { name: str, args: str },
     ListPlugins,
+    FormatBuffer,
+    ToggleFormatOnSave,
+    WriteNoFormat { path: str },
 }
 
 @derive(Copy)
@@ -512,12 +515,17 @@ pub fn Editor.insert_text_at_cursor(mut ed: Editor, text: str) {
     sync_active_window(mut ed)
 }
 
-/// Replace the entire active buffer with `text` as a single undoable edit.
+/// Replace the entire active buffer with `text` as a single undoable edit,
+/// preserving cursor `(line, utf16_col)` best-effort across the replacement.
 pub fn Editor.replace_all_text(mut ed: Editor, text: str) {
     let before = ed.cursor
+    let pos = ed.cursor_position()
     let total = ed.buffers[ed.active_buf].buf.rope.byte_len()
     let _ = ed.buffers[ed.active_buf].buf.replace_range(0, total, text, before, 0)
-    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, before)
+    let lc = ed.buffers[ed.active_buf].buf.rope.line_count()
+    let target_line = if pos.line < lc { pos.line } else if lc > 0 { lc - 1 } else { 0 }
+    let restored = ed.buffers[ed.active_buf].buf.rope.line_utf16_to_byte(target_line, pos.utf16_col)
+    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, restored)
     ed.buffers[ed.active_buf].buf.commit_group(ed.cursor)
     update_desired_col(mut ed)
     refresh_search_marks(mut ed)
@@ -919,6 +927,10 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                 if ch == 119 {
                     // <Space>fw: live grep (find words)
                     return .OpenPicker { kind: 2 }
+                }
+                if ch == 109 {
+                    // <Space>fm: format active buffer
+                    return .FormatBuffer
                 }
             }
             return .None
@@ -1983,6 +1995,15 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
             },
         }
     }
+    if cmd == "w!" || cmd == "write!" {
+        match ed.buffers[ed.active_buf].path {
+            .Some(p) => return .WriteNoFormat { path: p.clone() },
+            .None => {
+                ed.set_message("No file name", true)
+                return .None
+            },
+        }
+    }
     if cmd.starts_with("w ") {
         let rest_v: view str = cmd[2..cmd.len()]
         let p = rest_v.to_owned().trim()
@@ -2114,6 +2135,12 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "Plugins" || cmd == "plugins" {
         return .ListPlugins
+    }
+    if cmd == "Format" || cmd == "format" || cmd == "fmt" {
+        return .FormatBuffer
+    }
+    if cmd == "FormatToggle" {
+        return .ToggleFormatOnSave
     }
     let (pname, pargs) = split_ex_command_name(cmd)
     .PluginCommand { name: pname, args: pargs }

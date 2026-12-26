@@ -212,6 +212,11 @@ test "LSP keybindings emit hover definition completion and diagnostic requests" 
     assert ed.feed_keys("-") == .OpenExplorer { from_file: true }
     assert ed.feed_keys(":Ex<CR>") == .OpenExplorer { from_file: true }
     assert ed.feed_keys(":Plugins<CR>") == .ListPlugins
+    assert ed.feed_keys(" fm") == .FormatBuffer
+    assert ed.feed_keys(":Format<CR>") == .FormatBuffer
+    assert ed.feed_keys(":fmt<CR>") == .FormatBuffer
+    assert ed.feed_keys(":FormatToggle<CR>") == .ToggleFormatOnSave
+    assert ed.feed_keys(":w!<CR>") == .WriteNoFormat { path: "demo.blood" }
     assert ed.feed_keys(":WordCount<CR>") == .PluginCommand { name: "WordCount", args: "" }
     assert ed.feed_keys(":SortLines reverse<CR>") == .PluginCommand { name: "SortLines", args: "reverse" }
 

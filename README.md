@@ -15,6 +15,7 @@ A fast, batteries-included, Neovim-inspired modal text editor written in **[Bloo
 - **Async LSP Client (`bvim.lsp`):** Stdio Language Server Protocol client on `pkg/jsonrpc` + `std.sys.PipeChild` with automatic `blood lsp` startup (plus Rust, Python, TypeScript, and C/C++ defaults), live diagnostics (`E`/`W` gutter signs + SGR undercurl + active-line messages), floating Hover cards, go-to-definition, and Insert completion popups.
 - **Declarative TOML Config (`bvim.config`, `caps: []`):** Schema-validated `config.toml` (`pkg/toml`) with live hot-reload and safe fallback to the last valid configuration on syntax/validation errors.
 - **Embedded `:terminal` (`bvim.term_pane`):** Interactive bottom split terminal powered by `pkg/pty` and pure-Blood `pkg/vt` VT500/xterm emulation with Terminal-Insert and Terminal-Normal modes.
+- **Code Formatter (`bvim.format`):** `conform.nvim`-style external stdin/stdout formatter runner (`<Space>fm`, `:Format`, `:fmt`, `:FormatToggle`) with per-filetype `[format.<lang>]` config, built-in presets (`rustfmt`, `ruff`, `prettier`, `gofmt`, `clang-format`, `shfmt`, `taplo`), zero-dependency built-in JSON pretty-printer, optional `format_on_save`, and atomic undoable edits.
 - **Blood Plugin System (`bvim.plugin`):** Write native Blood plugins compiled with `blood build` and running out-of-process over `Content-Length`-framed JSON-RPC 2.0 stdio — crash-isolated, non-blocking, and declared via `[[plugins]]` in `config.toml`. Includes an example plugin under `plugins/wordcount/` (`:WordCount`, `:SortLines`).
 
 ## Quick Start
@@ -63,6 +64,18 @@ args = ["lsp"]
 [[plugins]]
 name = "wordcount"
 command = "./plugins/wordcount/wordcount"
+
+[format]
+format_on_save = false
+timeout_ms = 2000
+
+[format.rs]
+command = "rustfmt"
+args = ["--edition", "2021"]
+
+[format.py]
+command = "ruff"
+args = ["format", "--stdin-filename", "$FILENAME", "-"]
 ```
 
 ## Plugins
@@ -221,6 +234,7 @@ See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete 
 | **Fuzzy Picker** | `<Space>ff` / `<C-p>` / `:Files`, `<Space>fb` / `:Buffers`, `<Space>fw` / `:Grep` |
 | **File Explorer (`mini.files`)** | `<Space>ee` (from cwd), `<Space>ef` / `-` / `:Ex` (from current file), `j/k` move, `l`/`Enter` open/drill, `h`/`-` parent, `v`/`s` split, `a` create, `r` rename, `d` delete, `H` hidden, `q`/`<Esc>` close |
 | **LSP** | `K` / `:Hover`, `gd` / `:Def`, `<C-n>` / `<C-Space>` (Insert completion), `]d` / `[d` (next/prev diagnostic) |
+| **Formatter** | `<Space>fm` / `:Format` / `:fmt` (format active buffer), `:FormatToggle` (toggle format-on-save), `:w!` (save without formatting) |
 | **Search & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set theme=light\|dark`, `:reload` |
 | **Embedded Terminal** | `:term [cmd]` / `:terminal [cmd]`, `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close), `<Esc>` (focus editor) |
 | **Plugins** | `:Plugins` (list loaded plugins & commands), plus any plugin-registered `:Command [args]` (e.g. `:WordCount`, `:SortLines`) |
@@ -241,6 +255,7 @@ bvim/
     ├── git_gutter/          # bvim.git_gutter — pkg/git + pkg/diff branch & gutter signs
     ├── lsp/                 # bvim.lsp — pkg/jsonrpc + PipeChild stdio LSP client
     ├── term_pane/           # bvim.term_pane — pkg/pty + pkg/vt embedded terminal
+    ├── format/              # bvim.format — external stdin/stdout formatter runner & presets
     └── plugin/              # bvim.plugin — JSON-RPC 2.0 plugin protocol, SDK & host manager
 ├── plugins/
 │   └── wordcount/           # Example Blood plugin (:WordCount, :SortLines)
