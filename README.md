@@ -78,6 +78,56 @@ command = "ruff"
 args = ["format", "--stdin-filename", "$FILENAME", "-"]
 ```
 
+## Formatting
+
+`bvim` includes a built-in, `conform.nvim`-style formatter runner (`bvim.format`) that pipes the active buffer to an external CLI formatter over stdin/stdout (or uses the built-in JSON pretty-printer) and applies the result as a single undoable edit while preserving cursor position.
+
+### Commands & Keybindings
+
+- `<Space>fm` / `:Format` / `:fmt` — format the active buffer on demand.
+- `:FormatToggle` — toggle `format_on_save` on or off for the current session.
+- `:w!` — save the active buffer without running `format_on_save`.
+- `u` — undo an entire formatting pass in one step (no undo entry is recorded if the buffer was already formatted).
+
+### Built-In Language Presets
+
+Out of the box, `bvim` automatically matches common file extensions to standard CLI formatters on your `$PATH`:
+
+| Extension(s) | Formatter | Default Arguments |
+|---|---|---|
+| `rs` | `rustfmt` | `[]` |
+| `py` | `ruff` | `["format", "--stdin-filename", "$FILENAME", "-"]` |
+| `js`, `jsx`, `ts`, `tsx`, `css`, `html`, `md`, `yaml`, `yml` | `prettier` | `["--stdin-filepath", "$FILENAME"]` |
+| `go` | `gofmt` | `[]` |
+| `c`, `h`, `cc`, `cpp`, `hpp` | `clang-format` | `["--assume-filename=$FILENAME"]` |
+| `sh`, `bash` | `shfmt` | `[]` |
+| `toml` | `taplo` | `["fmt", "-"]` |
+| `json` | *(built-in)* | Pure-Blood `std.json.format_pretty` (zero external dependencies) |
+
+### Customizing & Disabling Formatters
+
+Configure global formatting behavior under `[format]` and override or add any file extension under `[format.<ext>]` in `config.toml`:
+
+```toml
+[format]
+format_on_save = true   # format automatically before :w / :wq (default: false)
+timeout_ms = 2000       # kill runaway formatters after 100..=30000 ms (default: 2000)
+
+[format.ts]
+command = "biome"
+args = ["format", "--stdin-file-path", "$FILENAME"]
+
+[format.json]
+enabled = false         # disable a built-in preset for a specific filetype
+```
+
+Supported placeholders inside `args`:
+- `$FILENAME` — active buffer's absolute file path (or `untitled.<ext>` if unnamed)
+- `$DIRNAME` — parent directory of the active file (or `cwd`)
+- `$CWD` — editor working directory
+
+If a formatter is missing, times out, or exits non-zero (e.g. due to a syntax error), the buffer is left untouched, the first line of `stderr` is shown in the status bar, and `:w` still saves your file cleanly so work is never lost.
+
 ## Plugins
 
 `bvim` runs plugins **out-of-process** over `Content-Length`-framed JSON-RPC 2.0 on stdin/stdout (just like LSP). Plugins are compiled native Blood binaries using the `bvim.plugin` SDK — so they are fast, crash-isolated, non-blocking, and can be unit-tested headlessly with `blood test`.
