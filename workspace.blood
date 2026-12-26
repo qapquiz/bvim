@@ -10,5 +10,6 @@ Workspace {
         "pkg/lsp"
         "pkg/config"
         "pkg/term_pane"
+        "pkg/explorer"
     ]
 }

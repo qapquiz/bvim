@@ -1,0 +1,51 @@
+namespace bvim.explorer
+
+test "MemFs Miller-column navigation preview hidden toggle and file ops" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("proj/src")?
+        std.sys.write_text("proj/README.md", "# Hello\nworld\n")?
+        std.sys.write_text("proj/.hidden", "secret\n")?
+        std.sys.write_text("proj/src/main.blood", "fn main() {}\n")?
+
+        // Open on proj/src with main.blood focused -> 2 columns (proj | proj/src) + file preview
+        let st = State.open("proj/src", .Some("main.blood"), false)
+        assert st.columns.len() == 2
+        assert st.active_dir() == "proj/src"
+        assert st.selected_entry() is .Some(e0) && e0.name == "main.blood"
+        assert st.preview is .File { lines, .. } && !lines.is_empty() && lines[0] == "fn main() {}"
+
+        // Go out (`h`) to proj -> dirs first ("src"), then "README.md" (.hidden hidden by default)
+        st.go_out()
+        assert st.active_dir() == "proj"
+        assert st.columns[st.columns.len() - 1].entries.len() == 2
+        assert st.selected_entry() is .Some(e1) && e1.name == "src" && e1.is_dir
+        assert st.preview is .Dir { entries, .. } && entries.len() == 1
+
+        // Toggle hidden (`H`) reveals .hidden
+        st.toggle_hidden()
+        assert st.columns[st.columns.len() - 1].entries.len() == 3
+
+        // Move down to README.md and open (`l`)
+        st.toggle_hidden()
+        st.move_down()
+        assert st.selected_entry() is .Some(e2) && e2.name == "README.md"
+        assert st.go_in(.Current) == .OpenFile { path: "proj/README.md", mode: .Current }
+
+        // Create file (`a`), rename (`r`), and delete (`d`)
+        st.begin_create()
+        st.prompt_input = "notes.txt"
+        st.confirm_prompt()
+        assert std.sys.Fs.exists("proj/notes.txt")?
+        assert st.selected_entry() is .Some(e3) && e3.name == "notes.txt"
+
+        st.begin_rename()
+        st.prompt_input = "todo.txt"
+        st.confirm_prompt()
+        assert std.sys.Fs.exists("proj/todo.txt")?
+        assert !(std.sys.Fs.exists("proj/notes.txt")?)
+
+        st.begin_delete()
+        st.confirm_prompt()
+        assert !(std.sys.Fs.exists("proj/todo.txt")?)
+    }
+}

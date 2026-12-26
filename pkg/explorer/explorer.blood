@@ -1,0 +1,527 @@
+namespace bvim.explorer
+
+/// One file or directory entry inside a Miller column.
+@derive(std.Eq, std.Show)
+pub struct Entry {
+    pub name: str,
+    pub path: str,
+    pub is_dir: bool,
+}
+
+/// One directory column in the Miller-column stack.
+pub struct Column {
+    pub dir: str,
+    pub entries: Vec<Entry>,
+    pub selected: u64,
+}
+
+pub fn Column.selected_entry(col: Column) -> Option<Entry> {
+    if col.selected < col.entries.len() {
+        .Some(col.entries[col.selected].clone())
+    } else {
+        .None
+    }
+}
+
+/// Right-hand live preview contents for the currently hovered entry.
+pub enum Preview {
+    Empty,
+    Dir { dir: str, entries: Vec<Entry> },
+    File { path: str, lines: Vec<str> },
+    Binary { path: str },
+}
+
+/// Active inline prompt inside the explorer (create / rename / delete confirmation).
+@derive(std.Eq, std.Show)
+pub enum Prompt {
+    None,
+    Create,
+    Rename { orig_path: str },
+    ConfirmDelete { target_path: str, target_name: str, is_dir: bool },
+}
+
+/// Result returned to the host editor when opening a file from the explorer.
+@derive(std.Eq, std.Show, Copy)
+pub enum OpenMode {
+    Current,
+    VSplit,
+    HSplit,
+}
+
+@derive(std.Eq, std.Show)
+pub enum Action {
+    Stay,
+    Close,
+    OpenFile { path: str, mode: OpenMode },
+}
+
+/// Complete `mini.files`-style Miller-column explorer state.
+pub struct State {
+    pub columns: Vec<Column>,
+    pub preview: Preview,
+    pub show_hidden: bool,
+    pub prompt: Prompt,
+    pub prompt_input: str,
+    pub status_msg: str,
+    pub status_is_err: bool,
+}
+
+priv const MAX_PREVIEW_BYTES: u64 = 8192
+priv const MAX_PREVIEW_LINES: u64 = 64
+
+/// Read and sort entries in `dir` (directories first, then files, alphabetical).
+pub fn list_directory(dir: str, show_hidden: bool) -> Vec<Entry> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(raw) = raw_opt else {
+        return []
+    }
+    let dirs: Vec<Entry> = []
+    let files: Vec<Entry> = []
+    for de in raw {
+        if !show_hidden && (de.name.starts_with(".") || de.hidden) {
+            continue
+        }
+        let full = std.path.normalize(std.path.join(dir, de.name))
+        let is_dir = de.kind == .Dir
+        let entry = Entry { name: de.name.clone(), path: full, is_dir }
+        if is_dir {
+            dirs.push(move entry)
+        } else {
+            files.push(move entry)
+        }
+    }
+    dirs.sort_by { a, b => cmp_str(a.name, b.name) }
+    files.sort_by { a, b => cmp_str(a.name, b.name) }
+    dirs.append_move(move files)
+    dirs
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let na = a.len()
+    let nb = b.len()
+    let lim = if na < nb { na } else { nb }
+    let i: u64 = 0
+    while i < lim {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+        i += 1
+    }
+    if na < nb {
+        .Less
+    } else if na > nb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn build_column(dir: str, show_hidden: bool, select_name: Option<str>) -> Column needs { std.sys.Fs } {
+    let norm = std.path.normalize(dir)
+    let entries = list_directory(norm, show_hidden)
+    let selected: u64 = 0
+    if select_name is .Some(target) {
+        let i: u64 = 0
+        while i < entries.len() {
+            if entries[i].name == target {
+                selected = i
+                break
+            }
+            i += 1
+        }
+    }
+    Column { dir: norm, entries: move entries, selected }
+}
+
+priv fn basename_of(path: str) -> str {
+    let norm = std.path.normalize(path)
+    let slash: u64 = 0
+    let has_slash: bool = false
+    let i: u64 = 0
+    while i < norm.len() {
+        if norm.byte(i) == 47 {
+            slash = i
+            has_slash = true
+        }
+        i += 1
+    }
+    if has_slash && slash + 1 < norm.len() {
+        let v: view str = norm[(slash + 1)..norm.len()]
+        v.to_owned()
+    } else {
+        norm
+    }
+}
+
+priv fn parent_dir_of(dir: str) -> Option<str> {
+    let norm = std.path.normalize(dir)
+    if norm == "/" || norm == "." || norm.is_empty() {
+        return .None
+    }
+    let p_opt: Option<str> = try std.path.parent(norm)
+    match p_opt {
+        .Some(p) => {
+            let np = if p.is_empty() { "." } else { std.path.normalize(p) }
+            if np == norm { .None } else { .Some(np) }
+        },
+        .None => .None,
+    }
+}
+
+/// Build the right-hand preview for the active column's selected entry.
+priv fn build_preview(col: Column, show_hidden: bool) -> Preview needs { std.sys.Fs } {
+    let .Some(entry) = col.selected_entry() else {
+        return .Empty
+    }
+    if entry.is_dir {
+        let entries = list_directory(entry.path, show_hidden)
+        return .Dir { dir: entry.path, entries: move entries }
+    }
+    let raw_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(entry.path, MAX_PREVIEW_BYTES)
+    let .Some(bytes) = raw_opt else {
+        return .Empty
+    }
+    // Check for NUL bytes (binary file guard).
+    let view_b = bytes.view_of()
+    let i: u64 = 0
+    while i < view_b.len {
+        if view_b[i] == 0 {
+            return .Binary { path: entry.path }
+        }
+        i += 1
+    }
+    let text_opt: Option<str> = try bytes.to_str()
+    let .Some(text) = text_opt else {
+        return .Binary { path: entry.path }
+    }
+    let all_lines = text.lines()
+    let lines: Vec<str> = []
+    let lim = if all_lines.len() < MAX_PREVIEW_LINES { all_lines.len() } else { MAX_PREVIEW_LINES }
+    let li: u64 = 0
+    while li < lim {
+        lines.push(all_lines[li].clone())
+        li += 1
+    }
+    .File { path: entry.path, lines: move lines }
+}
+
+/// Open `mini.files`-style Miller columns centered on `dir` (pre-selecting `focus_name` if given).
+pub fn State.open(dir: str, focus_name: Option<str>, show_hidden: bool) -> State needs { std.sys.Fs } {
+    let norm = if dir.is_empty() { "." } else { std.path.normalize(dir) }
+    let cols: Vec<Column> = []
+    if parent_dir_of(norm) is .Some(parent) {
+        let child_name = basename_of(norm)
+        cols.push(build_column(parent, show_hidden, .Some(child_name)))
+    }
+    let active = build_column(norm, show_hidden, focus_name)
+    let preview = build_preview(active, show_hidden)
+    cols.push(move active)
+    State {
+        columns: move cols,
+        preview: move preview,
+        show_hidden,
+        prompt: .None,
+        prompt_input: "",
+        status_msg: "",
+        status_is_err: false,
+    }
+}
+
+pub fn State.active_dir(st: State) -> str {
+    if st.columns.is_empty() {
+        "."
+    } else {
+        st.columns[st.columns.len() - 1].dir.clone()
+    }
+}
+
+pub fn State.selected_entry(st: State) -> Option<Entry> {
+    if st.columns.is_empty() {
+        .None
+    } else {
+        st.columns[st.columns.len() - 1].selected_entry()
+    }
+}
+
+priv fn refresh_preview(mut st: State) needs { std.sys.Fs } {
+    if !st.columns.is_empty() {
+        let last = st.columns.len() - 1
+        st.preview = build_preview(st.columns[last], st.show_hidden)
+    } else {
+        st.preview = .Empty
+    }
+}
+
+pub fn State.move_down(mut st: State) needs { std.sys.Fs } {
+    if st.columns.is_empty() {
+        return
+    }
+    let last = st.columns.len() - 1
+    let n = st.columns[last].entries.len()
+    if n > 0 && st.columns[last].selected + 1 < n {
+        st.columns[last].selected += 1
+        refresh_preview(mut st)
+    }
+}
+
+pub fn State.move_up(mut st: State) needs { std.sys.Fs } {
+    if st.columns.is_empty() {
+        return
+    }
+    let last = st.columns.len() - 1
+    if st.columns[last].selected > 0 {
+        st.columns[last].selected -= 1
+        refresh_preview(mut st)
+    }
+}
+
+pub fn State.goto_top(mut st: State) needs { std.sys.Fs } {
+    if st.columns.is_empty() {
+        return
+    }
+    let last = st.columns.len() - 1
+    st.columns[last].selected = 0
+    refresh_preview(mut st)
+}
+
+pub fn State.goto_bottom(mut st: State) needs { std.sys.Fs } {
+    if st.columns.is_empty() {
+        return
+    }
+    let last = st.columns.len() - 1
+    let n = st.columns[last].entries.len()
+    if n > 0 {
+        st.columns[last].selected = n - 1
+        refresh_preview(mut st)
+    }
+}
+
+/// Drill into the selected directory (shifting Miller columns right), or emit `Action.OpenFile`.
+pub fn State.go_in(mut st: State, mode: OpenMode) -> Action needs { std.sys.Fs } {
+    let .Some(entry) = st.selected_entry() else {
+        return .Stay
+    }
+    if !entry.is_dir {
+        return .OpenFile { path: entry.path, mode }
+    }
+    let next_col = build_column(entry.path, st.show_hidden, .None)
+    st.columns.push(move next_col)
+    // Keep at most 4 ancestor columns in memory.
+    if st.columns.len() > 4 {
+        let old = std.mem.replace(mut st.columns, [])
+        let kept: Vec<Column> = []
+        let i: u64 = 0
+        old.reverse()
+        while (try old.pop()).ok() is .Some(c) {
+            if i > 0 {
+                kept.push(move c)
+            }
+            i += 1
+        }
+        st.columns = move kept
+    }
+    st.status_msg = ""
+    st.status_is_err = false
+    refresh_preview(mut st)
+    .Stay
+}
+
+/// Step left to the parent directory (popping active column or prepending parent).
+pub fn State.go_out(mut st: State) needs { std.sys.Fs } {
+    if st.columns.is_empty() {
+        return
+    }
+    if st.columns.len() > 1 {
+        let last = st.columns.len() - 1
+        st.columns.truncate(last)
+        // Ensure a parent column still exists on the left if possible.
+        let cur_dir = st.columns[0].dir.clone()
+        if st.columns.len() == 1 {
+            if parent_dir_of(cur_dir) is .Some(gp) {
+                let child_name = basename_of(cur_dir)
+                let parent_col = build_column(gp, st.show_hidden, .Some(child_name))
+                let old = std.mem.replace(mut st.columns, [move parent_col])
+                st.columns.append_move(move old)
+            }
+        }
+        st.status_msg = ""
+        st.status_is_err = false
+        refresh_preview(mut st)
+        return
+    }
+    let cur_dir = st.columns[0].dir.clone()
+    if parent_dir_of(cur_dir) is .Some(parent) {
+        let child_name = basename_of(cur_dir)
+        let next = State.open(parent, .Some(child_name), st.show_hidden)
+        st.columns = move next.columns
+        st.preview = move next.preview
+        st.status_msg = ""
+        st.status_is_err = false
+    }
+}
+
+/// Toggle hidden dotfiles and reload columns.
+pub fn State.toggle_hidden(mut st: State) needs { std.sys.Fs } {
+    st.show_hidden = !st.show_hidden
+    st.reload_current(.None)
+}
+
+/// Reload the active and parent columns from disk, optionally selecting `focus_name`.
+pub fn State.reload_current(mut st: State, focus_name: Option<str>) needs { std.sys.Fs } {
+    let dir = st.active_dir()
+    let keep: Option<str> = match focus_name {
+        .Some(name) => .Some(name.clone()),
+        .None => match st.selected_entry() {
+            .Some(e) => .Some(e.name),
+            .None => .None,
+        },
+    }
+    let fresh = State.open(dir, keep, st.show_hidden)
+    st.columns = move fresh.columns
+    st.preview = move fresh.preview
+}
+
+pub fn State.begin_create(mut st: State) {
+    st.prompt = .Create
+    st.prompt_input = ""
+    st.status_msg = ""
+    st.status_is_err = false
+}
+
+pub fn State.begin_rename(mut st: State) {
+    if st.selected_entry() is .Some(entry) {
+        st.prompt = .Rename { orig_path: entry.path }
+        st.prompt_input = entry.name
+        st.status_msg = ""
+        st.status_is_err = false
+    }
+}
+
+pub fn State.begin_delete(mut st: State) {
+    if st.selected_entry() is .Some(entry) {
+        st.prompt = .ConfirmDelete {
+            target_path: entry.path,
+            target_name: entry.name,
+            is_dir: entry.is_dir,
+        }
+        st.prompt_input = ""
+        st.status_msg = ""
+        st.status_is_err = false
+    }
+}
+
+pub fn State.cancel_prompt(mut st: State) {
+    st.prompt = .None
+    st.prompt_input = ""
+}
+
+/// Confirm the active create/rename/delete prompt and apply the filesystem change.
+pub fn State.confirm_prompt(mut st: State) needs { std.sys.Fs } {
+    let prompt = std.mem.replace(mut st.prompt, .None)
+    let input = std.mem.replace(mut st.prompt_input, "").trim()
+    let dir = st.active_dir()
+
+    match move prompt {
+        .None => {},
+        .Create => {
+            if input.is_empty() {
+                return
+            }
+            if input.ends_with("/") {
+                let v: view str = input[0..(input.len() - 1)]
+                let clean = v.to_owned().trim()
+                if clean.is_empty() {
+                    return
+                }
+                let target = std.path.normalize(std.path.join(dir, clean))
+                let res = try std.sys.Fs.make_dir_all(target)
+                match res {
+                    .Ok(_) => {
+                        st.status_msg = "Created dir $clean/"
+                        st.status_is_err = false
+                        st.reload_current(.Some(first_segment(clean)))
+                    },
+                    .Err(_) => {
+                        st.status_msg = "Failed to create dir $clean"
+                        st.status_is_err = true
+                    },
+                }
+            } else {
+                let target = std.path.normalize(std.path.join(dir, input))
+                if (try std.path.parent(target)).ok() is .Some(par) && !par.is_empty() {
+                    let mk = try std.sys.Fs.make_dir_all(par)
+                    if mk.is_err() {
+                        st.status_msg = "Failed to create parent dir"
+                        st.status_is_err = true
+                        return
+                    }
+                }
+                let res = try std.sys.write_text(target, "")
+                match res {
+                    .Ok(_) => {
+                        st.status_msg = "Created $input"
+                        st.status_is_err = false
+                        st.reload_current(.Some(first_segment(input)))
+                    },
+                    .Err(_) => {
+                        st.status_msg = "Failed to create $input"
+                        st.status_is_err = true
+                    },
+                }
+            }
+        },
+        .Rename { orig_path } => {
+            if input.is_empty() {
+                return
+            }
+            let target = std.path.normalize(std.path.join(dir, input))
+            let res = try std.sys.Fs.rename(orig_path, target)
+            match res {
+                .Ok(_) => {
+                    st.status_msg = "Renamed to $input"
+                    st.status_is_err = false
+                    st.reload_current(.Some(input))
+                },
+                .Err(_) => {
+                    st.status_msg = "Failed to rename to $input"
+                    st.status_is_err = true
+                },
+            }
+        },
+        .ConfirmDelete { target_path, target_name, is_dir } => {
+            let res = if is_dir {
+                try std.sys.Fs.remove_tree(target_path)
+            } else {
+                try std.sys.Fs.remove(target_path)
+            }
+            match res {
+                .Ok(_) => {
+                    st.status_msg = "Deleted $target_name"
+                    st.status_is_err = false
+                    st.reload_current(.None)
+                },
+                .Err(_) => {
+                    st.status_msg = "Failed to delete $target_name"
+                    st.status_is_err = true
+                },
+            }
+        },
+    }
+}
+
+priv fn first_segment(rel: str) -> str {
+    let i: u64 = 0
+    while i < rel.len() {
+        if rel.byte(i) == 47 {
+            let v: view str = rel[0..i]
+            return v.to_owned()
+        }
+        i += 1
+    }
+    rel.clone()
+}

@@ -1,0 +1,8 @@
+/// `bvim.explorer`: `mini.files`-inspired Miller-column file explorer engine
+/// (`caps: [.Fs]`, zero FFI, fully testable with `std.sys.MemFs`).
+Package {
+    name: "bvim.explorer"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs]
+}
