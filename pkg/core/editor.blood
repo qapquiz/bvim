@@ -635,7 +635,7 @@ pub fn Editor.notify_written(mut ed: Editor, path: str, bytes: u64) {
 
 pub fn Editor.sync_viewport(mut ed: Editor) {
     let pos = ed.buffers[ed.active_buf].buf.rope.byte_to_position(ed.cursor)
-    let rows = if ed.viewport_rows > 0 { ed.viewport_rows } else { 1 }
+    let rows = active_pane_rows(ed)
     let eff_off = if ed.options.scrolloff * 2 >= rows {
         (rows - 1) / 2
     } else {
@@ -2422,27 +2422,21 @@ priv fn sync_active_window(mut ed: Editor) {
     }
 }
 
-priv fn sync_viewport_for_active_pane(mut ed: Editor) {
-    let rects = ed.window_rects(ed.viewport_cols, ed.viewport_rows + 1)
-    let cur_id = ed.active_win_id()
-    for r in rects {
-        if r.win_id == cur_id {
-            let text_h: u64 = if r.h > 1 { r.h - 1 } else { 1 }
-            let pos = ed.buffers[ed.active_buf].buf.rope.byte_to_position(ed.cursor)
-            let eff_off = if ed.options.scrolloff * 2 >= text_h {
-                (text_h - 1) / 2
-            } else {
-                ed.options.scrolloff
+priv fn active_pane_rows(ed: Editor) -> u64 {
+    if ed.windows.len() > 1 {
+        let rects = ed.window_rects(ed.viewport_cols, ed.viewport_rows + 1)
+        let cur_id = ed.active_win_id()
+        for r in rects {
+            if r.win_id == cur_id {
+                return if r.h > 1 { r.h - 1 } else { 1 }
             }
-            if pos.line < ed.top_line + eff_off {
-                ed.top_line = if pos.line > eff_off { pos.line - eff_off } else { 0 }
-            } else if pos.line + eff_off >= ed.top_line + text_h {
-                let want = pos.line + eff_off + 1
-                ed.top_line = if want > text_h { want - text_h } else { 0 }
-            }
-            break
         }
     }
+    if ed.viewport_rows > 0 { ed.viewport_rows } else { 1 }
+}
+
+priv fn sync_viewport_for_active_pane(mut ed: Editor) {
+    ed.sync_viewport()
     sync_active_window(mut ed)
 }
 
