@@ -24,7 +24,13 @@ A fast, batteries-included, Neovim-inspired modal text editor written in **[Bloo
 
 ### Prebuilt Binaries
 
-Prebuilt archives for **Linux (`x86_64`, `arm64`)** and **macOS (`arm64`)** (including `bvim`, `bvim-wordcount`, and `SHA256SUMS.txt`) are published automatically on every push to `main` and every `v*` tag on the [GitHub Releases](https://github.com/qapquiz/bvim/releases) page.
+Install the latest release for **Linux (`x86_64`, `arm64`)** or **macOS (`arm64`)** into `~/.local/bin` (SHA-256 verified):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/qapquiz/bvim/main/install.sh | sh
+```
+
+Customize with flags (`--version v0.1.0`, `--dir /usr/local/bin`, `--no-plugins`) or environment variables (`BVIM_VERSION`, `BVIM_INSTALL_DIR`, `BVIM_WITH_PLUGINS=0`). Archives (including `bvim`, `bvim-wordcount`, and `SHA256SUMS.txt`) are published automatically on every push to `main` and every `v*` tag on the [GitHub Releases](https://github.com/qapquiz/bvim/releases) page.
 
 ### Prerequisites (Build from Source)
 
