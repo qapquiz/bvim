@@ -21,6 +21,15 @@ pub struct KeymapEntry {
     pub rhs: str,
 }
 
+/// Out-of-process plugin configured under `[[plugins]]`.
+@derive(std.Eq, std.Show)
+pub struct PluginConfig {
+    pub name: str,
+    pub command: str,
+    pub args: Vec<str>,
+    pub enabled: bool,
+}
+
 /// Validated configuration error with human-readable message.
 @derive(std.Eq, std.Show)
 pub struct Error {
@@ -39,6 +48,7 @@ pub struct Settings {
     pub lsp_servers: Map<str, LspServerConfig>,
     pub normal_keymaps: Vec<KeymapEntry>,
     pub insert_keymaps: Vec<KeymapEntry>,
+    pub plugins: Vec<PluginConfig>,
 }
 
 pub fn Settings.default() -> Settings {
@@ -52,6 +62,7 @@ pub fn Settings.default() -> Settings {
         lsp_servers: Map.new<str, LspServerConfig>(),
         normal_keymaps: [],
         insert_keymaps: [],
+        plugins: [],
     }
 }
 
@@ -80,6 +91,8 @@ pub fn parse_settings(text: str) -> Settings fails { Error } {
             parse_lsp_section(mut settings, entry.value)?
         } else if entry.key == "keys" {
             parse_keys_section(mut settings, entry.value)?
+        } else if entry.key == "plugins" {
+            parse_plugins_section(mut settings, entry.value)?
         } else {
             fail Error { message: "unknown top-level section [${entry.key}]" }
         }
@@ -203,5 +216,47 @@ priv fn parse_keys_section(mut settings: Settings, val: toml.Value) fails { Erro
         } else {
             fail Error { message: "unknown keymap mode [keys.${mode_entry.key}]" }
         }
+    }
+}
+
+priv fn parse_plugins_section(mut settings: Settings, val: toml.Value) fails { Error } {
+    let toml.Value.Array { items } = val else {
+        fail Error { message: "[[plugins]] must be an array of tables" }
+    }
+    let idx: u64 = 0
+    for item in items {
+        let toml.Value.Table { entries: fields } = item else {
+            fail Error { message: "plugins[$idx] must be a table" }
+        }
+        let name: str = ""
+        let command: str = ""
+        let args: Vec<str> = []
+        let enabled: bool = true
+        for f in fields {
+            if f.key == "name" {
+                name = expect_str("plugins[$idx].name", f.value)?
+            } else if f.key == "command" {
+                command = expect_str("plugins[$idx].command", f.value)?
+            } else if f.key == "args" {
+                let toml.Value.Array { items: arg_items } = f.value else {
+                    fail Error { message: "plugins[$idx].args must be an array of strings" }
+                }
+                for arg_item in arg_items {
+                    args.push(expect_str("plugins[$idx].args[]", arg_item)?)
+                }
+            } else if f.key == "enabled" {
+                enabled = expect_bool("plugins[$idx].enabled", f.value)?
+            } else {
+                fail Error { message: "unknown key plugins[$idx].${f.key}" }
+            }
+        }
+        if name.trim().is_empty() {
+            fail Error { message: "plugins[$idx].name is required" }
+        }
+        if command.trim().is_empty() {
+            fail Error { message: "plugins[$idx].command is required" }
+        }
+        settings.plugins.push(PluginConfig { name, command, args: move args, enabled })
+        idx += 1
     }
 }

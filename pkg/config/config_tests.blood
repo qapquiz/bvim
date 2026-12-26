@@ -9,6 +9,7 @@ test "empty config produces default settings" {
     assert s.scrolloff == 3
     assert s.theme == .Dark
     assert s.normal_keymaps.is_empty()
+    assert s.plugins.is_empty()
 }
 
 test "full config.toml parses options theme custom lsp and keymaps" {
@@ -31,6 +32,16 @@ args = ["lsp", "--all-errors"]
 
 [keys.insert]
 "<C-s>" = "<Esc>:w<CR>"
+
+[[plugins]]
+name = "wordcount"
+command = "./plugins/wordcount/wordcount"
+
+[[plugins]]
+name = "formatter"
+command = "/usr/local/bin/fmt-plugin"
+args = ["--stdio", "--strict"]
+enabled = false
 """
     let s = parse_settings(raw)?
     assert s.number
@@ -44,6 +55,14 @@ args = ["lsp", "--all-errors"]
     assert blood_lsp is .Some(cfg) && cfg.command == "blood" && cfg.args.len() == 2 && cfg.args[1] == "--all-errors"
     assert s.normal_keymaps.len() == 2
     assert s.insert_keymaps.len() == 1
+    assert s.plugins.len() == 2
+    assert s.plugins[0].name == "wordcount"
+    assert s.plugins[0].command == "./plugins/wordcount/wordcount"
+    assert s.plugins[0].args.is_empty()
+    assert s.plugins[0].enabled
+    assert s.plugins[1].name == "formatter"
+    assert s.plugins[1].args.len() == 2 && s.plugins[1].args[0] == "--stdio" && s.plugins[1].args[1] == "--strict"
+    assert !s.plugins[1].enabled
 }
 
 test "invalid config returns descriptive errors" {
@@ -58,4 +77,16 @@ test "invalid config returns descriptive errors" {
 
     let bad_section = try parse_settings("[mystery]\nx = 1")
     assert bad_section.is_err()
+
+    let missing_cmd = try parse_settings("[[plugins]]\nname = \"wc\"")
+    assert missing_cmd.is_err()
+
+    let missing_name = try parse_settings("[[plugins]]\ncommand = \"wc\"")
+    assert missing_name.is_err()
+
+    let bad_enabled = try parse_settings("[[plugins]]\nname = \"wc\"\ncommand = \"wc\"\nenabled = \"yes\"")
+    assert bad_enabled.is_err()
+
+    let bad_plugin_key = try parse_settings("[[plugins]]\nname = \"wc\"\ncommand = \"wc\"\nfoo = 1")
+    assert bad_plugin_key.is_err()
 }
