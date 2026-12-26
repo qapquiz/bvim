@@ -65,17 +65,148 @@ name = "wordcount"
 command = "./plugins/wordcount/wordcount"
 ```
 
-## Writing Plugins in Blood
+## Plugins
 
-`bvim` supports out-of-process plugins written in Blood via the `bvim.plugin` SDK (`pkg/plugin`). Plugins communicate over framed JSON-RPC 2.0 on stdio, register custom `:Commands` and buffer lifecycle events (`BufOpen`, `BufSave`), and return atomic editor actions (`Notify`, `ShowPopup`, `InsertText`, `ReplaceBuffer`, `ReplaceRange`, `Goto`, `OpenFile`).
+`bvim` runs plugins **out-of-process** over `Content-Length`-framed JSON-RPC 2.0 on stdin/stdout (just like LSP). Plugins are compiled native Blood binaries using the `bvim.plugin` SDK — so they are fast, crash-isolated, non-blocking, and can be unit-tested headlessly with `blood test`.
 
-Build the bundled example plugin (`plugins/wordcount/`) and enable it in `config.toml`:
+### Using Plugins
 
-```sh
-blood build bvim_wordcount.main -o ./plugins/wordcount/wordcount
+1. **Build or install the plugin binary.** To try the bundled example plugin (`plugins/wordcount/`):
+
+   ```sh
+   blood build bvim_wordcount.main -o ./plugins/wordcount/wordcount
+   ```
+
+2. **Declare it in `config.toml`** under `[[plugins]]`:
+
+   ```toml
+   [[plugins]]
+   name = "wordcount"
+   command = "./plugins/wordcount/wordcount" # supports ~/, relative paths, absolute paths, or $PATH lookup
+   args = []                                 # optional CLI arguments passed to the plugin
+   enabled = true                            # optional (defaults to true)
+   ```
+
+3. **Bind plugin commands to keys (optional):**
+
+   ```toml
+   [keys.normal]
+   "<Space>wc" = ":WordCount<CR>"
+   "<Space>sl" = ":SortLines<CR>"
+   ```
+
+4. **Use inside `bvim`:**
+   - `:Plugins` — open a floating popup showing every configured plugin, its status (`ready` / `starting` / `crashed`), and the `:Commands` it exports.
+   - `:WordCount` — display line, word, character, and byte counts for the active buffer in a floating popup (press `<Esc>` to dismiss).
+   - `:SortLines` — sort all lines in the active buffer lexicographically as a single undoable edit (press `u` to undo).
+   - Any plugin command can take arguments (`:MyCommand foo bar`), which are passed to the plugin as `args`.
+
+### Developing a Plugin in Blood
+
+#### 1. Create a Blood package
+
+Create a folder (for example `plugins/hello/`) and add it to `workspace.blood` (or depend on `bvim.plugin` from your own workspace):
+
+**`plugins/hello/package.blood`**
+```blood
+Package {
+    name: "bvim_hello"
+    version: "0.1.0"
+    entry: "bvim_hello.main"
+    caps: [.Process, .Stdio]
+    deps: [
+        Dep { name: "bvim.plugin", caps: [.Process, .Stdio] }
+    ]
+}
 ```
 
-Then run `:Plugins`, `:WordCount`, or `:SortLines` inside `bvim`. See [docs/plugin-plan.md](docs/plugin-plan.md) for the full protocol and SDK design.
+#### 2. Implement commands and events with `bvim.plugin.run_stdio`
+
+Keep your command/event handlers as pure functions (`(name, args, ctx) -> Vec<Action>`) so they are trivial to unit-test, and wire them to stdio in `main()`:
+
+**`plugins/hello/main.blood`**
+```blood
+namespace bvim_hello
+
+priv fn manifest() -> bvim.plugin.Manifest {
+    bvim.plugin.Manifest {
+        name: "hello",
+        version: "0.1.0",
+        commands: [
+            bvim.plugin.CommandSpec {
+                name: "Hello",
+                description: "Greet the user or insert a banner",
+            },
+        ],
+        events: ["BufSave"], // optional: subscribe to "BufOpen" and/or "BufSave"
+    }
+}
+
+priv fn handle_command(name: str, args: str, ctx: bvim.plugin.Context) -> Vec<bvim.plugin.Action> {
+    if name == "Hello" {
+        let who = if args.is_empty() { "world" } else { args }
+        let file = ctx.path ?? "[No Name]"
+        return [
+            .ShowPopup { title: "Hello", text: "Hello, $who!\nFile: $file (line ${ctx.line + 1})" },
+            .Notify { message: "Greeted $who", is_error: false },
+        ]
+    }
+    [.Notify { message: "Unknown command: $name", is_error: true }]
+}
+
+priv fn handle_event(kind: str, ctx: bvim.plugin.Context) -> Vec<bvim.plugin.Action> {
+    if kind == "BufSave" {
+        let file = ctx.path ?? "[No Name]"
+        return [.Notify { message: "hello plugin saw save: $file", is_error: false }]
+    }
+    []
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    bvim.plugin.run_stdio(
+        manifest(),
+        { name, args, ctx => handle_command(name, args, ctx) },
+        { kind, ctx => handle_event(kind, ctx) },
+    )
+    0
+}
+```
+
+#### 3. Test, build, and enable
+
+Write pure tests in `plugins/hello/hello_tests.blood` calling `handle_command` directly with a synthetic `bvim.plugin.Context`, then build and add the binary to `config.toml`:
+
+```sh
+blood check plugins/hello
+blood test plugins/hello
+blood lint plugins/hello
+blood build bvim_hello.main -o ./plugins/hello/hello
+```
+
+```toml
+[[plugins]]
+name = "hello"
+command = "./plugins/hello/hello"
+```
+
+#### Plugin SDK Reference (`bvim.plugin`)
+
+- **`Context` fields** passed to command and event handlers:
+  - `buf_id: u64` — active buffer ID
+  - `path: Option<str>` — active buffer file path (`None` for unnamed buffers)
+  - `line: u64`, `col: u64` — 0-based cursor line and UTF-16 column
+  - `text: str` — full active buffer text
+- **Supported `Action` variants** returned from handlers (applied atomically; buffer edits are undoable with `u`):
+  - `.Notify { message, is_error }` — show a status bar message
+  - `.ShowPopup { title, text }` — show a titled floating popup anchored near the cursor
+  - `.InsertText { text }` — insert text at the current cursor offset
+  - `.ReplaceBuffer { text }` — replace the entire active buffer
+  - `.ReplaceRange { start_byte, end_byte, text }` — replace a byte range in the active buffer
+  - `.Goto { line, col }` — move cursor to a 0-based `(line, utf16_col)` position
+  - `.OpenFile { path }` — open or switch to a file
+- **Lifecycle events:** `"BufOpen"`, `"BufSave"`.
+
+See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete working example, and [docs/plugin-plan.md](docs/plugin-plan.md) for the wire-level JSON-RPC 2.0 specification (any executable speaking this protocol over stdio can also act as a `bvim` plugin).
 
 ## Keybindings & Commands
 
@@ -100,7 +231,7 @@ Then run `:Plugins`, `:WordCount`, or `:SortLines` inside `bvim`. See [docs/plug
 bvim/
 ├── workspace.blood          # Workspace members & toolchain pin (0.0.23)
 ├── app/                     # Thin pkg/terminal host shell, renderer, I/O, overlays
-└── pkg/
+├── pkg/
     ├── text/                # bvim.text (caps: []) — Rope, UndoTree, Extmarks, Buffer
     ├── core/                # bvim.core (caps: []) — Modal state machine, motions, buffers, splits
     ├── highlight/           # bvim.highlight (caps: []) — pkg/syntax 13-language highlighting
