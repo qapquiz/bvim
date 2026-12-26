@@ -199,4 +199,9 @@ test "LSP keybindings emit hover definition completion and diagnostic requests" 
     assert req == .LspCompletion
     ed.apply_completion("println")
     assert ed.text() == "fn hello() {\n    println\n}"
+
+    assert ed.feed_keys("<Esc>:reload<CR>") == .ReloadConfig
+    assert ed.feed_keys(":set theme=light<CR>") == .SetTheme { light: true }
+    assert ed.feed_keys(":term<CR>") == .OpenTerminal { cmd: .None }
+    assert ed.feed_keys(":terminal echo hi<CR>") == .OpenTerminal { cmd: .Some("echo hi") }
 }

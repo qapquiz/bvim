@@ -77,6 +77,7 @@ pub enum IoRequest {
     LspPrevDiag,
     ReloadConfig,
     SetTheme { light: bool },
+    OpenTerminal { cmd: Option<str> },
 }
 
 @derive(Copy)
@@ -1970,6 +1971,15 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "set theme=dark" {
         return .SetTheme { light: false }
+    }
+    if cmd == "term" || cmd == "terminal" {
+        return .OpenTerminal { cmd: .None }
+    }
+    if cmd.starts_with("term ") || cmd.starts_with("terminal ") {
+        let off: u64 = if cmd.starts_with("terminal ") { 9 } else { 5 }
+        let rest_v: view str = cmd[off..cmd.len()]
+        let arg = rest_v.to_owned().trim()
+        return .OpenTerminal { cmd: if arg.is_empty() { .None } else { .Some(arg) } }
     }
     if cmd == "ls" || cmd == "buffers" {
         ed.set_message(ed.buffer_list_summary(), false)

@@ -88,6 +88,7 @@ pub fn execute_io_request(mut ed: bvim.core.Editor, req: bvim.core.IoRequest) ->
         .LspPrevDiag => false,
         .ReloadConfig => false,
         .SetTheme { .. } => false,
+        .OpenTerminal { .. } => false,
     }
 }
 

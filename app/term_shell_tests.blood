@@ -166,7 +166,7 @@ test "render_editor_full renders LSP diagnostics undercurl hover card and comple
     let palette = dark_palette()
     let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
     let g = terminal.new_grid(60, 10)
-    render_editor_full(mut g, ed, gutters, lsp_ui, palette)
+    render_editor_full(mut g, ed, gutters, lsp_ui, 0, palette)
 
     // Gutter shows E, undercurl applied on `unknown_fn`, message line shows diagnostic, hover box visible
     assert grid_row_text(g, 0).starts_with("E")
@@ -210,4 +210,16 @@ test "MemFs config hot-reload applies options theme keymaps and preserves last-g
         assert !ed.options.relativenumber
         assert rt.settings.theme == .Dark
     }
+}
+
+test "render_vt_pane draws embedded terminal output and mode status bar" {
+    let term = vt.Terminal.new(4, 50)
+    term.feed_str("$ echo hi\r\nHELLO_TERM_UI\r\n")
+    let g = terminal.new_grid(50, 6)
+    render_vt_pane(mut g, term, "term: /bin/sh", true, true, true, 0, 5, dark_palette())
+
+    assert grid_row_text(g, 0) == "$ echo hi"
+    assert grid_row_text(g, 1) == "HELLO_TERM_UI"
+    assert grid_row_text(g, 4).contains("TERMINAL")
+    assert grid_row_text(g, 4).contains("term: /bin/sh")
 }

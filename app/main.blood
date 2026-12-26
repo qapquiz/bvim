@@ -1,7 +1,7 @@
 namespace bvim
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    provide { terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup } {
         let cwd = std.sys.Env.var("PWD") ?? "."
         let cli = parse_cli_args(std.os.args())
         let cfg_path: Option<str> = if cli.clean {
@@ -46,15 +46,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let lsp_ui = LspUiState.new()
         let lsp_client: Option<bvim.lsp.Client> = .None
         let lsp_revs = Map.new<u64, u64>()
+        let term_pane: Option<bvim.term_pane.Pane> = .None
+        let term_focused: bool = false
+        let term_insert: bool = true
+        let term_ctrl_bslash: bool = false
         let last_shape = cursor_shape_for_mode(ed.mode)
         let _ = host.set_cursor_shape(last_shape)
 
         let text_rows: u64 = if rows > 2 { rows.to_u64() - 2 } else { 1 }
         ed.set_viewport(text_rows, cols.to_u64())
-
         let last_cfg_poll: u64 = 0
 
-        // Auto-start LSP server for initial file if supported.
         lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cfg_rt.settings, cwd)
 
         while running {
@@ -66,6 +68,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                 rev += 1
                 scr.dirty = true
             }
+
+            let term_h = compute_term_height(scr.rows.to_u64(), term_pane is .Some(_))
+            let (next_tp, term_changed) = pump_term_pane(move term_pane, term_h, scr.cols.to_u64())
+            term_pane = move next_tp
+            if term_changed {
+                rev += 1
+                scr.dirty = true
+            }
+
             let now_tick = host.now()
             if cfg_rt.path is .Some(_) && (last_cfg_poll == 0 || now_tick >= last_cfg_poll + 250_000_000) {
                 last_cfg_poll = now_tick
@@ -78,6 +89,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
 
             let cur_shape = if picker is .Some(_) {
                 terminal.CursorShape.Bar
+            } else if term_focused && term_pane is .Some(_) {
+                if term_insert { terminal.CursorShape.Bar } else { terminal.CursorShape.Block }
             } else {
                 cursor_shape_for_mode(ed.mode)
             }
@@ -85,7 +98,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                 let _ = host.set_cursor_shape(cur_shape)
                 last_shape = cur_shape
             }
-            render_editor_full(mut scr.grid, ed, gutters, lsp_ui, palette)
+
+            render_editor_full(mut scr.grid, ed, gutters, lsp_ui, term_h, palette)
+            if term_pane is .Some(tp) && term_h >= 2 {
+                let total_above = if scr.rows.to_u64() > 1 { scr.rows.to_u64() - 1 } else { 1 }
+                let ty0 = if total_above > term_h { total_above - term_h } else { 0 }
+                render_vt_pane(mut scr.grid, tp.vt, tp.title, tp.alive, term_focused, term_insert, ty0, term_h, palette)
+            }
             if picker is .Some(pst) {
                 render_picker_overlay(mut scr.grid, pst, palette)
             }
@@ -94,7 +113,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                 break
             }
             let now_before = host.now()
-            let poll_due: u64 = if lsp_client is .Some(_) {
+            let poll_due: u64 = if term_pane is .Some(_) {
+                now_before + 25_000_000
+            } else if lsp_client is .Some(_) {
                 now_before + 50_000_000
             } else if cfg_rt.path is .Some(_) {
                 now_before + 250_000_000
@@ -121,7 +142,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                         if translate_terminal_key(code, mods) is .Some(ke) {
                             rev += 1
                             scr.dirty = true
-                            // Dismiss transient hover popup on any keypress.
                             if lsp_ui.hover is .Some(_) {
                                 lsp_ui.hover = .None
                                 if ke.code == .Escape {
@@ -130,6 +150,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                             }
                             if picker is .Some(_) {
                                 picker = handle_picker_key(mut ed, move picker, ke)
+                            } else if term_focused && term_pane is .Some(_) {
+                                term_pane = handle_term_pane_key(
+                                    move term_pane,
+                                    ke,
+                                    mut term_focused,
+                                    mut term_insert,
+                                    mut term_ctrl_bslash,
+                                )
                             } else if lsp_ui.completion is .Some(_) {
                                 lsp_ui.completion = handle_completion_key(mut ed, move lsp_ui.completion, ke)
                             } else {
@@ -169,6 +197,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                             cfg_rt.settings.theme = if light { .Light } else { .Dark }
                                             palette = palette_for_theme(cfg_rt.settings.theme)
                                         },
+                                        .OpenTerminal { cmd } => {
+                                            match move term_pane {
+                                                .Some(old_tp) => old_tp.close(),
+                                                .None => {},
+                                            }
+                                            let th = compute_term_height(scr.rows.to_u64(), true)
+                                            let body_r: u16 = if th > 1 { (th - 1).to_u16() } else { 4 }
+                                            let spawned_tp = try bvim.term_pane.Pane.spawn_shell(cmd, cwd, body_r, scr.cols)
+                                            match move spawned_tp {
+                                                .Ok(tp) => {
+                                                    term_pane = .Some(move tp)
+                                                    term_focused = true
+                                                    term_insert = true
+                                                    term_ctrl_bslash = false
+                                                },
+                                                .Err(_) => {
+                                                    term_pane = .None
+                                                    ed.set_message("Failed to open :terminal", true)
+                                                },
+                                            }
+                                        },
                                         .Write { path, quit_after } => {
                                             let should_quit = execute_io_request(mut ed, .Write { path: path.clone(), quit_after })
                                             lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
@@ -192,19 +241,26 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                         }
                     },
                     .Paste { span } => {
-                        if picker is .None && ed.mode == .Insert && span.len > 0 && span.off + span.len <= scr.rx.len() {
+                        if picker is .None && span.len > 0 && span.off + span.len <= scr.rx.len() {
                             let raw_bytes = scr.rx.view_of()[span.off..(span.off + span.len)]
-                            if (try std.text.from_utf8_slice(raw_bytes)).ok() is .Some(pasted) {
-                                let next = ed.cursor + pasted.len()
-                                let _ = ed.buffers[ed.active_buf].buf.replace_range(ed.cursor, ed.cursor, pasted, ed.cursor, next)
-                                ed.cursor = next
+                            if term_focused && term_insert {
+                                term_pane = send_term_paste(move term_pane, raw_bytes)
                                 rev += 1
                                 scr.dirty = true
+                            } else if ed.mode == .Insert {
+                                if (try std.text.from_utf8_slice(raw_bytes)).ok() is .Some(pasted) {
+                                    let next = ed.cursor + pasted.len()
+                                    let _ = ed.buffers[ed.active_buf].buf.replace_range(ed.cursor, ed.cursor, pasted, ed.cursor, next)
+                                    ed.cursor = next
+                                    rev += 1
+                                    scr.dirty = true
+                                }
                             }
                         }
                     },
                     .Resize { cols: new_c, rows: new_r, .. } => {
-                        let tr: u64 = if new_r > 2 { new_r.to_u64() - 2 } else { 1 }
+                        let th = compute_term_height(new_r.to_u64(), term_pane is .Some(_))
+                        let tr: u64 = if new_r.to_u64() > th + 2 { new_r.to_u64() - th - 2 } else { 1 }
                         ed.set_viewport(tr, new_c.to_u64())
                         rev += 1
                         scr.dirty = true
@@ -214,6 +270,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             }
         }
 
+        match move term_pane {
+            .Some(tp) => tp.close(),
+            .None => {},
+        }
         match move lsp_client {
             .Some(client) => client.shutdown(),
             .None => {},
@@ -222,6 +282,110 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let _ = host.close()
         0
     }
+}
+
+priv fn compute_term_height(total_rows: u64, has_term: bool) -> u64 {
+    if !has_term || total_rows < 8 {
+        return 0
+    }
+    let h = total_rows / 3
+    if h < 5 { 5 } else if h > 16 { 16 } else { h }
+}
+
+priv fn pump_term_pane(
+    move tp_opt: Option<bvim.term_pane.Pane>,
+    term_h: u64,
+    cols: u64,
+) -> (Option<bvim.term_pane.Pane>, bool) needs { pty.PtySys, std.os.Libc } {
+    let .Some(tp) = tp_opt else {
+        return (.None, false)
+    }
+    let body_r: u16 = if term_h > 1 { (term_h - 1).to_u16() } else { 4 }
+    let body_c: u16 = if cols > 0 { cols.to_u16() } else { 80 }
+    tp.resize(body_r, body_c)
+    let got = tp.poll_output(0)
+    (.Some(move tp), got)
+}
+
+priv fn send_term_paste(
+    move tp_opt: Option<bvim.term_pane.Pane>,
+    raw: [u8],
+) -> Option<bvim.term_pane.Pane> needs { pty.PtySys, std.os.Libc } {
+    let .Some(tp) = tp_opt else {
+        return .None
+    }
+    let _ = tp.send_bytes(raw)
+    .Some(move tp)
+}
+
+priv fn handle_term_pane_key(
+    move tp_opt: Option<bvim.term_pane.Pane>,
+    key: bvim.core.KeyEvent,
+    mut focused: bool,
+    mut insert_mode: bool,
+    mut ctrl_bslash: bool,
+) -> Option<bvim.term_pane.Pane> needs { pty.PtySys, std.os.Libc } {
+    let .Some(tp) = tp_opt else {
+        focused = false
+        return .None
+    }
+
+    if !tp.alive {
+        // Closed child shell: q or Enter dismisses the pane cleanly.
+        if key.code == .Enter || key.code == .Escape || (key.code == (.Char { ch: 113 }) && !key.ctrl) {
+            tp.close()
+            focused = false
+            return .None
+        }
+        return .Some(move tp)
+    }
+
+    if insert_mode {
+        if ctrl_bslash {
+            ctrl_bslash = false
+            if key.ctrl && key.code == (.Char { ch: 110 }) {
+                // <C-\><C-n>: enter Terminal-Normal mode
+                insert_mode = false
+                return .Some(move tp)
+            }
+            let _ = tp.send_bytes([28u8])
+        }
+        if key.ctrl && key.code == (.Char { ch: 92 }) {
+            // <C-\> prefix
+            ctrl_bslash = true
+            return .Some(move tp)
+        }
+        if key.ctrl && key.code == (.Char { ch: 113 }) {
+            // <C-q> quick escape to Terminal-Normal
+            insert_mode = false
+            return .Some(move tp)
+        }
+        let _ = tp.send_key(key)
+        return .Some(move tp)
+    }
+
+    // Terminal-Normal mode
+    if key.code == .Escape {
+        focused = false
+        return .Some(move tp)
+    }
+    if key.code is .Char { ch } && !key.ctrl && !key.alt {
+        if ch == 105 || ch == 97 {
+            // i / a: re-enter Terminal-Insert
+            insert_mode = true
+            return .Some(move tp)
+        }
+        if ch == 113 {
+            // q: close terminal pane
+            tp.close()
+            focused = false
+            return .None
+        }
+    }
+    if key.code == .Enter {
+        insert_mode = true
+    }
+    .Some(move tp)
 }
 
 priv fn maybe_start_lsp(
@@ -261,7 +425,6 @@ priv fn pump_lsp(
     }
     let changed: bool = false
 
-    // Once initialized, sync open and modified buffers for this server's language.
     if client.session.initialized {
         let i: u64 = 0
         while i < ed.buffers.len() {
@@ -410,7 +573,6 @@ priv fn handle_completion_key(
         }
         return .None
     }
-    // Any other key closes completion and forwards to normal editor input.
     let _ = ed.handle_key(key)
     .None
 }
