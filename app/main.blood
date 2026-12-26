@@ -209,8 +209,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                             cfg_rt.settings.theme = if light { .Light } else { .Dark }
                                             palette = palette_for_theme(cfg_rt.settings.theme)
                                         },
-                                        .OpenExplorer => {
-                                            explorer = .Some(open_explorer_for_editor(ed, cwd))
+                                        .OpenExplorer { from_file } => {
+                                            explorer = .Some(open_explorer_for_editor(ed, cwd, from_file))
                                         },
                                         .OpenTerminal { cmd } => {
                                             match move term_pane {
@@ -619,15 +619,17 @@ priv fn sync_git_gutters(ed: bvim.core.Editor, mut gutters: Map<u64, bvim.git_gu
     }
 }
 
-priv fn open_explorer_for_editor(ed: bvim.core.Editor, cwd: str) -> bvim.explorer.State needs { std.sys.Fs } {
-    if ed.buffers[ed.active_buf].path is .Some(p) {
-        let abs = resolve_abs_path(cwd, p)
-        let dir: str = match (try std.path.parent(abs)).ok() {
-            .Some(par) => if par.is_empty() { cwd } else { par },
-            .None => cwd,
+priv fn open_explorer_for_editor(ed: bvim.core.Editor, cwd: str, from_file: bool) -> bvim.explorer.State needs { std.sys.Fs } {
+    if from_file {
+        if ed.buffers[ed.active_buf].path is .Some(p) {
+            let abs = resolve_abs_path(cwd, p)
+            let dir: str = match (try std.path.parent(abs)).ok() {
+                .Some(par) => if par.is_empty() { cwd } else { par },
+                .None => cwd,
+            }
+            let base = path_basename(abs)
+            return bvim.explorer.State.open(dir, .Some(base), false)
         }
-        let base = path_basename(abs)
-        return bvim.explorer.State.open(dir, .Some(base), false)
     }
     bvim.explorer.State.open(cwd, .None, false)
 }

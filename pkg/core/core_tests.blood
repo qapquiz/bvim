@@ -207,7 +207,8 @@ test "LSP keybindings emit hover definition completion and diagnostic requests" 
     assert ed.feed_keys(" ff") == .OpenPicker { kind: 0 }
     assert ed.feed_keys(" fb") == .OpenPicker { kind: 1 }
     assert ed.feed_keys(" fw") == .OpenPicker { kind: 2 }
-    assert ed.feed_keys(" e") == .OpenExplorer
-    assert ed.feed_keys("-") == .OpenExplorer
-    assert ed.feed_keys(":Ex<CR>") == .OpenExplorer
+    assert ed.feed_keys(" ee") == .OpenExplorer { from_file: false }
+    assert ed.feed_keys(" ef") == .OpenExplorer { from_file: true }
+    assert ed.feed_keys("-") == .OpenExplorer { from_file: true }
+    assert ed.feed_keys(":Ex<CR>") == .OpenExplorer { from_file: true }
 }

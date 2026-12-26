@@ -48,6 +48,7 @@ priv enum Awaiting {
     WinCmd,
     Leader,
     LeaderFind,
+    LeaderExplore,
     BracketNext,
     BracketPrev,
 }
@@ -79,7 +80,7 @@ pub enum IoRequest {
     ReloadConfig,
     SetTheme { light: bool },
     OpenTerminal { cmd: Option<str> },
-    OpenExplorer,
+    OpenExplorer { from_file: bool },
 }
 
 @derive(Copy)
@@ -829,8 +830,24 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                     return .None
                 }
                 if ch == 101 {
-                    // <Space>e: mini.files-style Miller-column explorer
-                    return .OpenExplorer
+                    // <Space>e: explorer prefix (<Space>ee cwd, <Space>ef current file)
+                    ed.awaiting = .LeaderExplore
+                    return .None
+                }
+            }
+            return .None
+        },
+        .LeaderExplore => {
+            ed.awaiting = .None
+            clear_pending(mut ed)
+            if key.code is .Char { ch } && !key.ctrl && !key.alt {
+                if ch == 101 {
+                    // <Space>ee: explorer from cwd
+                    return .OpenExplorer { from_file: false }
+                }
+                if ch == 102 {
+                    // <Space>ef: explorer from current file
+                    return .OpenExplorer { from_file: true }
                 }
             }
             return .None
@@ -1525,7 +1542,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     if ch == 45 && ed.pending_op is .None {
         // -: open mini.files-style explorer in current file's directory
         clear_pending(mut ed)
-        return .OpenExplorer
+        return .OpenExplorer { from_file: true }
     }
     if ch == 32 && ed.pending_op is .None {
         // <Space> leader prefix
@@ -1996,7 +2013,7 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
         return .SetTheme { light: false }
     }
     if cmd == "Ex" || cmd == "Explorer" || cmd == "FilesTree" {
-        return .OpenExplorer
+        return .OpenExplorer { from_file: true }
     }
     if cmd == "term" || cmd == "terminal" {
         return .OpenTerminal { cmd: .None }
