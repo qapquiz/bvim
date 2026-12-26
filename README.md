@@ -206,7 +206,7 @@ command = "./plugins/hello/hello"
   - `.OpenFile { path }` — open or switch to a file
 - **Lifecycle events:** `"BufOpen"`, `"BufSave"`.
 
-See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete working example, and [docs/plugin-plan.md](docs/plugin-plan.md) for the wire-level JSON-RPC 2.0 specification (any executable speaking this protocol over stdio can also act as a `bvim` plugin).
+See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete working example, [docs/plugin-plan.md](docs/plugin-plan.md) for the wire-level JSON-RPC 2.0 specification (any executable speaking this protocol over stdio can also act as a `bvim` plugin), and the bundled AI agent skill at [.agents/skills/bvim-plugin/SKILL.md](.agents/skills/bvim-plugin/SKILL.md) for guided plugin scaffolding and verification.
 
 ## Keybindings & Commands
 
@@ -244,6 +244,8 @@ bvim/
     └── plugin/              # bvim.plugin — JSON-RPC 2.0 plugin protocol, SDK & host manager
 ├── plugins/
 │   └── wordcount/           # Example Blood plugin (:WordCount, :SortLines)
+├── .agents/skills/
+│   └── bvim-plugin/         # Agent skill for developing & testing bvim plugins
 └── docs/
     └── plugin-plan.md       # Out-of-process Blood plugin architecture & protocol
 ```
