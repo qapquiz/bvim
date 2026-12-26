@@ -1,0 +1,116 @@
+namespace bvim.plugin
+
+/// Run a Blood plugin over `Content-Length`-framed JSON-RPC 2.0 on stdin/stdout.
+///
+/// Plugin authors pass their `Manifest`, a command handler `(name, args, ctx) -> Vec<Action>`,
+/// and an event handler `(event_kind, ctx) -> Vec<Action>`. Exits cleanly on `plugin/shutdown`
+/// or stdin EOF.
+pub fn run_stdio(
+    manifest: Manifest,
+    on_command: (str, str, Context) -> Vec<Action>,
+    on_event: (str, Context) -> Vec<Action>,
+) needs { std.sys.Stdio } {
+    let framer = Framer.new()
+    let read_buf = std.bytes.Bytes.with_capacity(8192)
+    let running: bool = true
+
+    while running {
+        read_buf.clear()
+        let read_res = try std.sys.Stdio.read_in(mut read_buf)
+        let n: u64 = match read_res {
+            .Ok(cnt) => cnt,
+            .Err(_) => break,
+        }
+        if n == 0 {
+            break
+        }
+        framer.push(read_buf.view_of())
+        while framer.next_message() is .Some(raw_msg) {
+            let bytes = std.bytes.of_str(raw_msg)
+            let parsed: Option<jsonrpc.Message> = try jsonrpc.parse_message_bytes(bytes.view_of())
+            let .Some(msg) = parsed else {
+                continue
+            }
+            match msg {
+                .Request { request } => {
+                    if request.method == "plugin/init" {
+                        let res_json = encode_manifest_json(manifest)
+                        write_result(request.id, res_json)
+                    } else if request.method == "plugin/command" {
+                        let actions = dispatch_command_params(request.params, on_command)
+                        write_result(request.id, encode_actions_json(actions))
+                    } else {
+                        let out = std.bytes.Bytes.with_capacity(64)
+                        jsonrpc.encode_result_null_into(request.id, mut out)
+                        write_framed(out.to_str() ?? "")
+                    }
+                },
+                .Notification { notification } => {
+                    if notification.method == "plugin/shutdown" {
+                        running = false
+                        break
+                    }
+                    if notification.method == "plugin/event" {
+                        let actions = dispatch_event_params(notification.params, on_event)
+                        if !actions.is_empty() {
+                            write_framed(build_apply_notification(actions))
+                        }
+                    }
+                },
+                .Response { .. } => {},
+            }
+        }
+    }
+}
+
+priv fn dispatch_command_params(
+    params_opt: Option<str>,
+    on_command: (str, str, Context) -> Vec<Action>,
+) -> Vec<Action> {
+    let .Some(pjson) = params_opt else {
+        return []
+    }
+    let bytes = std.bytes.of_str(pjson)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let name: str = (try root.str_or("name", "")).ok() ?? ""
+    let args: str = (try root.str_or("args", "")).ok() ?? ""
+    let ctx: Context = match (try root.opt_field("context")).ok() {
+        .Some(.Some(cc)) => parse_context_cursor(cc),
+        _ => Context { buf_id: 0, path: .None, line: 0, col: 0, text: "" },
+    }
+    on_command(name, args, ctx)
+}
+
+priv fn dispatch_event_params(
+    params_opt: Option<str>,
+    on_event: (str, Context) -> Vec<Action>,
+) -> Vec<Action> {
+    let .Some(pjson) = params_opt else {
+        return []
+    }
+    let bytes = std.bytes.of_str(pjson)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind: str = (try root.str_or("kind", "")).ok() ?? ""
+    let ctx: Context = match (try root.opt_field("context")).ok() {
+        .Some(.Some(cc)) => parse_context_cursor(cc),
+        _ => Context { buf_id: 0, path: .None, line: 0, col: 0, text: "" },
+    }
+    on_event(kind, ctx)
+}
+
+priv fn write_result(id: jsonrpc.Id, result_json: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 64)
+    let encoded: Option<()> = try jsonrpc.encode_result_raw_into(id, result_json, mut out)
+    if encoded is .Some(_) {
+        write_framed(out.to_str() ?? "")
+    }
+}
+
+priv fn write_framed(payload: str) needs { std.sys.Stdio } {
+    if payload.is_empty() {
+        return
+    }
+    let framed = encode_frame(payload)
+    let written: Option<()> = try std.sys.Stdio.write_out(framed.view_of())
+    let _ = written
+}

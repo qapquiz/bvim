@@ -1,0 +1,11 @@
+/// `bvim.plugin`: out-of-process JSON-RPC 2.0 plugin protocol, host process manager,
+/// and zero-boilerplate Blood plugin SDK (`run_stdio`).
+Package {
+    name: "bvim.plugin"
+    version: "0.1.0"
+    caps: [.Process, .Stdio]
+    test_caps: [.Process, .Stdio]
+    deps: [
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

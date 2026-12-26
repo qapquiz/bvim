@@ -11,5 +11,6 @@ Workspace {
         "pkg/config"
         "pkg/term_pane"
         "pkg/explorer"
+        "pkg/plugin"
     ]
 }

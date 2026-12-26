@@ -1,0 +1,289 @@
+namespace bvim.plugin
+
+/// One Ex command exported by a plugin (invoked as `:Name [args]`).
+@derive(std.Eq, std.Show)
+pub struct CommandSpec {
+    pub name: str,
+    pub description: str,
+}
+
+/// Plugin metadata returned from `plugin/init`.
+@derive(std.Eq, std.Show)
+pub struct Manifest {
+    pub name: str,
+    pub version: str,
+    pub commands: Vec<CommandSpec>,
+    pub events: Vec<str>,
+}
+
+/// Snapshot of the active buffer passed to plugin command and event handlers.
+@derive(std.Eq, std.Show)
+pub struct Context {
+    pub buf_id: u64,
+    pub path: Option<str>,
+    pub line: u64,
+    pub col: u64,
+    pub text: str,
+}
+
+/// Declarative, atomic editor action returned by a plugin.
+@derive(std.Eq, std.Show)
+pub enum Action {
+    Notify { message: str, is_error: bool },
+    ShowPopup { title: str, text: str },
+    InsertText { text: str },
+    ReplaceBuffer { text: str },
+    ReplaceRange { start_byte: u64, end_byte: u64, text: str },
+    Goto { line: u64, col: u64 },
+    OpenFile { path: str },
+}
+
+priv fn push_jstr(mut out: std.bytes.Bytes, s: str) {
+    let opts = std.json.PutStrOptions { escape_del: false, escape_non_ascii: false }
+    std.json.push_str_with(mut out, s, opts)
+}
+
+pub fn encode_manifest_json(m: Manifest) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"name\":")
+    push_jstr(mut out, m.name)
+    out.push_str(",\"version\":")
+    push_jstr(mut out, m.version)
+    out.push_str(",\"commands\":[")
+    let i: u64 = 0
+    while i < m.commands.len() {
+        if i > 0 { out.push_byte(44) }
+        out.push_str("{\"name\":")
+        push_jstr(mut out, m.commands[i].name)
+        out.push_str(",\"description\":")
+        push_jstr(mut out, m.commands[i].description)
+        out.push_byte(125)
+        i += 1
+    }
+    out.push_str("],\"events\":[")
+    let j: u64 = 0
+    while j < m.events.len() {
+        if j > 0 { out.push_byte(44) }
+        push_jstr(mut out, m.events[j])
+        j += 1
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn parse_manifest_json(raw: str) -> Option<Manifest> {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let name: str = (try root.str_or("name", "")).ok() ?? ""
+    if name.is_empty() {
+        return .None
+    }
+    let version: str = (try root.str_or("version", "0.0.0")).ok() ?? "0.0.0"
+    let commands: Vec<CommandSpec> = []
+    if (try root.opt_field("commands")).ok() is .Some(.Some(arr)) {
+        let cur = arr
+        loop {
+            let elem: Option<Option<std.json.Cursor>> = try cur.next_elem()
+            let .Some(.Some(ec)) = elem else { break }
+            let cname: str = (try ec.str_or("name", "")).ok() ?? ""
+            if !cname.is_empty() {
+                let desc: str = (try ec.str_or("description", "")).ok() ?? ""
+                commands.push(CommandSpec { name: cname, description: desc })
+            }
+        }
+    }
+    let events: Vec<str> = []
+    if (try root.opt_field("events")).ok() is .Some(.Some(arr)) {
+        let cur = arr
+        loop {
+            let elem: Option<Option<std.json.Cursor>> = try cur.next_elem()
+            let .Some(.Some(ec)) = elem else { break }
+            if (try ec.as_str()).ok() is .Some(ev) {
+                events.push(ev)
+            }
+        }
+    }
+    .Some(Manifest { name, version, commands: move commands, events: move events })
+}
+
+pub fn encode_context_into(mut out: std.bytes.Bytes, ctx: Context) {
+    out.push_str("{\"buf_id\":")
+    out.push_u64(ctx.buf_id)
+    out.push_str(",\"path\":")
+    match ctx.path {
+        .Some(p) => push_jstr(mut out, p),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"line\":")
+    out.push_u64(ctx.line)
+    out.push_str(",\"col\":")
+    out.push_u64(ctx.col)
+    out.push_str(",\"text\":")
+    push_jstr(mut out, ctx.text)
+    out.push_byte(125)
+}
+
+pub fn parse_context_cursor(c: std.json.Cursor) -> Context {
+    let buf_id: u64 = (try c.u64_or("buf_id", 0)).ok() ?? 0
+    let path: Option<str> = match (try c.opt_str("path")).ok() {
+        .Some(.Some(p)) => .Some(p),
+        _ => .None,
+    }
+    let line: u64 = (try c.u64_or("line", 0)).ok() ?? 0
+    let col: u64 = (try c.u64_or("col", 0)).ok() ?? 0
+    let text: str = (try c.str_or("text", "")).ok() ?? ""
+    Context { buf_id, path, line, col, text }
+}
+
+pub fn encode_actions_json(actions: Vec<Action>) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"actions\":[")
+    let i: u64 = 0
+    while i < actions.len() {
+        if i > 0 { out.push_byte(44) }
+        match actions[i] {
+            .Notify { message, is_error } => {
+                out.push_str("{\"kind\":\"notify\",\"message\":")
+                push_jstr(mut out, message)
+                out.push_str(",\"is_error\":")
+                out.push_str(if is_error { "true}" } else { "false}" })
+            },
+            .ShowPopup { title, text } => {
+                out.push_str("{\"kind\":\"show_popup\",\"title\":")
+                push_jstr(mut out, title)
+                out.push_str(",\"text\":")
+                push_jstr(mut out, text)
+                out.push_byte(125)
+            },
+            .InsertText { text } => {
+                out.push_str("{\"kind\":\"insert_text\",\"text\":")
+                push_jstr(mut out, text)
+                out.push_byte(125)
+            },
+            .ReplaceBuffer { text } => {
+                out.push_str("{\"kind\":\"replace_buffer\",\"text\":")
+                push_jstr(mut out, text)
+                out.push_byte(125)
+            },
+            .ReplaceRange { start_byte, end_byte, text } => {
+                out.push_str("{\"kind\":\"replace_range\",\"start_byte\":")
+                out.push_u64(start_byte)
+                out.push_str(",\"end_byte\":")
+                out.push_u64(end_byte)
+                out.push_str(",\"text\":")
+                push_jstr(mut out, text)
+                out.push_byte(125)
+            },
+            .Goto { line, col } => {
+                out.push_str("{\"kind\":\"goto\",\"line\":")
+                out.push_u64(line)
+                out.push_str(",\"col\":")
+                out.push_u64(col)
+                out.push_byte(125)
+            },
+            .OpenFile { path } => {
+                out.push_str("{\"kind\":\"open_file\",\"path\":")
+                push_jstr(mut out, path)
+                out.push_byte(125)
+            },
+        }
+        i += 1
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"actions\":[]}"
+}
+
+pub fn parse_actions_json(raw: str) -> Vec<Action> {
+    let out: Vec<Action> = []
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let arr_opt: Option<Option<std.json.Cursor>> = try root.opt_field("actions")
+    let .Some(.Some(arr)) = arr_opt else {
+        return out
+    }
+    let cur = arr
+    loop {
+        let elem: Option<Option<std.json.Cursor>> = try cur.next_elem()
+        let .Some(.Some(ac)) = elem else { break }
+        let kind: str = (try ac.str_or("kind", "")).ok() ?? ""
+        if kind == "notify" {
+            let message: str = (try ac.str_or("message", "")).ok() ?? ""
+            let is_error: bool = (try ac.bool_or("is_error", false)).ok() ?? false
+            out.push(.Notify { message, is_error })
+        } else if kind == "show_popup" {
+            let title: str = (try ac.str_or("title", "Plugin")).ok() ?? "Plugin"
+            let text: str = (try ac.str_or("text", "")).ok() ?? ""
+            out.push(.ShowPopup { title, text })
+        } else if kind == "insert_text" {
+            let text: str = (try ac.str_or("text", "")).ok() ?? ""
+            out.push(.InsertText { text })
+        } else if kind == "replace_buffer" {
+            let text: str = (try ac.str_or("text", "")).ok() ?? ""
+            out.push(.ReplaceBuffer { text })
+        } else if kind == "replace_range" {
+            let start_byte: u64 = (try ac.u64_or("start_byte", 0)).ok() ?? 0
+            let end_byte: u64 = (try ac.u64_or("end_byte", 0)).ok() ?? 0
+            let text: str = (try ac.str_or("text", "")).ok() ?? ""
+            out.push(.ReplaceRange { start_byte, end_byte, text })
+        } else if kind == "goto" {
+            let line: u64 = (try ac.u64_or("line", 0)).ok() ?? 0
+            let col: u64 = (try ac.u64_or("col", 0)).ok() ?? 0
+            out.push(.Goto { line, col })
+        } else if kind == "open_file" {
+            let path: str = (try ac.str_or("path", "")).ok() ?? ""
+            if !path.is_empty() {
+                out.push(.OpenFile { path })
+            }
+        }
+    }
+    out
+}
+
+pub fn build_init_request(id: i64, cwd: str) -> str {
+    let p = std.bytes.Bytes.with_capacity(128)
+    p.push_str("{\"version\":1,\"cwd\":")
+    push_jstr(mut p, cwd)
+    p.push_byte(125)
+    let out = std.bytes.Bytes.with_capacity(256)
+    let res = try jsonrpc.encode_request_raw_into(jsonrpc.Id.Int { value: id }, "plugin/init", .Some(p.to_str() ?? "{}"), mut out)
+    if res.is_ok() { out.to_str() ?? "" } else { "" }
+}
+
+pub fn build_command_request(id: i64, name: str, args: str, ctx: Context) -> str {
+    let p = std.bytes.Bytes.with_capacity(ctx.text.len() + 128)
+    p.push_str("{\"name\":")
+    push_jstr(mut p, name)
+    p.push_str(",\"args\":")
+    push_jstr(mut p, args)
+    p.push_str(",\"context\":")
+    encode_context_into(mut p, ctx)
+    p.push_byte(125)
+    let out = std.bytes.Bytes.with_capacity(p.len() + 96)
+    let res = try jsonrpc.encode_request_raw_into(jsonrpc.Id.Int { value: id }, "plugin/command", .Some(p.to_str() ?? "{}"), mut out)
+    if res.is_ok() { out.to_str() ?? "" } else { "" }
+}
+
+pub fn build_event_notification(kind: str, ctx: Context) -> str {
+    let p = std.bytes.Bytes.with_capacity(ctx.text.len() + 128)
+    p.push_str("{\"kind\":")
+    push_jstr(mut p, kind)
+    p.push_str(",\"context\":")
+    encode_context_into(mut p, ctx)
+    p.push_byte(125)
+    let out = std.bytes.Bytes.with_capacity(p.len() + 96)
+    let res = try jsonrpc.encode_notification_raw_into("plugin/event", .Some(p.to_str() ?? "{}"), mut out)
+    if res.is_ok() { out.to_str() ?? "" } else { "" }
+}
+
+pub fn build_apply_notification(actions: Vec<Action>) -> str {
+    let params = encode_actions_json(actions)
+    let out = std.bytes.Bytes.with_capacity(params.len() + 64)
+    let res = try jsonrpc.encode_notification_raw_into("editor/apply", .Some(params), mut out)
+    if res.is_ok() { out.to_str() ?? "" } else { "" }
+}
+
+pub fn build_shutdown_notification() -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    jsonrpc.encode_notification_no_params_into("plugin/shutdown", mut out)
+    out.to_str() ?? ""
+}

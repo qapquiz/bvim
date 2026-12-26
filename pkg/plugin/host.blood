@@ -1,0 +1,279 @@
+namespace bvim.plugin
+
+/// One running out-of-process plugin child (`std.sys.PipeChild`).
+/// Structurally linear via `child`: call `Process.shutdown(move p)` on teardown.
+pub struct Process {
+    pub config_name: str,
+    pub manifest: Manifest,
+    pub initialized: bool,
+    pub alive: bool,
+    priv child: std.sys.PipeChild,
+    priv framer: Framer,
+    priv scratch: std.bytes.Bytes,
+    priv next_id: i64,
+    priv init_id: i64,
+}
+
+/// Spawn a plugin executable over stdio and send `plugin/init`.
+pub fn Process.spawn(
+    config_name: str,
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+) -> Process needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let child = std.sys.spawn_stdin(cmd)?
+    let init_req = build_init_request(1, cwd)
+    let p = Process {
+        config_name: config_name.clone(),
+        manifest: Manifest { name: config_name.clone(), version: "0.0.0", commands: [], events: [] },
+        initialized: false,
+        alive: true,
+        child: move child,
+        framer: Framer.new(),
+        scratch: std.bytes.Bytes.with_capacity(8192),
+        next_id: 2,
+        init_id: 1,
+    }
+    let _ = p.send_raw(init_req)
+    p
+}
+
+priv fn Process.send_raw(mut p: Process, payload: str) -> bool needs { std.sys.Process } {
+    if !p.alive || payload.is_empty() {
+        return false
+    }
+    let framed = encode_frame(payload)
+    let res = try p.child.write_all(framed.view_of())
+    match res {
+        .Ok(_) => true,
+        .Err(_) => {
+            p.alive = false
+            false
+        },
+    }
+}
+
+pub fn Process.handles_command(p: Process, name: str) -> bool {
+    if !p.alive || !p.initialized {
+        return false
+    }
+    for c in p.manifest.commands {
+        if c.name == name {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Process.subscribes_event(p: Process, kind: str) -> bool {
+    if !p.alive || !p.initialized {
+        return false
+    }
+    for e in p.manifest.events {
+        if e == kind {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Process.send_command(mut p: Process, name: str, args: str, ctx: Context) -> bool needs { std.sys.Process } {
+    if !p.alive || !p.initialized {
+        return false
+    }
+    let id = p.next_id
+    p.next_id += 1
+    p.send_raw(build_command_request(id, name, args, ctx))
+}
+
+pub fn Process.send_event(mut p: Process, kind: str, ctx: Context) -> bool needs { std.sys.Process } {
+    if !p.subscribes_event(kind) {
+        return false
+    }
+    p.send_raw(build_event_notification(kind, ctx))
+}
+
+/// Non-blocking (`timeout_ns == 0`) or bounded poll of plugin stdout, returning any emitted `Action`s.
+pub fn Process.poll_actions(mut p: Process, timeout_ns: u64) -> Vec<Action> needs { std.sys.Process } {
+    let out: Vec<Action> = []
+    if !p.alive {
+        return out
+    }
+    let cur_to = timeout_ns
+    let reads: u64 = 0
+    while reads < 16 {
+        p.scratch.clear()
+        let res = try p.child.read_within(mut p.scratch, cur_to)
+        match res {
+            .Ok(n) => {
+                if n == 0 {
+                    p.alive = false
+                    break
+                }
+                p.framer.push(p.scratch.view_of())
+                cur_to = 0
+                reads += 1
+            },
+            .Err(err) => {
+                if err.kind != .TimedOut && err.kind != .WouldBlock {
+                    p.alive = false
+                }
+                break
+            },
+        }
+    }
+
+    while p.framer.next_message() is .Some(raw_msg) {
+        let bytes = std.bytes.of_str(raw_msg)
+        let parsed: Option<jsonrpc.Message> = try jsonrpc.parse_message_bytes(bytes.view_of())
+        let .Some(msg) = parsed else {
+            continue
+        }
+        match msg {
+            .Response { response } => {
+                match response.outcome {
+                    .Error { error } => {
+                        out.push(.Notify { message: "plugin ${p.manifest.name}: ${error.message}", is_error: true })
+                    },
+                    .Result { raw } => {
+                        let is_init = response.id == (jsonrpc.Id.Int { value: p.init_id })
+                        if is_init && !p.initialized {
+                            if parse_manifest_json(raw) is .Some(mf) {
+                                p.manifest = move mf
+                                p.initialized = true
+                            }
+                        } else {
+                            let acts = parse_actions_json(raw)
+                            out.append_move(move acts)
+                        }
+                    },
+                }
+            },
+            .Notification { notification } => {
+                if notification.method == "editor/apply" {
+                    if notification.params is .Some(pjson) {
+                        let acts = parse_actions_json(pjson)
+                        out.append_move(move acts)
+                    }
+                }
+            },
+            .Request { .. } => {},
+        }
+    }
+    out
+}
+
+pub fn Process.shutdown(move p: Process) needs { std.sys.Process } {
+    if p.alive {
+        let _ = p.send_raw(build_shutdown_notification())
+        p.child.close_stdin()
+    }
+    p.child.abort()
+}
+
+/// Manages all running out-of-process plugins for an editor session.
+/// Structurally linear via `procs`: call `Manager.shutdown_all(move m)` on exit.
+pub struct Manager {
+    priv procs: Vec<Process>,
+}
+
+pub fn Manager.new() -> Manager {
+    Manager { procs: Vec.new_linear<Process>() }
+}
+
+pub fn Manager.count(m: Manager) -> u64 {
+    m.procs.len_linear()
+}
+
+pub fn Manager.is_empty(m: Manager) -> bool {
+    m.procs.is_empty_linear()
+}
+
+/// Spawn and register a plugin process. Returns `.Err(msg)` on spawn failure.
+pub fn Manager.spawn_plugin(
+    mut m: Manager,
+    name: str,
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+) -> Result<(), str> needs { std.sys.Process } {
+    let spawned = try Process.spawn(name, program, args, cwd)
+    match move spawned {
+        .Ok(p) => {
+            m.procs.push_linear(move p)
+            .Ok(())
+        },
+        .Err(_) => .Err("failed to start plugin '$name' ($program)"),
+    }
+}
+
+/// Poll all running plugins (non-blocking when `timeout_ns == 0`) and collect all actions.
+pub fn Manager.poll_all(mut m: Manager, timeout_ns: u64) -> Vec<Action> needs { std.sys.Process } {
+    let out: Vec<Action> = []
+    let n = m.procs.len_linear()
+    let i: u64 = 0
+    while i < n {
+        let acts = m.procs[i].poll_actions(timeout_ns)
+        out.append_move(move acts)
+        i += 1
+    }
+    out
+}
+
+/// Dispatch `:Name args` to the first plugin that registered `Name`. Returns `true` if handled.
+pub fn Manager.dispatch_command(mut m: Manager, name: str, args: str, ctx: Context) -> bool needs { std.sys.Process } {
+    let n = m.procs.len_linear()
+    let i: u64 = 0
+    while i < n {
+        if m.procs[i].handles_command(name) {
+            return m.procs[i].send_command(name, args, ctx)
+        }
+        i += 1
+    }
+    false
+}
+
+/// Broadcast an editor event (`BufOpen`, `BufChange`, `BufSave`) to subscribed plugins.
+pub fn Manager.broadcast_event(mut m: Manager, kind: str, ctx: Context) needs { std.sys.Process } {
+    let n = m.procs.len_linear()
+    let i: u64 = 0
+    while i < n {
+        let _ = m.procs[i].send_event(kind, ctx)
+        i += 1
+    }
+}
+
+/// Human-readable summary for `:Plugins`.
+pub fn Manager.summary_text(m: Manager) -> str {
+    let n = m.procs.len_linear()
+    if n == 0 {
+        return "No plugins loaded (configure [[plugins]] in config.toml)"
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let p = m.procs[i]
+        if i > 0 { out.push_byte(10) }
+        let state = if !p.alive { "crashed" } else if p.initialized { "ready" } else { "starting" }
+        out.push_str("${p.manifest.name} v${p.manifest.version} [$state]")
+        if !p.manifest.commands.is_empty() {
+            out.push_str(" — ")
+            let k: u64 = 0
+            while k < p.manifest.commands.len() {
+                if k > 0 { out.push_str(", ") }
+                out.push_str(":${p.manifest.commands[k].name}")
+                k += 1
+            }
+        }
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Gracefully shut down every plugin child process.
+pub fn Manager.shutdown_all(move m: Manager) needs { std.sys.Process } {
+    m.procs.drain_with { move p => p.shutdown() }
+}

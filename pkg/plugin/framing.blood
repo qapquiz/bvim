@@ -1,0 +1,123 @@
+namespace bvim.plugin
+
+/// Encode a JSON-RPC payload with an HTTP-style `Content-Length` framing header.
+pub fn encode_frame(payload: str) -> Vec<u8> {
+    let len = payload.len()
+    let header = "Content-Length: $len\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(header.len() + len)
+    out.push_str(header)
+    out.push_str(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Incremental `Content-Length` stdio stream framer.
+pub struct Framer {
+    priv buf: std.bytes.Bytes,
+}
+
+pub fn Framer.new() -> Framer {
+    Framer { buf: std.bytes.Bytes.with_capacity(4096) }
+}
+
+pub fn Framer.push(mut f: Framer, chunk: [u8]) {
+    if chunk.len > 0 {
+        f.buf.push_bytes(chunk)
+    }
+}
+
+pub fn Framer.next_message(mut f: Framer) -> Option<str> {
+    let data = f.buf.view_of()
+    let n = data.len
+    let .Some(header_end) = find_header_end(data) else {
+        return .None
+    }
+    let body_start = header_end + 4
+    let .Some(content_len) = parse_content_length(data[0..header_end]) else {
+        drop_front(mut f.buf, body_start)
+        return .None
+    }
+    if n < body_start + content_len {
+        return .None
+    }
+    let body_end = body_start + content_len
+    let msg_opt: Option<str> = try std.text.from_utf8_slice(data[body_start..body_end])
+    drop_front(mut f.buf, body_end)
+    msg_opt
+}
+
+priv fn find_header_end(data: [u8]) -> Option<u64> {
+    if data.len < 4 {
+        return .None
+    }
+    let i: u64 = 0
+    while i + 3 < data.len {
+        if data[i] == 13 && data[i + 1] == 10 && data[i + 2] == 13 && data[i + 3] == 10 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn starts_with_ci(slice: [u8], needle: str) -> bool {
+    if slice.len < needle.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < needle.len() {
+        if ascii_lower(slice[i]) != ascii_lower(needle.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_content_length(headers: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    let n = headers.len
+    while i < n {
+        let line_start = i
+        while i < n && headers[i] != 10 {
+            i += 1
+        }
+        let line_end: u64 = if i > line_start && headers[i - 1] == 13 { i - 1 } else { i }
+        if i < n {
+            i += 1
+        }
+        let line = headers[line_start..line_end]
+        if starts_with_ci(line, "content-length:") {
+            let p: u64 = 15
+            while p < line.len && (line[p] == 32 || line[p] == 9) {
+                p += 1
+            }
+            let val: u64 = 0
+            let digits: u64 = 0
+            while p < line.len && line[p] >= 48 && line[p] <= 57 {
+                val = val * 10 + (line[p] - 48).to_u64()
+                digits += 1
+                p += 1
+            }
+            if digits > 0 {
+                return .Some(val)
+            }
+        }
+    }
+    .None
+}
+
+priv fn drop_front(mut b: std.bytes.Bytes, count: u64) {
+    let total = b.len()
+    if count >= total {
+        b.clear()
+        return
+    }
+    let rem = total - count
+    let next = std.bytes.Bytes.with_capacity(rem)
+    next.push_bytes(b.view_of()[count..total])
+    b = move next
+}

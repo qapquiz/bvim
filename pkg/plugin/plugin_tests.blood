@@ -1,0 +1,39 @@
+namespace bvim.plugin
+
+test "framer handles split and coalesced plugin frames" {
+    let f = Framer.new()
+    let m1 = encode_frame("{\"jsonrpc\":\"2.0\",\"method\":\"plugin/shutdown\"}")
+    let m2 = encode_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"actions\":[]}}")
+    f.push(m1.view_of()[0..12])
+    assert f.next_message() is .None
+    f.push(m1.view_of()[12..m1.len()])
+    f.push(m2.view_of())
+    assert f.next_message() == .Some("{\"jsonrpc\":\"2.0\",\"method\":\"plugin/shutdown\"}")
+    assert f.next_message() == .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"actions\":[]}}")
+    assert f.next_message() is .None
+}
+
+test "manifest and actions encode and decode roundtrip cleanly" {
+    let mf = Manifest {
+        name: "demo",
+        version: "1.2.3",
+        commands: [
+            CommandSpec { name: "WordCount", description: "Count words" },
+            CommandSpec { name: "SortLines", description: "Sort lines" },
+        ],
+        events: ["BufSave"],
+    }
+    let raw_mf = encode_manifest_json(mf)
+    assert parse_manifest_json(raw_mf) == .Some(mf)
+
+    let acts: Vec<Action> = [
+        .Notify { message: "ok", is_error: false },
+        .ShowPopup { title: "Stats", text: "3 lines\n10 words" },
+        .ReplaceBuffer { text: "a\nb\n" },
+        .Goto { line: 4, col: 2 },
+        .OpenFile { path: "foo.blood" },
+    ]
+    let raw_acts = encode_actions_json(acts)
+    let decoded = parse_actions_json(raw_acts)
+    assert decoded == acts
+}
