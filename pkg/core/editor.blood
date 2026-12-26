@@ -47,6 +47,7 @@ priv enum Awaiting {
     MarkJump { linewise: bool },
     WinCmd,
     Leader,
+    LeaderFind,
     BracketNext,
     BracketPrev,
 }
@@ -822,15 +823,27 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
             clear_pending(mut ed)
             if key.code is .Char { ch } && !key.ctrl && !key.alt {
                 if ch == 102 {
-                    // <Space>f: find files
+                    // <Space>f: find picker prefix (<Space>ff, <Space>fb, <Space>fw)
+                    ed.awaiting = .LeaderFind
+                    return .None
+                }
+            }
+            return .None
+        },
+        .LeaderFind => {
+            ed.awaiting = .None
+            clear_pending(mut ed)
+            if key.code is .Char { ch } && !key.ctrl && !key.alt {
+                if ch == 102 {
+                    // <Space>ff: find files
                     return .OpenPicker { kind: 0 }
                 }
                 if ch == 98 {
-                    // <Space>b: switch buffer
+                    // <Space>fb: find buffers
                     return .OpenPicker { kind: 1 }
                 }
-                if ch == 103 {
-                    // <Space>g: live grep
+                if ch == 119 {
+                    // <Space>fw: live grep (find words)
                     return .OpenPicker { kind: 2 }
                 }
             }

@@ -69,7 +69,7 @@ args = ["lsp"]
 | **Undo, Repeat & Registers** | `u`, `<C-r>`, `.`, `"{reg}` |
 | **Marks & Jump List** | `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>` |
 | **Buffers & Splits** | `:e <file>`, `:enew`, `:bn`, `:bp`, `:b <n>`, `:bd[!]`, `:ls`, `:vsplit [file]`, `:split [file]`, `<C-w>v/s/h/j/k/l/w/q/=` |
-| **Fuzzy Picker** | `<C-p>` / `<Space>f` / `:Files`, `<Space>b` / `:Buffers`, `<Space>g` / `:Grep` |
+| **Fuzzy Picker** | `<Space>ff` / `<C-p>` / `:Files`, `<Space>fb` / `:Buffers`, `<Space>fw` / `:Grep` |
 | **LSP** | `K` / `:Hover`, `gd` / `:Def`, `<C-n>` / `<C-Space>` (Insert completion), `]d` / `[d` (next/prev diagnostic) |
 | **Search & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set theme=light\|dark`, `:reload` |
 | **Embedded Terminal** | `:term [cmd]` / `:terminal [cmd]`, `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close), `<Esc>` (focus editor) |
