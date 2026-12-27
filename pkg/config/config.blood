@@ -54,6 +54,28 @@ pub fn FormatSettings.default() -> FormatSettings {
     }
 }
 
+/// When to display the top buffer tabline (`mini.tabline`-style).
+@derive(std.Eq, std.Show, Copy)
+pub enum TablineShow {
+    Never,
+    Auto,
+    Always,
+}
+
+/// Top buffer tabline configuration under `[tabline]`.
+@derive(std.Eq, std.Show, Copy)
+pub struct TablineSettings {
+    pub show: TablineShow,
+    pub show_numbers: bool,
+}
+
+pub fn TablineSettings.default() -> TablineSettings {
+    TablineSettings {
+        show: .Auto,
+        show_numbers: false,
+    }
+}
+
 /// Validated configuration error with human-readable message.
 @derive(std.Eq, std.Show)
 pub struct Error {
@@ -74,6 +96,7 @@ pub struct Settings {
     pub insert_keymaps: Vec<KeymapEntry>,
     pub plugins: Vec<PluginConfig>,
     pub format: FormatSettings,
+    pub tabline: TablineSettings,
 }
 
 pub fn Settings.default() -> Settings {
@@ -89,6 +112,7 @@ pub fn Settings.default() -> Settings {
         insert_keymaps: [],
         plugins: [],
         format: FormatSettings.default(),
+        tabline: TablineSettings.default(),
     }
 }
 
@@ -121,6 +145,8 @@ pub fn parse_settings(text: str) -> Settings fails { Error } {
             parse_plugins_section(mut settings, entry.value)?
         } else if entry.key == "format" {
             parse_format_section(mut settings, entry.value)?
+        } else if entry.key == "tabline" {
+            parse_tabline_section(mut settings, entry.value)?
         } else {
             fail Error { message: "unknown top-level section [${entry.key}]" }
         }
@@ -326,6 +352,30 @@ priv fn parse_format_section(mut settings: Settings, val: toml.Value) fails { Er
                 fail Error { message: "format.$lang.command is required" }
             }
             settings.format.formatters.insert(move lang, FormatterConfig { command, args: move args, enabled })
+        }
+    }
+}
+
+priv fn parse_tabline_section(mut settings: Settings, val: toml.Value) fails { Error } {
+    let toml.Value.Table { entries } = val else {
+        fail Error { message: "[tabline] must be a table" }
+    }
+    for entry in entries {
+        if entry.key == "show" {
+            let mode = expect_str("tabline.show", entry.value)?
+            if mode == "auto" {
+                settings.tabline.show = .Auto
+            } else if mode == "always" {
+                settings.tabline.show = .Always
+            } else if mode == "never" {
+                settings.tabline.show = .Never
+            } else {
+                fail Error { message: "unknown tabline.show '$mode' (expected 'auto', 'always', or 'never')" }
+            }
+        } else if entry.key == "show_numbers" {
+            settings.tabline.show_numbers = expect_bool("tabline.show_numbers", entry.value)?
+        } else {
+            fail Error { message: "unknown key tabline.${entry.key}" }
         }
     }
 }

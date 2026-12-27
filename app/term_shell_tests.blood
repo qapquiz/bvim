@@ -68,17 +68,23 @@ test "MemFs integration opens edits writes and quits cleanly" {
 
 test "render_editor draws side-by-side split panes with vertical divider" {
     let ed = bvim.core.Editor.from_str("left buffer", .Some("left.blood"))
-    ed.set_viewport(6, 41)
+    ed.set_viewport(5, 41)
     let _ = ed.feed_keys(":vsplit<CR>")
     ed.load_file_contents("right buffer", "right.blood")
 
     let g = terminal.new_grid(41, 8)
     render_editor(mut g, ed, dark_palette())
 
-    let row0 = grid_row_text(g, 0)
-    assert row0.contains("left buffer")
-    assert row0.contains("│")
-    assert row0.contains("right buffer")
+    // 2 open buffers automatically show the top buffer tabline on row 0
+    let tab_row = grid_row_text(g, 0)
+    assert tab_row.contains("left.blood")
+    assert tab_row.contains("right.blood")
+
+    // Split panes render below the tabline on row 1 with vertical divider
+    let row1 = grid_row_text(g, 1)
+    assert row1.contains("left buffer")
+    assert row1.contains("│")
+    assert row1.contains("right buffer")
     let status = grid_row_text(g, 6)
     assert status.contains("left.blood")
     assert status.contains("right.blood")
@@ -129,7 +135,7 @@ test "render_editor_with_git draws diff signs and branch status" {
     gutters.insert(id, move gg)
 
     let g = terminal.new_grid(50, 6)
-    render_editor_full(mut g, ed, gutters, LspUiState.new(), 0, dark_palette())
+    render_editor_full(mut g, ed, gutters, LspUiState.new(), 0, bvim.config.TablineSettings.default(), dark_palette())
 
     assert grid_row_text(g, 1).starts_with("~")
     assert grid_row_text(g, 2).starts_with("+")
@@ -159,7 +165,7 @@ test "render_editor_full renders LSP diagnostics undercurl hover card and comple
     let palette = dark_palette()
     let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
     let g = terminal.new_grid(60, 10)
-    render_editor_full(mut g, ed, gutters, lsp_ui, 0, palette)
+    render_editor_full(mut g, ed, gutters, lsp_ui, 0, bvim.config.TablineSettings.default(), palette)
 
     // Gutter shows E, undercurl applied on `unknown_fn`, message line shows diagnostic, hover box visible
     assert grid_row_text(g, 0).starts_with("E")
@@ -246,11 +252,102 @@ test "apply_plugin_actions mutates buffer and renders titled plugin popup" {
 
         let g = terminal.new_grid(60, 10)
         let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
-        render_editor_full(mut g, ed, gutters, lsp_ui, 0, dark_palette())
+        render_editor_full(mut g, ed, gutters, lsp_ui, 0, bvim.config.TablineSettings.default(), dark_palette())
         let all = grid_text(g)
         assert all.contains("WordCount")
         assert all.contains("Lines: 2")
     }
+}
+
+test "tabline disambiguates duplicate basenames and unnamed buffers" {
+    let ed = bvim.core.Editor.from_str("a", .Some("pkg/core/package.blood"))
+    ed.load_file_contents("b", "pkg/text/package.blood")
+    ed.load_file_contents("c", "README.md")
+    let _ = ed.open_buffer("u1", .None)
+    let _ = ed.open_buffer("u2", .None)
+
+    let names = disambiguate_buffer_names(ed.buffers)
+    assert names.len() == 5
+    assert names[0] == "core/package.blood"
+    assert names[1] == "text/package.blood"
+    assert names[2] == "README.md"
+    assert names[3] == "[No Name]"
+    assert names[4] == "[No Name 2]"
+}
+
+test "tabline tracks current visible hidden modified states and hit testing" {
+    let ed = bvim.core.Editor.from_str("alpha", .Some("alpha.blood"))
+    ed.load_file_contents("beta", "beta.blood")
+    let _ = ed.feed_keys("i!<Esc>")
+    // Split so beta.blood stays visible in left pane, then open gamma.blood in right pane
+    let _ = ed.feed_keys(":vsplit<CR>")
+    ed.load_file_contents("gamma", "gamma.blood")
+
+    let cfg = bvim.config.TablineSettings { show: .Auto, show_numbers: true }
+    let layout = compute_tabline(ed, cfg, 80)
+    assert !layout.trunc_left
+    assert !layout.trunc_right
+    assert layout.tabs.len() == 3
+
+    assert layout.tabs[0].state == .Hidden
+    assert layout.tabs[0].text == " 1: alpha.blood "
+    assert layout.tabs[1].state == .VisibleModified
+    assert layout.tabs[1].text == " 2: beta.blood + "
+    assert layout.tabs[2].state == .Current
+    assert layout.tabs[2].text == " 3: gamma.blood "
+
+    // Click hit testing resolves each tab column range and empty trailing fill
+    assert layout.hit_test(layout.tabs[0].x_start) == .Buffer { idx: 0 }
+    assert layout.hit_test(layout.tabs[1].x_start + 2) == .Buffer { idx: 1 }
+    assert layout.hit_test(layout.tabs[2].x_start) == .Buffer { idx: 2 }
+    assert layout.hit_test(79) == .None
+
+    // Headless render applies distinct styles and shifts editor cursor down 1 row
+    let palette = dark_palette()
+    let g = terminal.new_grid(80, 10)
+    render_editor_full(mut g, ed, Map.new<u64, bvim.git_gutter.Gutter>(), LspUiState.new(), 0, cfg, palette)
+    assert terminal.cell_style(g, layout.tabs[0].x_start, 0) == palette.tab_hidden
+    assert terminal.cell_style(g, layout.tabs[1].x_start, 0) == palette.tab_visible_mod
+    assert terminal.cell_style(g, layout.tabs[2].x_start, 0) == palette.tab_current
+    assert terminal.cell_style(g, 79, 0) == palette.tab_fill
+    assert g.cursor_row == 1
+}
+
+test "tabline centers active buffer and shows truncation indicators on overflow" {
+    let ed = bvim.core.Editor.from_str("0", .Some("alpha_one.blood"))
+    ed.load_file_contents("1", "beta_two.blood")
+    ed.load_file_contents("2", "gamma_three.blood")
+    ed.load_file_contents("3", "delta_four.blood")
+    ed.load_file_contents("4", "epsilon_five.blood")
+    // Focus middle buffer (index 2: gamma_three.blood)
+    ed.switch_buffer_idx(2)
+
+    let cfg = bvim.config.TablineSettings { show: .Always, show_numbers: false }
+    let layout = compute_tabline(ed, cfg, 28)
+    assert layout.trunc_left
+    assert layout.trunc_right
+    assert layout.hit_test(0) == .ScrollLeft
+    assert layout.hit_test(27) == .ScrollRight
+
+    // Active tab must be visible inside the clipped window
+    let saw_active: bool = false
+    for seg in layout.tabs {
+        if seg.buf_idx == 2 {
+            saw_active = true
+            assert seg.text.contains("gamma_three.blood")
+        }
+    }
+    assert saw_active
+
+    let palette = light_palette()
+    let g = terminal.new_grid(28, 6)
+    render_tabline(mut g, layout, palette)
+    let row0 = grid_row_text(g, 0)
+    assert row0.starts_with("<")
+    assert row0.ends_with(">")
+    assert row0.contains("gamma_three.blood")
+    assert terminal.cell_style(g, 0, 0) == palette.tab_trunc
+    assert terminal.cell_style(g, 27, 0) == palette.tab_trunc
 }
 
 test "terminal Tab and Shift-Tab (CSI Z) switch active buffer" {

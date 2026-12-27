@@ -13,6 +13,8 @@ test "empty config produces default settings" {
     assert !s.format.format_on_save
     assert s.format.timeout_ms == 2000
     assert s.format.formatters.is_empty()
+    assert s.tabline.show == .Auto
+    assert !s.tabline.show_numbers
 }
 
 test "full config.toml parses options theme custom lsp and keymaps" {
@@ -56,6 +58,10 @@ args = ["--edition", "2021"]
 
 [format.json]
 enabled = false
+
+[tabline]
+show = "always"
+show_numbers = true
 """
     let s = parse_settings(raw)?
     assert s.number
@@ -84,6 +90,9 @@ enabled = false
     assert rs_fmt is .Some(fc) && fc.command == "rustfmt" && fc.args.len() == 2 && fc.enabled
     let json_fmt = s.format.formatters.lookup("json")
     assert json_fmt is .Some(jfc) && !jfc.enabled
+
+    assert s.tabline.show == .Always
+    assert s.tabline.show_numbers
 }
 
 test "invalid config returns descriptive errors" {
@@ -119,4 +128,10 @@ test "invalid config returns descriptive errors" {
 
     let bad_fmt_key = try parse_settings("[format]\nunknown_scalar = 1")
     assert bad_fmt_key.is_err()
+
+    let bad_tab_show = try parse_settings("[tabline]\nshow = \"sometimes\"")
+    assert bad_tab_show.is_err()
+
+    let bad_tab_key = try parse_settings("[tabline]\nunknown = true")
+    assert bad_tab_key.is_err()
 }

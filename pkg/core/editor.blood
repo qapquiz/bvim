@@ -88,6 +88,7 @@ pub enum IoRequest {
     LspPrevDiag,
     ReloadConfig,
     SetTheme { light: bool },
+    SetTabline { mode: u8 },
     OpenTerminal { cmd: Option<str> },
     OpenExplorer { from_file: bool },
     PluginCommand { name: str, args: str },
@@ -2118,6 +2119,15 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "set theme=dark" {
         return .SetTheme { light: false }
+    }
+    if cmd == "set tabline=never" {
+        return .SetTabline { mode: 0 }
+    }
+    if cmd == "set tabline=auto" {
+        return .SetTabline { mode: 1 }
+    }
+    if cmd == "set tabline=always" {
+        return .SetTabline { mode: 2 }
     }
     if cmd == "Ex" || cmd == "Explorer" || cmd == "FilesTree" {
         return .OpenExplorer { from_file: true }

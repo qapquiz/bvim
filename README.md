@@ -12,6 +12,7 @@ A fast, batteries-included, Neovim-inspired modal text editor written in **[Bloo
 - **Vim Modal Core (`bvim.core`, `caps: []`):** Normal, Insert, Visual, Visual-Line, Command, and Search modes; composable counts, motions, operators, text objects, registers, dot-repeat (`.`), jump list (`<C-o>`/`<C-i>`), buffer-local marks (`m{a-z}`/`` `{a-z} ``/`'{a-z}`), regex search (`pkg/regex`), multi-buffer management, and binary split-window layouts.
 - **Built-In Fuzzy Picker (`bvim.picker`):** `.gitignore`-aware file finder (`pkg/walk` + `pkg/fuzzy`), buffer switcher, and live regex grep overlay.
 - **Miller-Column File Explorer (`bvim.explorer`):** `mini.files`-inspired floating 3-column explorer (`[ Parent | Active | Live Preview ]`) with syntax-highlighted file previews, directory drill-down (`h`/`l`), split opening (`v`/`s`), and inline create/rename/delete (`a`/`r`/`d`).
+- **Buffer Tabline (`mini.tabline`-style):** Minimal top buffer bar with automatic parent-path disambiguation on colliding filenames, 6 distinct buffer highlight states (current/visible/hidden × clean/modified), smart active-tab centering with `<`/`>` overflow truncation, mouse click switching, and `[tabline]` configuration (`show = "auto"|"always"|"never"`, `show_numbers`).
 - **Instant Syntax Highlighting (`bvim.highlight`, `caps: []`):** Zero-allocation line lexer (`pkg/syntax`) covering Blood, Rust, C/C++, Python, TypeScript/JavaScript, JSON, YAML/TOML, SQL, Shell, Diff, Swift, and Kotlin, with built-in Dark (Catppuccin Mocha) and Light (Catppuccin Latte) themes.
 - **Native Git Integration (`bvim.git_gutter`):** Read-only local Git branch detection and live per-line `+`/`~`/`_` gutter diff signs via `pkg/git` + `pkg/diff` — zero shell-outs.
 - **Async LSP Client (`bvim.lsp`):** Stdio Language Server Protocol client on `pkg/jsonrpc` + `std.sys.PipeChild` with automatic `blood lsp` startup (plus Rust, Python, TypeScript, and C/C++ defaults), live diagnostics (`E`/`W` gutter signs + SGR undercurl + active-line messages), floating Hover cards, go-to-definition, and Insert completion popups.
@@ -89,6 +90,10 @@ args = ["--edition", "2021"]
 [format.py]
 command = "ruff"
 args = ["format", "--stdin-filename", "$FILENAME", "-"]
+
+[tabline]
+show = "auto"         # "auto" (2+ buffers), "always", or "never"
+show_numbers = false  # prepend 1-based buffer index ("1: main.blood")
 ```
 
 ## Formatting
@@ -293,7 +298,7 @@ See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete 
 | **Operators & Objects** | `d`, `c`, `y`, `>`, `<`, `dd/cc/yy/>>/<<`, `D/C/Y/s/S/x/X/r/J`, `p/P`, `iw/aw`, `i"/a"`, `i'/a'`, `` i`/a` ``, `i(/a(`, `i[/a[`, `i{/a{`, `i</a<` |
 | **Undo, Repeat & Registers** | `u`, `<C-r>`, `.`, `"{reg}` |
 | **Marks & Jump List** | `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>` |
-| **Buffers & Splits** | `:e <file>`, `:enew`, `:bn`, `:bp`, `:b <n>`, `:bd[!]`, `:ls`, `:vsplit [file]`, `:split [file]`, `<C-w>v/s/h/j/k/l/w/q/=` |
+| **Buffers & Splits** | `:e <file>`, `:enew`, `<Tab>` / `:bn` / `]b`, `<S-Tab>` / `:bp` / `[b`, `:b <n>`, `:bd[!]`, `:ls`, `:set tabline=auto\|always\|never`, clickable tabline, `:vsplit`/`:vsp`/`:vs [file]`, `:split`/`:sp [file]`, `<C-w>v/s/h/j/k/l/w/q/=` |
 | **Fuzzy Picker** | `<Space>ff` / `<C-p>` / `:Files`, `<Space>fb` / `:Buffers`, `<Space>fw` / `:Grep` |
 | **File Explorer (`mini.files`)** | `<Space>ee` (from cwd), `<Space>ef` / `-` / `:Ex` (from current file), `j/k` move, `l`/`Enter` open/drill, `h`/`-` parent, `v`/`s` split, `a` create, `r` rename, `d` delete, `H` hidden, `q`/`<Esc>` close |
 | **LSP** | `K` / `:Hover`, `gd` / `:Def`, `gr` / `:Refs` (find references), `<C-n>` / `<C-Space>` (Insert completion), `]d` / `[d` (next/prev diagnostic) |

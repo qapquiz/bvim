@@ -100,18 +100,19 @@ priv fn diag_mark_at(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> Option<bvi
 priv fn render_editor(mut g: terminal.Grid, ed: bvim.core.Editor, palette: Palette) {
     let empty_gutters = Map.new<u64, bvim.git_gutter.Gutter>()
     let empty_lsp = LspUiState.new()
-    render_editor_full(mut g, ed, empty_gutters, empty_lsp, 0, palette)
+    render_editor_full(mut g, ed, empty_gutters, empty_lsp, 0, bvim.config.TablineSettings.default(), palette)
 }
 
-/// Render all visible split panes with syntax highlighting, git gutter, LSP diagnostics,
-/// hover/completion popups, statuslines, command/message line, and terminal cursor.
-/// `bottom_reserved` leaves rows above the command line for an embedded `:terminal` pane.
+/// Render optional top buffer tabline, all visible split panes with syntax highlighting,
+/// git gutter, LSP diagnostics, hover/completion popups, statuslines, command/message line,
+/// and terminal cursor. `bottom_reserved` leaves rows above the command line for `:terminal`.
 pub fn render_editor_full(
     mut g: terminal.Grid,
     ed: bvim.core.Editor,
     gutters: Map<u64, bvim.git_gutter.Gutter>,
     lsp_ui: LspUiState,
     bottom_reserved: u64,
+    tabline_cfg: bvim.config.TablineSettings,
     palette: Palette,
 ) {
     let cols = g.cols
@@ -122,7 +123,14 @@ pub fn render_editor_full(
     let full = ui.tokens.Area.new(0, 0, cols.to_u16(), rows.to_u16())
     terminal.clear_rect(mut g, full, palette.text)
 
-    let total_above_cmd: u64 = if rows > 1 { rows - 1 } else { 1 }
+    let show_tab = tabline_visible(ed, tabline_cfg, rows)
+    let top_reserved: u64 = if show_tab { 1 } else { 0 }
+    if show_tab {
+        let tl = compute_tabline(ed, tabline_cfg, cols)
+        render_tabline(mut g, tl, palette)
+    }
+
+    let total_above_cmd: u64 = if rows > top_reserved + 1 { rows - top_reserved - 1 } else { 1 }
     let panes_h: u64 = if total_above_cmd > bottom_reserved + 2 {
         total_above_cmd - bottom_reserved
     } else {
@@ -145,18 +153,26 @@ pub fn render_editor_full(
         let win_cursor: u64 = if is_active { ed.cursor } else { win.cursor }
         let win_top: u64 = if is_active { ed.top_line } else { win.top_line }
         let buf_id_raw = ed.buffers[buf_idx].id.id
+        let shifted_rect = bvim.core.PaneRect {
+            win_id: rect.win_id,
+            x: rect.x,
+            y: rect.y + top_reserved,
+            w: rect.w,
+            h: rect.h,
+        }
 
-        let (cc, cr) = render_pane(mut g, ed, buf_idx, buf_id_raw, gutters, lsp_ui, win_cursor, win_top, rect, is_active, palette)
+        let (cc, cr) = render_pane(mut g, ed, buf_idx, buf_id_raw, gutters, lsp_ui, win_cursor, win_top, shifted_rect, is_active, palette)
         if is_active {
             cursor_col = cc
             cursor_row = cr
         }
 
         // Draw 1-column vertical separator on the right edge when another pane follows.
-        if rect.x + rect.w < cols {
-            let sep_x = rect.x + rect.w
-            let sy: u64 = rect.y
-            while sy < rect.y + rect.h && sy < panes_h {
+        if shifted_rect.x + shifted_rect.w < cols {
+            let sep_x = shifted_rect.x + shifted_rect.w
+            let sy: u64 = shifted_rect.y
+            let max_sy = top_reserved + panes_h
+            while sy < shifted_rect.y + shifted_rect.h && sy < max_sy {
                 let _ = terminal.put_str_clipped(mut g, sep_x, sy, 1, "│", palette.gutter)
                 sy += 1
             }

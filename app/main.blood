@@ -121,7 +121,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                 last_shape = cur_shape
             }
 
-            render_editor_full(mut scr.grid, ed, gutters, lsp_ui, term_h, palette)
+            let top_h: u64 = if tabline_visible(ed, cfg_rt.settings.tabline, scr.rows.to_u64()) { 1 } else { 0 }
+            let desired_rows: u64 = if scr.rows.to_u64() > top_h + term_h + 2 {
+                scr.rows.to_u64() - top_h - term_h - 2
+            } else {
+                1
+            }
+            if ed.viewport_rows != desired_rows || ed.viewport_cols != scr.cols.to_u64() {
+                ed.set_viewport(desired_rows, scr.cols.to_u64())
+            }
+
+            render_editor_full(mut scr.grid, ed, gutters, lsp_ui, term_h, cfg_rt.settings.tabline, palette)
             if term_pane is .Some(tp) && term_h >= 2 {
                 let total_above = if scr.rows.to_u64() > 1 { scr.rows.to_u64() - 1 } else { 1 }
                 let ty0 = if total_above > term_h { total_above - term_h } else { 0 }
@@ -233,6 +243,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                         .SetTheme { light } => {
                                             cfg_rt.settings.theme = if light { .Light } else { .Dark }
                                             palette = palette_for_theme(cfg_rt.settings.theme)
+                                        },
+                                        .SetTabline { mode } => {
+                                            if mode == 0 {
+                                                cfg_rt.settings.tabline.show = .Never
+                                                ed.set_message("Tabline: never", false)
+                                            } else if mode == 2 {
+                                                cfg_rt.settings.tabline.show = .Always
+                                                ed.set_message("Tabline: always", false)
+                                            } else {
+                                                cfg_rt.settings.tabline.show = .Auto
+                                                ed.set_message("Tabline: auto", false)
+                                            }
                                         },
                                         .OpenExplorer { from_file } => {
                                             explorer = .Some(open_explorer_for_editor(ed, cwd, from_file))
@@ -347,9 +369,45 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                             }
                         }
                     },
+                    .Mouse { kind, button, col, row, .. } => {
+                        if kind == terminal.MOUSE_PRESS && button == 0 && row == 0
+                            && picker is .None && explorer is .None
+                            && tabline_visible(ed, cfg_rt.settings.tabline, scr.rows.to_u64()) {
+                            let layout = compute_tabline(ed, cfg_rt.settings.tabline, scr.cols.to_u64())
+                            match layout.hit_test(col.to_u64()) {
+                                .Buffer { idx } => {
+                                    term_focused = false
+                                    ed.switch_buffer_idx(idx)
+                                    rev += 1
+                                    scr.dirty = true
+                                },
+                                .ScrollLeft => {
+                                    let n = ed.buffers.len()
+                                    if n > 1 {
+                                        term_focused = false
+                                        let prev = if ed.active_buf == 0 { n - 1 } else { ed.active_buf - 1 }
+                                        ed.switch_buffer_idx(prev)
+                                        rev += 1
+                                        scr.dirty = true
+                                    }
+                                },
+                                .ScrollRight => {
+                                    let n = ed.buffers.len()
+                                    if n > 1 {
+                                        term_focused = false
+                                        ed.switch_buffer_idx((ed.active_buf + 1) % n)
+                                        rev += 1
+                                        scr.dirty = true
+                                    }
+                                },
+                                .None => {},
+                            }
+                        }
+                    },
                     .Resize { cols: new_c, rows: new_r, .. } => {
                         let th = compute_term_height(new_r.to_u64(), term_pane is .Some(_))
-                        let tr: u64 = if new_r.to_u64() > th + 2 { new_r.to_u64() - th - 2 } else { 1 }
+                        let top_h: u64 = if tabline_visible(ed, cfg_rt.settings.tabline, new_r.to_u64()) { 1 } else { 0 }
+                        let tr: u64 = if new_r.to_u64() > top_h + th + 2 { new_r.to_u64() - top_h - th - 2 } else { 1 }
                         ed.set_viewport(tr, new_c.to_u64())
                         rev += 1
                         scr.dirty = true
