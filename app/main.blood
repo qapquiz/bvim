@@ -1,7 +1,7 @@
 namespace bvim
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    provide { terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup } {
+    provide { terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, walk.DarwinBulkSys } {
         let cwd = std.sys.Env.var("PWD") ?? "."
         let cli = parse_cli_args(std.os.args())
         let cfg_path: Option<str> = if cli.clean {
@@ -58,6 +58,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let text_rows: u64 = if rows > 2 { rows.to_u64() - 2 } else { 1 }
         ed.set_viewport(text_rows, cols.to_u64())
         let last_cfg_poll: u64 = 0
+        let picker_req = std.sync.Channel.new<bvim.picker.WorkerCmd>(0)
+        let picker_res = std.sync.Channel.new<bvim.picker.WorkerEvent>(0)
+        let picker_gen = std.sync.Atomic.new<u64>(0)
+        let cached_files: Vec<bvim.picker.Item> = []
+        let cached_files_complete: bool = false
+        let cached_walk_gen: u64 = 0
+        let grep_debounce_due: u64 = 0
+        let preview_debounce_due: u64 = 0
+        let last_rendered_rev: u64 = 0
 
         lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cfg_rt.settings, cwd)
         start_configured_plugins(mut plugin_mgr, cfg_rt.settings, cwd, mut ed)
@@ -66,6 +75,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             if !init_acts.is_empty() {
                 apply_plugin_actions(mut ed, mut lsp_ui, move init_acts)
             }
+        }
+
+        scope {
+        let picker_worker = fork {
+            bvim.picker.run_worker(picker_req, picker_res, picker_gen)
         }
 
         while running {
@@ -93,7 +107,55 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                 scr.dirty = true
             }
 
+            let (next_picker, picker_ev_changed) = pump_picker_events(
+                ed,
+                picker_res,
+                move picker,
+                mut cached_files,
+                mut cached_files_complete,
+                cached_walk_gen,
+            )
+            picker = move next_picker
+            if picker_ev_changed {
+                rev += 1
+                scr.dirty = true
+            }
+
             let now_tick = host.now()
+            if grep_debounce_due > 0 && now_tick >= grep_debounce_due {
+                grep_debounce_due = 0
+                picker = match move picker {
+                    .Some(pst) => {
+                        if pst.kind == .Grep && !pst.query.trim().is_empty() {
+                            let g = picker_gen.fetch_add(1, .Relaxed) + 1
+                            pst.begin_async_grep(g)
+                            let _ = picker_req.send(.Grep {
+                                root: pst.root.clone(),
+                                pattern: pst.query.clone(),
+                                file_limit: bvim.picker.DEFAULT_FILES_LIMIT,
+                                hit_limit: bvim.picker.DEFAULT_RESULTS_LIMIT,
+                                gen: g,
+                            })
+                            rev += 1
+                            scr.dirty = true
+                        }
+                        .Some(move pst)
+                    },
+                    .None => .None,
+                }
+            }
+            if preview_debounce_due > 0 && now_tick >= preview_debounce_due {
+                preview_debounce_due = 0
+                picker = match move picker {
+                    .Some(pst) => {
+                        sync_picker_preview(ed, mut pst)
+                        rev += 1
+                        scr.dirty = true
+                        .Some(move pst)
+                    },
+                    .None => .None,
+                }
+            }
             if cfg_rt.path is .Some(_) && (last_cfg_poll == 0 || now_tick >= last_cfg_poll + 250_000_000) {
                 last_cfg_poll = now_tick
                 if cfg_rt.reload(mut ed, true) {
@@ -129,26 +191,34 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             }
             if ed.viewport_rows != desired_rows || ed.viewport_cols != scr.cols.to_u64() {
                 ed.set_viewport(desired_rows, scr.cols.to_u64())
+                scr.dirty = true
             }
 
-            render_editor_full(mut scr.grid, ed, gutters, lsp_ui, term_h, cfg_rt.settings.tabline, palette)
-            if term_pane is .Some(tp) && term_h >= 2 {
-                let total_above = if scr.rows.to_u64() > 1 { scr.rows.to_u64() - 1 } else { 1 }
-                let ty0 = if total_above > term_h { total_above - term_h } else { 0 }
-                render_vt_pane(mut scr.grid, tp.vt, tp.title, tp.alive, term_focused, term_insert, ty0, term_h, palette)
-            }
-            if picker is .Some(pst) {
-                render_picker_overlay(mut scr.grid, pst, palette)
-            }
-            if explorer is .Some(est) {
-                render_explorer_overlay(mut scr.grid, est, palette)
+            if scr.dirty || rev != last_rendered_rev {
+                render_editor_full(mut scr.grid, ed, gutters, lsp_ui, term_h, cfg_rt.settings.tabline, palette)
+                if term_pane is .Some(tp) && term_h >= 2 {
+                    let total_above = if scr.rows.to_u64() > 1 { scr.rows.to_u64() - 1 } else { 1 }
+                    let ty0 = if total_above > term_h { total_above - term_h } else { 0 }
+                    render_vt_pane(mut scr.grid, tp.vt, tp.title, tp.alive, term_focused, term_insert, ty0, term_h, palette)
+                }
+                if picker is .Some(pst) {
+                    render_picker_overlay(mut scr.grid, pst, palette)
+                }
+                if explorer is .Some(est) {
+                    render_explorer_overlay(mut scr.grid, est, palette)
+                }
+                last_rendered_rev = rev
             }
             let bytes = scr.present(rev)
             if !host.show(mut scr, bytes) {
                 break
             }
             let now_before = host.now()
-            let poll_due: u64 = if term_pane is .Some(_) {
+            let picker_active_bg: bool = (picker is .Some(pst) && pst.loading)
+                || (!cached_files_complete && cached_walk_gen > 0 && picker_gen.load(.Relaxed) == cached_walk_gen)
+            let poll_due: u64 = if picker_active_bg {
+                now_before + 16_000_000
+            } else if term_pane is .Some(_) {
                 now_before + 25_000_000
             } else if lsp_client is .Some(_) || !plugin_mgr.is_empty() {
                 now_before + 50_000_000
@@ -156,6 +226,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                 now_before + 250_000_000
             } else {
                 0
+            }
+            if grep_debounce_due > 0 && (poll_due == 0 || grep_debounce_due < poll_due) {
+                poll_due = grep_debounce_due
+            }
+            if preview_debounce_due > 0 && (poll_due == 0 || preview_debounce_due < poll_due) {
+                poll_due = preview_debounce_due
             }
             let deadline = scr.wait_deadline(poll_due)
             let n = host.read(deadline, mut read_buf.items.slice_mut(0, 4096))
@@ -166,6 +242,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             let now = host.now()
             scr.keys_from_host(host)
             let input_slice = read_buf.view_of()[0..count]
+            let picker_query_dirty: bool = false
+            let picker_sel_dirty: bool = false
+            let picker_refresh_req: bool = false
             loop {
                 let ev = scr.read_event_at(input_slice, now)
                 match ev {
@@ -184,7 +263,34 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                 }
                             }
                             if picker is .Some(_) {
-                                picker = handle_picker_key(mut ed, move picker, ke, scr.rows.to_u64())
+                                let was_grep = if picker is .Some(pst) { pst.kind == .Grep } else { false }
+                                let (next_p, q_dirty, s_dirty, refresh_req) = handle_picker_key_batched(
+                                    mut ed,
+                                    move picker,
+                                    ke,
+                                    scr.rows.to_u64(),
+                                )
+                                picker = move next_p
+                                if picker is .None {
+                                    if was_grep {
+                                        let _ = picker_gen.fetch_add(1, .Relaxed)
+                                    }
+                                    grep_debounce_due = 0
+                                    preview_debounce_due = 0
+                                    picker_query_dirty = false
+                                    picker_sel_dirty = false
+                                    picker_refresh_req = false
+                                } else {
+                                    if q_dirty {
+                                        picker_query_dirty = true
+                                    }
+                                    if s_dirty {
+                                        picker_sel_dirty = true
+                                    }
+                                    if refresh_req {
+                                        picker_refresh_req = true
+                                    }
+                                }
                             } else if explorer is .Some(_) {
                                 explorer = handle_explorer_key(mut ed, move explorer, ke)
                             } else if term_focused && term_pane is .Some(_) {
@@ -207,15 +313,41 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                     let req = ed.handle_key(step_key)
                                     match req {
                                         .OpenPicker { kind: pk } => {
-                                            let st = if pk == 1 {
-                                                bvim.picker.State.open_buffers(buffer_picker_items(ed))
+                                            grep_debounce_due = 0
+                                            preview_debounce_due = 0
+                                            if pk == 1 {
+                                                let st = bvim.picker.State.open_buffers(buffer_picker_items(ed))
+                                                sync_picker_preview(ed, mut st)
+                                                picker = .Some(move st)
                                             } else if pk == 2 {
-                                                bvim.picker.State.open_grep(".")
+                                                let st = bvim.picker.State.open_grep_async(".")
+                                                if !cached_files_complete && cached_walk_gen == 0 {
+                                                    let g = picker_gen.fetch_add(1, .Relaxed) + 1
+                                                    cached_files.clear()
+                                                    cached_walk_gen = g
+                                                    let _ = picker_req.send(.Walk {
+                                                        root: ".",
+                                                        limit: bvim.picker.DEFAULT_FILES_LIMIT,
+                                                        gen: g,
+                                                    })
+                                                }
+                                                picker = .Some(move st)
+                                            } else if cached_files_complete {
+                                                let st = bvim.picker.State.open_files_cached(".", cached_files.clone())
+                                                sync_picker_preview(ed, mut st)
+                                                picker = .Some(move st)
                                             } else {
-                                                bvim.picker.State.open_files(".")
+                                                let g = picker_gen.fetch_add(1, .Relaxed) + 1
+                                                cached_files.clear()
+                                                cached_walk_gen = g
+                                                let st = bvim.picker.State.open_files_streaming(".", g)
+                                                let _ = picker_req.send(.Walk {
+                                                    root: ".",
+                                                    limit: bvim.picker.DEFAULT_FILES_LIMIT,
+                                                    gen: g,
+                                                })
+                                                picker = .Some(move st)
                                             }
-                                            sync_picker_preview(ed, mut st)
-                                            picker = .Some(move st)
                                         },
                                         .LspHover => {
                                             lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 0)
@@ -416,7 +548,77 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                     _ => {},
                 }
             }
+            picker = match move picker {
+                .Some(pst) => {
+                    if picker_refresh_req && (pst.kind == .Files || pst.kind == .Grep) {
+                        let g = picker_gen.fetch_add(1, .Relaxed) + 1
+                        cached_files.clear()
+                        cached_files_complete = false
+                        cached_walk_gen = 0
+                        grep_debounce_due = 0
+                        preview_debounce_due = 0
+                        let _ = picker_req.send(.ClearCache)
+                        if pst.kind == .Files {
+                            let q_keep = pst.query.clone()
+                            let show_prev = pst.show_preview
+                            let next_st = bvim.picker.State.open_files_streaming(pst.root.clone(), g)
+                            next_st.query = q_keep
+                            next_st.show_preview = show_prev
+                            cached_walk_gen = g
+                            let _ = picker_req.send(.Walk {
+                                root: next_st.root.clone(),
+                                limit: bvim.picker.DEFAULT_FILES_LIMIT,
+                                gen: g,
+                            })
+                            .Some(move next_st)
+                        } else {
+                            if !pst.query.trim().is_empty() {
+                                pst.begin_async_grep(g)
+                                let _ = picker_req.send(.Grep {
+                                    root: pst.root.clone(),
+                                    pattern: pst.query.clone(),
+                                    file_limit: bvim.picker.DEFAULT_FILES_LIMIT,
+                                    hit_limit: bvim.picker.DEFAULT_RESULTS_LIMIT,
+                                    gen: g,
+                                })
+                            }
+                            .Some(move pst)
+                        }
+                    } else if picker_query_dirty {
+                        if pst.kind == .Grep {
+                            if pst.query.trim().is_empty() {
+                                let g = picker_gen.fetch_add(1, .Relaxed) + 1
+                                pst.clear_grep_results(g)
+                                grep_debounce_due = 0
+                                preview_debounce_due = 0
+                            } else {
+                                let _ = picker_gen.fetch_add(1, .Relaxed)
+                                pst.loading = true
+                                grep_debounce_due = now + 35_000_000
+                            }
+                        } else {
+                            pst.rerank()
+                            preview_debounce_due = now + 25_000_000
+                        }
+                        .Some(move pst)
+                    } else if picker_sel_dirty {
+                        preview_debounce_due = 0
+                        sync_picker_preview(ed, mut pst)
+                        .Some(move pst)
+                    } else {
+                        .Some(move pst)
+                    }
+                },
+                .None => .None,
+            }
         }
+
+        let _ = picker_gen.fetch_add(1, .Relaxed)
+        std.sync.Channel.close(picker_req)
+        std.tasks.Task.join_ok(move picker_worker)
+        }
+        std.sync.Channel.release(move picker_req)
+        std.sync.Channel.release(move picker_res)
 
         plugin_mgr.shutdown_all()
         match move term_pane {
@@ -998,72 +1200,162 @@ priv fn open_picker_selection(mut ed: bvim.core.Editor, st: bvim.picker.State, s
     }
 }
 
+priv fn pump_picker_events(
+    ed: bvim.core.Editor,
+    res_ch: std.sync.Channel<bvim.picker.WorkerEvent>,
+    move picker_opt: Option<bvim.picker.State>,
+    mut cached_files: Vec<bvim.picker.Item>,
+    mut cached_complete: bool,
+    cached_walk_gen: u64,
+) -> (Option<bvim.picker.State>, bool) needs { std.sys.Fs } {
+    let .Some(pst) = picker_opt else {
+        for _ in 0u64..64 {
+            match res_ch.try_recv() {
+                .Ok(.WalkBatch { gen, items }) => {
+                    if gen == cached_walk_gen {
+                        for it in items {
+                            cached_files.push(it.clone())
+                        }
+                    }
+                },
+                .Ok(.WalkDone { gen }) => {
+                    if gen == cached_walk_gen {
+                        cached_complete = true
+                    }
+                },
+                .Ok(_) => {},
+                .Err(_) => break,
+            }
+        }
+        return (.None, false)
+    }
+    let changed: bool = false
+    for _ in 0u64..64 {
+        match res_ch.try_recv() {
+            .Ok(.WalkBatch { gen, items }) => {
+                if gen == cached_walk_gen {
+                    for it in items {
+                        cached_files.push(it.clone())
+                    }
+                }
+                if pst.append_walk_batch(gen, items) {
+                    changed = true
+                }
+            },
+            .Ok(.WalkDone { gen }) => {
+                if gen == cached_walk_gen {
+                    cached_complete = true
+                }
+                if pst.finish_walk(gen) {
+                    changed = true
+                }
+            },
+            .Ok(.GrepBatch { gen, items }) => {
+                if pst.apply_grep_batch(gen, move items) {
+                    changed = true
+                }
+            },
+            .Ok(.GrepDone { gen }) => {
+                if pst.finish_async_grep(gen) {
+                    changed = true
+                }
+            },
+            .Err(_) => break,
+        }
+    }
+    if changed {
+        sync_picker_preview(ed, mut pst)
+    }
+    (.Some(move pst), changed)
+}
+
+/// Process one picker keystroke without running sync search/preview immediately (for input coalescing).
+/// Returns `(next_picker, query_changed, selection_changed, refresh_requested)`.
+priv fn handle_picker_key_batched(
+    mut ed: bvim.core.Editor,
+    move picker: Option<bvim.picker.State>,
+    key: bvim.core.KeyEvent,
+    screen_rows: u64,
+) -> (Option<bvim.picker.State>, bool, bool, bool) needs { std.sys.Fs } {
+    let .Some(st) = picker else {
+        return (.None, false, false, false)
+    }
+    if key.code == .Escape || (key.ctrl && key.code == (.Char { ch: 'c' })) {
+        return (.None, false, false, false)
+    }
+    if key.ctrl && key.code == (.Char { ch: 'r' }) {
+        return (.Some(move st), false, false, true)
+    }
+    if key.code == .Down || (key.ctrl && (key.code == (.Char { ch: 'j' }) || key.code == (.Char { ch: 'n' }))) {
+        st.move_down()
+        return (.Some(move st), false, true, false)
+    }
+    if key.code == .Up || (key.ctrl && (key.code == (.Char { ch: 'k' }) || key.code == (.Char { ch: 'p' }))) {
+        st.move_up()
+        return (.Some(move st), false, true, false)
+    }
+    if key.code == .PageDown || (key.ctrl && key.code == (.Char { ch: 'd' })) {
+        let view_h = picker_preview_body_height(screen_rows)
+        st.scroll_preview(true, if view_h > 2 { view_h / 2 } else { 1 }, view_h)
+        return (.Some(move st), false, false, false)
+    }
+    if key.code == .PageUp || (key.ctrl && key.code == (.Char { ch: 'u' })) {
+        let view_h = picker_preview_body_height(screen_rows)
+        st.scroll_preview(false, if view_h > 2 { view_h / 2 } else { 1 }, view_h)
+        return (.Some(move st), false, false, false)
+    }
+    if key.alt && key.code == (.Char { ch: 'p' }) {
+        st.toggle_preview()
+        return (.Some(move st), false, true, false)
+    }
+    if key.ctrl && key.code == (.Char { ch: 'v' }) {
+        open_picker_selection(mut ed, st, .Some(.Vertical))
+        return (.None, false, false, false)
+    }
+    if key.ctrl && key.code == (.Char { ch: 's' }) {
+        open_picker_selection(mut ed, st, .Some(.Horizontal))
+        return (.None, false, false, false)
+    }
+    if key.code == .Enter {
+        open_picker_selection(mut ed, st, .None)
+        return (.None, false, false, false)
+    }
+    if key.code == .Backspace {
+        if !st.query.is_empty() {
+            let cut = st.query.floor_char_boundary(st.query.len() - 1)
+            let v: view str = st.query[0..cut]
+            st.set_query_only(v.to_owned())
+            return (.Some(move st), true, false, false)
+        }
+        return (.Some(move st), false, false, false)
+    }
+    if key.code is .Char { ch } && !key.ctrl && !key.alt {
+        st.set_query_only("${st.query}${bvim.core.scalar_to_str(ch)}")
+        return (.Some(move st), true, false, false)
+    }
+    (.Some(move st), false, false, false)
+}
+
 priv fn handle_picker_key(
     mut ed: bvim.core.Editor,
     move picker: Option<bvim.picker.State>,
     key: bvim.core.KeyEvent,
     screen_rows: u64,
 ) -> Option<bvim.picker.State> needs { std.sys.Fs } {
-    let .Some(st) = picker else {
-        return .None
+    let (next, q_dirty, s_dirty, _) = handle_picker_key_batched(mut ed, move picker, key, screen_rows)
+    match move next {
+        .Some(st) => {
+            if q_dirty {
+                let q = st.query.clone()
+                st.set_query(q)
+                sync_picker_preview(ed, mut st)
+            } else if s_dirty {
+                sync_picker_preview(ed, mut st)
+            }
+            .Some(move st)
+        },
+        .None => .None,
     }
-    if key.code == .Escape || (key.ctrl && key.code == (.Char { ch: 'c' })) {
-        return .None
-    }
-    if key.code == .Down || (key.ctrl && (key.code == (.Char { ch: 'j' }) || key.code == (.Char { ch: 'n' }))) {
-        st.move_down()
-        sync_picker_preview(ed, mut st)
-        return .Some(move st)
-    }
-    if key.code == .Up || (key.ctrl && (key.code == (.Char { ch: 'k' }) || key.code == (.Char { ch: 'p' }))) {
-        st.move_up()
-        sync_picker_preview(ed, mut st)
-        return .Some(move st)
-    }
-    if key.code == .PageDown || (key.ctrl && key.code == (.Char { ch: 'd' })) {
-        let view_h = picker_preview_body_height(screen_rows)
-        let step = if view_h > 2 { view_h / 2 } else { 1 }
-        st.scroll_preview(true, step, view_h)
-        return .Some(move st)
-    }
-    if key.code == .PageUp || (key.ctrl && key.code == (.Char { ch: 'u' })) {
-        let view_h = picker_preview_body_height(screen_rows)
-        let step = if view_h > 2 { view_h / 2 } else { 1 }
-        st.scroll_preview(false, step, view_h)
-        return .Some(move st)
-    }
-    if key.alt && key.code == (.Char { ch: 'p' }) {
-        st.toggle_preview()
-        sync_picker_preview(ed, mut st)
-        return .Some(move st)
-    }
-    if key.ctrl && key.code == (.Char { ch: 'v' }) {
-        open_picker_selection(mut ed, st, .Some(.Vertical))
-        return .None
-    }
-    if key.ctrl && key.code == (.Char { ch: 's' }) {
-        open_picker_selection(mut ed, st, .Some(.Horizontal))
-        return .None
-    }
-    if key.code == .Enter {
-        open_picker_selection(mut ed, st, .None)
-        return .None
-    }
-    if key.code == .Backspace {
-        if !st.query.is_empty() {
-            let cut = st.query.floor_char_boundary(st.query.len() - 1)
-            let v: view str = st.query[0..cut]
-            st.set_query(v.to_owned())
-            sync_picker_preview(ed, mut st)
-        }
-        return .Some(move st)
-    }
-    if key.code is .Char { ch } && !key.ctrl && !key.alt {
-        let next_q = "${st.query}${bvim.core.scalar_to_str(ch)}"
-        st.set_query(next_q)
-        sync_picker_preview(ed, mut st)
-    }
-    .Some(move st)
 }
 
 priv fn resolve_plugin_program(cmd: str, cwd: str) -> str needs { std.sys.Env } {

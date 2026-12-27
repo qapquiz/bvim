@@ -4,8 +4,8 @@ Package {
     version: "0.1.0"
     entry: "bvim.main"
     ffi: Ffi {}
-    caps: [.Env, .Fs, .Stdio, .Clock, .Process]
-    test_caps: [.Env, .Fs, .Stdio, .Clock, .Process]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Process, .Scheduler]
+    test_caps: [.Env, .Fs, .Stdio, .Clock, .Process, .Scheduler]
     deps: [
         Dep { name: "bvim.text" }
         Dep { name: "bvim.core" }

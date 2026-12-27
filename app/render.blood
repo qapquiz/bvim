@@ -292,7 +292,11 @@ pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, pa
     let _ = terminal.put_str_clipped(mut g, x0, y0 + 2, 1, "├", palette.gutter_active)
     let _ = terminal.put_str_clipped(mut g, sep_x, y0 + 2, 1, "┤", palette.gutter_active)
 
-    let title = " ${picker.kind.title()} (${picker.filtered.len()}) "
+    let title = if picker.loading {
+        " ${picker.kind.title()} (${picker.filtered.len()}…) "
+    } else {
+        " ${picker.kind.title()} (${picker.filtered.len()}) "
+    }
     let title_w = if list_inner_w > 2 { list_inner_w - 2 } else { list_inner_w }
     let _ = terminal.put_str_clipped(mut g, x0 + 2, y0, title_w, title, palette.gutter_active)
 
@@ -340,7 +344,7 @@ pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, pa
         let prev_h: u64 = if h > 2 { h - 2 } else { 0 }
         draw_picker_preview(mut g, picker, prev_x, y0, prev_w, prev_h, palette)
 
-        let hint = " ^d/^u:preview  ^v/^s:split  Alt-p:toggle "
+        let hint = " ^d/^u:preview ^v/^s:split ^r:refresh Alt-p:toggle "
         if prev_w > 4 {
             let hw = if hint.len() < prev_w - 2 { hint.len() } else { prev_w - 2 }
             let _ = terminal.put_str_clipped(mut g, prev_x + 1, y0 + h - 1, hw, hint, palette.gutter)
@@ -422,16 +426,29 @@ priv fn draw_picker_preview(
                     let _ = terminal.put_str_clipped(mut g, x0, row_y, g_w, num_label, g_style)
                 }
 
-                let ln = lines[line_idx]
+                let full_ln = lines[line_idx]
+                let ln = if full_ln.len() > 512 {
+                    let v: view str = full_ln[0..full_ln.floor_char_boundary(512)]
+                    v.to_owned()
+                } else {
+                    full_ln
+                }
                 bvim.highlight.lex_line_into(mut lexer, ln, mut syn_spans)
+
                 let i: u64 = 0
+                let sp_idx: u64 = 0
+                let n_spans = syn_spans.len()
                 let col_off: u64 = 0
                 while i < ln.len() && col_off < code_w {
-                    let d = std.text.decode_char(ln, i)
-                    let tone = bvim.highlight.tone_at_byte(syn_spans, i)
+                    while sp_idx < n_spans && syn_spans[sp_idx].end <= i {
+                        sp_idx += 1
+                    }
+                    let in_span = sp_idx < n_spans && i >= syn_spans[sp_idx].start
+                    let tone: syntax.Tone = if in_span { syn_spans[sp_idx].tone } else { .Plain }
                     let base_st = style_for_syntax_tone(tone, palette)
                     let st = terminal.style_full(base_st.fg, row_bg, base_st.attr)
-                    if d.c == 9 {
+
+                    if ln.byte(i) == 9 {
                         let spaces = 4 - (col_off % 4)
                         let k: u64 = 0
                         while k < spaces && col_off < code_w {
@@ -439,12 +456,24 @@ priv fn draw_picker_preview(
                             col_off += 1
                             k += 1
                         }
+                        i += 1
                     } else {
-                        let piece: view str = ln[i..(i + d.len)]
+                        let run_end: u64 = if in_span {
+                            std.num.min(syn_spans[sp_idx].end, ln.len())
+                        } else if sp_idx < n_spans {
+                            std.num.min(syn_spans[sp_idx].start, ln.len())
+                        } else {
+                            ln.len()
+                        }
+                        let scan = i
+                        while scan < run_end && ln.byte(scan) != 9 {
+                            scan += 1
+                        }
+                        let piece: view str = ln[i..scan]
                         let nx = terminal.put_str_clipped(mut g, code_x + col_off, row_y, code_w - col_off, piece.to_owned(), st)
                         col_off = if nx > code_x { nx - code_x } else { col_off + 1 }
+                        i = scan
                     }
-                    i += d.len
                 }
                 r += 1
             }

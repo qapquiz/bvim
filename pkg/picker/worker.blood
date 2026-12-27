@@ -1,0 +1,224 @@
+namespace bvim.picker
+
+/// Commands sent from the UI event loop to the background picker worker.
+pub enum WorkerCmd {
+    Walk { root: str, limit: u64, gen: u64 },
+    Grep { root: str, pattern: str, file_limit: u64, hit_limit: u64, gen: u64 },
+    ClearCache,
+}
+
+/// Streaming responses emitted by the background picker worker back to the UI.
+pub enum WorkerEvent {
+    WalkBatch { gen: u64, items: Vec<Item> },
+    WalkDone { gen: u64 },
+    GrepBatch { gen: u64, items: Vec<Item> },
+    GrepDone { gen: u64 },
+}
+
+priv const WALK_BATCH_SIZE: u64 = 400
+priv const GREP_CHUNK_FILES: u64 = 16
+priv const GREP_BATCH_HITS: u64 = 16
+priv const MAX_GREP_WORKERS: u64 = 16
+
+priv fn is_stale(active_gen: std.sync.Atomic<u64>, my_gen: u64) -> bool {
+    active_gen.load(.Relaxed) != my_gen
+}
+
+/// Parallel work-stealing SIMD grep over `files`, streaming batches into `res_ch` and
+/// aborting immediately when `active_gen != my_gen` or `hit_limit` matches are reached.
+pub fn grep_files_parallel_stream(
+    pattern: str,
+    files: Vec<Item>,
+    hit_limit: u64,
+    active_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+    res_ch: std.sync.Channel<WorkerEvent>,
+) needs { std.sys.Fs, std.tasks.Tasks } {
+    let pat = pattern.trim()
+    if pat.is_empty() || hit_limit == 0 || files.is_empty() || is_stale(active_gen, my_gen) {
+        return
+    }
+    let workers = std.num.clamp(std.tasks.Tasks.width(), 1, MAX_GREP_WORKERS)
+    let total_files = files.len()
+    let actual_workers = std.num.min(total_files, workers)
+    let next_idx = std.sync.Atomic.new<u64>(0)
+    let hits_found = std.sync.Atomic.new<u64>(0)
+
+    std.tasks.parallel_for(actual_workers) { _wid =>
+        let compiled = CompiledGrep.compile(pat)
+        let rx_scratch = compiled.scratch()
+        let file_buf = std.bytes.Bytes.with_capacity(65536)
+        let local_hits: Vec<Item> = []
+
+        loop {
+            if is_stale(active_gen, my_gen) || hits_found.load(.Relaxed) >= hit_limit {
+                break
+            }
+            let start = next_idx.fetch_add(GREP_CHUNK_FILES, .Relaxed)
+            if start >= total_files {
+                break
+            }
+            let end = std.num.min(start + GREP_CHUNK_FILES, total_files)
+            for i in start..end {
+                if is_stale(active_gen, my_gen) {
+                    return
+                }
+                let so_far = hits_found.load(.Relaxed)
+                if so_far >= hit_limit {
+                    break
+                }
+                let before = local_hits.len()
+                grep_file_into(compiled, mut rx_scratch, mut file_buf, files[i], before + (hit_limit - so_far), mut local_hits)
+                let added = local_hits.len() - before
+                if added > 0 {
+                    let _ = hits_found.fetch_add(added, .Relaxed)
+                    if local_hits.len() >= GREP_BATCH_HITS {
+                        let _ = res_ch.send(.GrepBatch { gen: my_gen, items: std.mem.take(mut local_hits) })
+                    }
+                }
+            }
+            if !local_hits.is_empty() && !is_stale(active_gen, my_gen) {
+                let _ = res_ch.send(.GrepBatch { gen: my_gen, items: std.mem.take(mut local_hits) })
+            }
+        }
+    }
+}
+
+priv fn walk_into_cache(
+    root: str,
+    limit: u64,
+    emit_events: bool,
+    active_gen: std.sync.Atomic<u64>,
+    my_gen: u64,
+    res_ch: std.sync.Channel<WorkerEvent>,
+) -> Option<Vec<Item>> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
+    let opts = walk.RawOptions.from_strs([root.clone()])
+    opts.sorted = false
+    let w = walk.RawWalk.new(opts)
+    let all: Vec<Item> = []
+    let batch: Vec<Item> = []
+    let steps: u64 = 0
+
+    while all.len() < limit {
+        if (steps & 63) == 0 && is_stale(active_gen, my_gen) {
+            return .None
+        }
+        steps += 1
+        let .Some(entry) = w.next() else {
+            break
+        }
+        if entry.kind != .File {
+            continue
+        }
+        let rel_b = entry.rel.view_of()
+        if std.bytes.starts_with(rel_b, b".git/") || std.bytes.starts_with(rel_b, b".blood/") {
+            continue
+        }
+        let label = std.text.from_utf8_lossy(if rel_b.len == 0 { entry.name.view_of() } else { rel_b })
+        let item = Item {
+            label,
+            path: std.text.from_utf8_lossy(entry.path.view_of()),
+            line: 0,
+            buf_idx: .None,
+        }
+        if emit_events {
+            batch.push(item.clone())
+            if batch.len() >= WALK_BATCH_SIZE {
+                let _ = res_ch.send(.WalkBatch { gen: my_gen, items: std.mem.take(mut batch) })
+            }
+        }
+        all.push(move item)
+    }
+    if is_stale(active_gen, my_gen) {
+        return .None
+    }
+    if emit_events && !batch.is_empty() {
+        let _ = res_ch.send(.WalkBatch { gen: my_gen, items: move batch })
+    }
+    .Some(move all)
+}
+
+/// Long-lived background worker loop for `bvim` picker walks and parallel live grep.
+/// Parks with zero CPU on `req_ch.recv()` and exits cleanly once `req_ch` is closed.
+pub fn run_worker(
+    req_ch: std.sync.Channel<WorkerCmd>,
+    res_ch: std.sync.Channel<WorkerEvent>,
+    active_gen: std.sync.Atomic<u64>,
+) needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys, std.tasks.Tasks } {
+    let cached_root: str = ""
+    let cached_files: Vec<Item> = []
+    let cached_complete: bool = false
+
+    loop {
+        let .Ok(first_cmd) = (try req_ch.recv()) else {
+            break
+        }
+        // Coalesce queued commands so we jump straight to the latest request.
+        let latest = move first_cmd
+        loop {
+            match req_ch.try_recv() {
+                .Ok(.ClearCache) => {
+                    cached_root = ""
+                    cached_files.clear()
+                    cached_complete = false
+                },
+                .Ok(other) => {
+                    if latest is .ClearCache {
+                        cached_root = ""
+                        cached_files.clear()
+                        cached_complete = false
+                    }
+                    latest = move other
+                },
+                .Err(_) => break,
+            }
+        }
+        match move latest {
+            .ClearCache => {
+                cached_root = ""
+                cached_files.clear()
+                cached_complete = false
+            },
+            .Walk { root, limit, gen } => {
+                if is_stale(active_gen, gen) {
+                    continue
+                }
+                if cached_complete && cached_root == root {
+                    let idx: u64 = 0
+                    while idx < cached_files.len() && !is_stale(active_gen, gen) {
+                        let end = std.num.min(idx + WALK_BATCH_SIZE, cached_files.len())
+                        let _ = res_ch.send(.WalkBatch { gen, items: cached_files.slice(idx, end) })
+                        idx = end
+                    }
+                    if !is_stale(active_gen, gen) {
+                        let _ = res_ch.send(.WalkDone { gen })
+                    }
+                    continue
+                }
+                if walk_into_cache(root, limit, true, active_gen, gen, res_ch) is .Some(all) {
+                    cached_root = root.clone()
+                    cached_files = move all
+                    cached_complete = true
+                    let _ = res_ch.send(.WalkDone { gen })
+                }
+            },
+            .Grep { root, pattern, file_limit, hit_limit, gen } => {
+                if is_stale(active_gen, gen) {
+                    continue
+                }
+                if !cached_complete || cached_root != root {
+                    let .Some(all) = walk_into_cache(root, file_limit, false, active_gen, gen, res_ch) else {
+                        continue
+                    }
+                    cached_root = root.clone()
+                    cached_files = move all
+                    cached_complete = true
+                }
+                grep_files_parallel_stream(pattern, cached_files, hit_limit, active_gen, gen, res_ch)
+                if !is_stale(active_gen, gen) {
+                    let _ = res_ch.send(.GrepDone { gen })
+                }
+            },
+        }
+    }
+}

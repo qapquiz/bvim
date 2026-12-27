@@ -82,3 +82,81 @@ test "picker preview centers highlighted line and supports manual scrolling and 
     st.toggle_preview()
     assert st.show_preview
 }
+
+test "byte-level SIMD grep handles prefiltered regex, unprefiltered regex, literal fallback, CRLF, and binaries" {
+    let sample = "alpha line\r\n  beta_42 = 99\r\nfn foo[bar]() {}\nomega 123\n"
+    let raw = std.bytes.of_str(sample)
+
+    // 1. Prefiltered regex matches CRLF line with accurate 0-based line number and stripped CR
+    let c1 = CompiledGrep.compile("beta_[0-9]+")
+    let sc1 = c1.scratch()
+    let out1: Vec<Item> = []
+    grep_bytes_into(c1, mut sc1, "a.blood", "a.blood", raw.view_of(), 10, mut out1)
+    assert out1.len() == 1
+    assert out1[0].line == 1
+    assert out1[0].label == "a.blood:2: beta_42 = 99"
+
+    // 2. Unprefiltered regex (`[0-9]+`) scans line slices directly without line Vec allocation
+    let c2 = CompiledGrep.compile("[0-9]+")
+    let sc2 = c2.scratch()
+    let out2: Vec<Item> = []
+    grep_bytes_into(c2, mut sc2, "a.blood", "a.blood", raw.view_of(), 10, mut out2)
+    assert out2.len() == 2
+    assert out2[0].line == 1
+    assert out2[1].line == 3
+
+    // 3. Invalid regex falls back to SIMD literal search
+    let c3 = CompiledGrep.compile("foo[bar")
+    let sc3 = c3.scratch()
+    let out3: Vec<Item> = []
+    grep_bytes_into(c3, mut sc3, "a.blood", "a.blood", raw.view_of(), 10, mut out3)
+    assert out3.len() == 1
+    assert out3[0].line == 2
+    assert out3[0].label.contains("foo[bar")
+
+    // 4. Binary file with NUL byte is skipped cleanly
+    let bin: Vec<u8> = [102u8, 111u8, 111u8, 0u8, 98u8, 97u8, 114u8]
+    assert is_binary_bytes(bin.view_of())
+    let out4: Vec<Item> = []
+    grep_bytes_into(c1, mut sc1, "bin.dat", "bin.dat", bin.view_of(), 10, mut out4)
+    assert out4.is_empty()
+}
+
+test "streaming picker state tracks walk batches, async grep batches, and rejects stale generations" {
+    let fst = State.open_files_streaming(".", 1)
+    assert fst.loading
+    let b1: Vec<Item> = [
+        Item { label: "pkg/core/editor.blood", path: "pkg/core/editor.blood", line: 0, buf_idx: .None },
+        Item { label: "pkg/picker/picker.blood", path: "pkg/picker/picker.blood", line: 0, buf_idx: .None },
+    ]
+    // Stale generation is ignored
+    assert !fst.append_walk_batch(99, b1)
+    assert fst.items.is_empty()
+
+    assert fst.append_walk_batch(1, b1)
+    assert fst.items.len() == 2
+    fst.set_query_only("picker")
+    fst.rerank()
+    assert fst.filtered.len() == 1
+    assert fst.filtered[0].label == "pkg/picker/picker.blood"
+    assert fst.finish_walk(1)
+    assert !fst.loading
+
+    let gst = State.open_grep_async(".")
+    gst.begin_async_grep(5)
+    assert gst.loading
+    let g1: Vec<Item> = [
+        Item { label: "a.blood:1: hit", path: "a.blood", line: 0, buf_idx: .None },
+    ]
+    assert !gst.apply_grep_batch(4, g1.clone())
+    assert gst.apply_grep_batch(5, move g1)
+    assert gst.filtered.len() == 1
+    assert gst.finish_async_grep(5)
+    assert !gst.loading
+
+    // New search with 0 hits clears previous results only upon finish
+    gst.begin_async_grep(6)
+    assert gst.filtered.len() == 1
+    assert gst.finish_async_grep(6)
+    assert gst.filtered.is_empty()
+}

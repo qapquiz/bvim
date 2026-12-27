@@ -25,8 +25,16 @@ pub struct Item {
     pub buf_idx: Option<u64>,
 }
 
+pub const DEFAULT_FILES_LIMIT: u64 = 20000
+pub const DEFAULT_RESULTS_LIMIT: u64 = 100
+
 priv const MAX_PREVIEW_BYTES: u64 = 262144
+priv const MAX_PREVIEW_TOP_BYTES: u64 = 65536
 priv const MAX_PREVIEW_LINES: u64 = 4000
+priv const DEFAULT_TOP_PREVIEW_LINES: u64 = 260
+priv const MAX_GREP_FILE_BYTES: u64 = 2097152
+priv const BINARY_PROBE_BYTES: u64 = 8192
+priv const MAX_SNIPPET_BYTES: u64 = 240
 
 /// Loaded preview content for the currently selected picker candidate.
 pub enum Preview {
@@ -49,6 +57,44 @@ pub struct PreviewDoc {
     pub highlight_line: Option<u64>,
 }
 
+/// Pre-compiled pattern for byte-level SIMD live grep (regex or literal fallback).
+pub enum CompiledGrep {
+    Empty,
+    Regex {
+        matcher: regex.Matcher,
+        has_prefilter: bool,
+    },
+    Literal {
+        needle: Vec<u8>,
+        pair: regex.FastLitPair,
+    },
+}
+
+pub fn CompiledGrep.compile(pattern: str) -> CompiledGrep {
+    let pat = pattern.trim()
+    if pat.is_empty() {
+        return .Empty
+    }
+    match (try regex.Matcher.compile(pat, regex.CompileOptions {})) {
+        .Ok(m) => {
+            let has_pf = m.has_teddy() || !(m.prefilter() is .None)
+            .Regex { matcher: move m, has_prefilter: has_pf }
+        },
+        .Err(_) => {
+            let needle = std.bytes.of_str(pat)
+            let pair = regex.fast_lit_pair_new(needle.view_of())
+            .Literal { needle: move needle, pair }
+        },
+    }
+}
+
+pub fn CompiledGrep.scratch(cg: CompiledGrep) -> regex.Scratch {
+    match cg {
+        .Regex { matcher, .. } => matcher.scratch(),
+        _ => regex.Scratch.new(),
+    }
+}
+
 /// Active picker modal state.
 pub struct State {
     pub kind: Kind,
@@ -61,22 +107,33 @@ pub struct State {
     pub preview_scroll: u64,
     pub preview_user_scrolled: bool,
     pub show_preview: bool,
+    pub loading: bool,
+    pub search_gen: u64,
     priv preview_key: str,
+    priv labels: Vec<str>,
+    priv matcher: fuzzy.Matcher,
+    priv grep_has_batch: bool,
 }
 
-/// Walk `root` honoring `.gitignore` and collect up to `limit` regular files.
+priv fn build_labels(items: Vec<Item>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(items.len())
+    for item in items {
+        out.push(item.label.clone())
+    }
+    out
+}
+
+/// Walk `root` honoring `.gitignore` via `std.sys.Fs` (works with `MemFs` in tests).
 pub fn collect_files(root: str, limit: u64) -> Vec<Item> needs { std.sys.Fs } {
     let opts = walk.Options.new([root.clone()])
+    opts.sorted = false
     let w = walk.Walk.new(opts)
     let out: Vec<Item> = []
     while out.len() < limit {
         let .Some(entry) = w.next() else {
             break
         }
-        if entry.kind != .File {
-            continue
-        }
-        if entry.rel.starts_with(".git/") || entry.rel.starts_with(".blood/") {
+        if entry.kind != .File || entry.rel.starts_with(".git/") || entry.rel.starts_with(".blood/") {
             continue
         }
         let label = if entry.rel.is_empty() { entry.name.clone() } else { entry.rel.clone() }
@@ -90,80 +147,213 @@ pub fn collect_files(root: str, limit: u64) -> Vec<Item> needs { std.sys.Fs } {
     out
 }
 
-/// Rank `items` against `query` using `pkg/fuzzy` smart-case subsequence matching.
-pub fn rank_items(query: str, items: Vec<Item>, limit: u64) -> Vec<Item> {
+priv fn rank_with_cached(
+    mut matcher: fuzzy.Matcher,
+    query: str,
+    items: Vec<Item>,
+    labels: Vec<str>,
+    limit: u64,
+) -> Vec<Item> {
     let trimmed = query.trim()
     if trimmed.is_empty() {
-        let out: Vec<Item> = []
-        let n = if items.len() < limit { items.len() } else { limit }
-        let i: u64 = 0
-        while i < n {
+        let n = std.num.min(items.len(), limit)
+        let out: Vec<Item> = Vec.with_capacity<Item>(n)
+        for i in 0u64..n {
             out.push(items[i].clone())
-            i += 1
         }
         return out
     }
-    let labels: Vec<str> = []
-    for item in items {
-        labels.push(item.label.clone())
-    }
-    let m = fuzzy.Matcher.new(.Smart)
-    let ranked = m.rank_lines(trimmed, labels.view_of(), limit, .Fuzzy)
-    let out: Vec<Item> = []
+    let ranked = matcher.rank_lines(trimmed, labels.view_of(), limit, .Fuzzy)
+    let out: Vec<Item> = Vec.with_capacity<Item>(ranked.len())
     for r in ranked {
-        if r.index < items.len() {
-            out.push(items[r.index].clone())
-        }
+        out.push(items[r.index].clone())
     }
     out
+}
+
+/// Rank `items` against `query` using `pkg/fuzzy` smart-case subsequence matching.
+pub fn rank_items(query: str, items: Vec<Item>, limit: u64) -> Vec<Item> {
+    let labels = build_labels(items)
+    let m = fuzzy.Matcher.new(.Smart)
+    rank_with_cached(mut m, query, items, labels, limit)
+}
+
+priv fn push_grep_hit(
+    file_label: str,
+    file_path: str,
+    data: [u8],
+    start: u64,
+    end: u64,
+    line_no: u64,
+    mut out: Vec<Item>,
+) {
+    let lo = start
+    let hi = end
+    while lo < hi && (data[lo] == 32 || data[lo] == 9 || data[lo] == 13 || data[lo] == 10) {
+        lo += 1
+    }
+    while hi > lo && (data[hi - 1] == 32 || data[hi - 1] == 9 || data[hi - 1] == 13 || data[hi - 1] == 10) {
+        hi -= 1
+    }
+    let slice_hi = std.num.min(hi, lo + MAX_SNIPPET_BYTES)
+    let snippet = std.text.from_utf8_lossy(data[lo..slice_hi])
+    out.push(Item {
+        label: "$file_label:${line_no + 1}: $snippet",
+        path: file_path.clone(),
+        line: line_no,
+        buf_idx: .None,
+    })
+}
+
+priv fn trim_cr(data: [u8], start: u64, nl: u64) -> u64 {
+    if nl > start && data[nl - 1] == 13u8 { nl - 1 } else { nl }
+}
+
+/// Fast NUL-byte binary heuristic on the first `BINARY_PROBE_BYTES` of `data`.
+pub fn is_binary_bytes(data: [u8]) -> bool {
+    let probe = std.num.min(data.len, BINARY_PROBE_BYTES)
+    std.bytes.find_byte(data, 0, probe, 0u8) < probe
+}
+
+/// Scan raw file bytes `data` using a pre-compiled SIMD regex/literal matcher without
+/// allocating `Vec<str>` lines. Appends up to `limit - out.len()` matching `Item`s into `out`.
+pub fn grep_bytes_into(
+    compiled: CompiledGrep,
+    mut rx_scratch: regex.Scratch,
+    file_label: str,
+    file_path: str,
+    data: [u8],
+    limit: u64,
+    mut out: Vec<Item>,
+) {
+    if data.len == 0 || out.len() >= limit || is_binary_bytes(data) {
+        return
+    }
+    match compiled {
+        .Empty => return,
+        .Literal { needle, pair } => {
+            let mlen = needle.len()
+            if mlen == 0 || mlen > data.len {
+                return
+            }
+            let starts = data.len - mlen + 1
+            let pos: u64 = 0
+            let counted_off: u64 = 0
+            let counted_line: u64 = 0
+            while pos < starts && out.len() < limit {
+                let hit = regex.fast_lit_find_from(data, pos, starts, needle.view_of(), pair)
+                if hit >= starts {
+                    break
+                }
+                let line_start: u64 = match std.bytes.rfind_byte(data[pos..hit], 10u8) {
+                    .Some(rel_nl) => pos + rel_nl + 1,
+                    .None => pos,
+                }
+                let nl = std.bytes.find_byte(data, hit + mlen, data.len, 10u8)
+                counted_line += std.bytes.count_byte(data[counted_off..line_start], 10u8)
+                counted_off = line_start
+                push_grep_hit(file_label, file_path, data, line_start, trim_cr(data, line_start, nl), counted_line, mut out)
+                pos = if nl < data.len { nl + 1 } else { data.len }
+            }
+        },
+        .Regex { matcher, has_prefilter } => {
+            if has_prefilter {
+                let pos: u64 = 0
+                let counted_off: u64 = 0
+                let counted_line: u64 = 0
+                while pos < data.len && out.len() < limit {
+                    let cand = matcher.next_candidate(data, pos, data.len)
+                    if cand >= data.len {
+                        break
+                    }
+                    let line_start: u64 = match std.bytes.rfind_byte(data[pos..cand], 10u8) {
+                        .Some(rel_nl) => pos + rel_nl + 1,
+                        .None => pos,
+                    }
+                    let nl = std.bytes.find_byte(data, cand, data.len, 10u8)
+                    let line_end = trim_cr(data, line_start, nl)
+                    if matcher.is_match_bytes_at_scratch(data[line_start..line_end], 0, mut rx_scratch) {
+                        counted_line += std.bytes.count_byte(data[counted_off..line_start], 10u8)
+                        counted_off = line_start
+                        push_grep_hit(file_label, file_path, data, line_start, line_end, counted_line, mut out)
+                    }
+                    pos = if nl < data.len { nl + 1 } else { data.len }
+                }
+            } else {
+                let pos: u64 = 0
+                let line_no: u64 = 0
+                while pos < data.len && out.len() < limit {
+                    let nl = std.bytes.find_byte(data, pos, data.len, 10u8)
+                    let line_end = trim_cr(data, pos, nl)
+                    if matcher.is_match_bytes_at_scratch(data[pos..line_end], 0, mut rx_scratch) {
+                        push_grep_hit(file_label, file_path, data, pos, line_end, line_no, mut out)
+                    }
+                    line_no += 1
+                    pos = if nl < data.len { nl + 1 } else { data.len }
+                }
+            }
+        },
+    }
+}
+
+/// Read a single file into reusable `file_buf` (capped at `MAX_GREP_FILE_BYTES`) and grep its bytes.
+pub fn grep_file_into(
+    compiled: CompiledGrep,
+    mut rx_scratch: regex.Scratch,
+    mut file_buf: std.bytes.Bytes,
+    file: Item,
+    limit: u64,
+    mut out: Vec<Item>,
+) needs { std.sys.Fs } {
+    let st_opt: Option<std.sys.Stat> = try std.sys.Fs.stat(file.path)
+    let .Some(st) = st_opt else {
+        return
+    }
+    if st.kind == .File {
+        if st.len == 0 || st.len > MAX_GREP_FILE_BYTES {
+            return
+        }
+        file_buf.clear()
+        if (try std.sys.Fs.read_into(file.path, mut file_buf)).is_ok() {
+            grep_bytes_into(compiled, mut rx_scratch, file.label, file.path, file_buf.view_of(), limit, mut out)
+        }
+    } else if st.kind == .Symlink {
+        let raw_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(file.path, MAX_GREP_FILE_BYTES)
+        if raw_opt is .Some(raw) {
+            grep_bytes_into(compiled, mut rx_scratch, file.label, file.path, raw.view_of(), limit, mut out)
+        }
+    }
 }
 
 /// Search `files` for lines matching regex (or literal fallback) `pattern`, up to `limit` hits.
 pub fn grep_files(pattern: str, files: Vec<Item>, limit: u64) -> Vec<Item> needs { std.sys.Fs } {
-    let pat = pattern.trim()
-    if pat.is_empty() {
+    let compiled = CompiledGrep.compile(pattern)
+    if compiled is .Empty || limit == 0 {
         return []
     }
-    let compiled = try regex.Matcher.compile(pat, regex.CompileOptions {})
+    let rx_scratch = compiled.scratch()
+    let file_buf = std.bytes.Bytes.with_capacity(65536)
     let out: Vec<Item> = []
-
     for f in files {
         if out.len() >= limit {
             break
         }
-        let text_opt: Option<str> = try std.sys.Fs.read_text(f.path)
-        let .Some(content) = text_opt else {
-            continue
-        }
-        let lines = content.lines()
-        let ln: u64 = 0
-        while ln < lines.len() && out.len() < limit {
-            let line_str = lines[ln]
-            let matched: bool = match compiled {
-                .Ok(m) => regex.find(m, line_str) is .Some(_),
-                .Err(_) => line_str.contains(pat),
-            }
-            if matched {
-                let snippet = line_str.trim()
-                let label = "${f.label}:${ln + 1}: $snippet"
-                out.push(Item {
-                    label,
-                    path: f.path.clone(),
-                    line: ln,
-                    buf_idx: .None,
-                })
-            }
-            ln += 1
-        }
+        grep_file_into(compiled, mut rx_scratch, mut file_buf, f, limit, mut out)
     }
     out
 }
 
-pub fn State.open_files(root: str) -> State needs { std.sys.Fs } {
-    let items = collect_files(root, 4000)
-    let filtered = rank_items("", items, 100)
-    let st = State {
-        kind: .Files,
+priv fn State.new(kind: Kind, root: str, move items: Vec<Item>, loading: bool, search_gen: u64) -> State {
+    let matcher = fuzzy.Matcher.new(.Smart)
+    let labels: Vec<str> = if kind == .Grep { [] } else { build_labels(items) }
+    let lim: u64 = if kind == .References { 200 } else { DEFAULT_RESULTS_LIMIT }
+    let filtered: Vec<Item> = if kind == .Grep {
+        []
+    } else {
+        rank_with_cached(mut matcher, "", items, labels, lim)
+    }
+    State {
+        kind,
         query: "",
         items: move items,
         filtered: move filtered,
@@ -173,78 +363,159 @@ pub fn State.open_files(root: str) -> State needs { std.sys.Fs } {
         preview_scroll: 0,
         preview_user_scrolled: false,
         show_preview: true,
+        loading,
+        search_gen,
         preview_key: "",
+        labels: move labels,
+        matcher: move matcher,
+        grep_has_batch: false,
     }
+}
+
+pub fn State.open_files(root: str) -> State needs { std.sys.Fs } {
+    let st = State.new(.Files, root, collect_files(root, DEFAULT_FILES_LIMIT), false, 0)
     st.load_preview_from_fs()
     st
 }
 
+/// Open a Files picker instantaneously from a cached file list (no filesystem walk).
+pub fn State.open_files_cached(root: str, move items: Vec<Item>) -> State {
+    State.new(.Files, root, move items, false, 0)
+}
+
+/// Open a Files picker immediately while a background walk streams items in.
+pub fn State.open_files_streaming(root: str, gen: u64) -> State {
+    State.new(.Files, root, [], true, gen)
+}
+
 pub fn State.open_buffers(move items: Vec<Item>) -> State {
-    let filtered = rank_items("", items, 100)
-    State {
-        kind: .Buffers,
-        query: "",
-        items: move items,
-        filtered: move filtered,
-        selected: 0,
-        root: ".",
-        preview: .Empty,
-        preview_scroll: 0,
-        preview_user_scrolled: false,
-        show_preview: true,
-        preview_key: "",
-    }
+    State.new(.Buffers, ".", move items, false, 0)
 }
 
 pub fn State.open_references(move items: Vec<Item>) -> State {
-    let filtered = rank_items("", items, 200)
-    State {
-        kind: .References,
-        query: "",
-        items: move items,
-        filtered: move filtered,
-        selected: 0,
-        root: ".",
-        preview: .Empty,
-        preview_scroll: 0,
-        preview_user_scrolled: false,
-        show_preview: true,
-        preview_key: "",
-    }
+    State.new(.References, ".", move items, false, 0)
 }
 
 pub fn State.open_grep(root: str) -> State needs { std.sys.Fs } {
-    let items = collect_files(root, 2000)
-    State {
-        kind: .Grep,
-        query: "",
-        items: move items,
-        filtered: [],
-        selected: 0,
-        root: root.clone(),
-        preview: .Empty,
-        preview_scroll: 0,
-        preview_user_scrolled: false,
-        show_preview: true,
-        preview_key: "",
-    }
+    State.new(.Grep, root, collect_files(root, DEFAULT_FILES_LIMIT), false, 0)
 }
 
-pub fn State.set_query(mut st: State, query: str) needs { std.sys.Fs } {
-    st.query = query.clone()
-    st.filtered = match st.kind {
-        .Files => rank_items(query, st.items, 100),
-        .Buffers => rank_items(query, st.items, 100),
-        .Grep => grep_files(query, st.items, 100),
-        .References => rank_items(query, st.items, 200),
-    }
+/// Open a Live Grep picker immediately without blocking on a synchronous directory walk.
+pub fn State.open_grep_async(root: str) -> State {
+    State.new(.Grep, root, [], false, 0)
+}
+
+priv fn clamp_selection(mut st: State) {
     if st.filtered.is_empty() {
         st.selected = 0
     } else if st.selected >= st.filtered.len() {
         st.selected = st.filtered.len() - 1
     }
+}
+
+/// Update `st.query` without executing a search yet (for input coalescing and debounced async grep).
+pub fn State.set_query_only(mut st: State, query: str) {
+    st.query = query.clone()
     st.preview_scroll = 0
     st.preview_user_scrolled = false
+}
+
+/// Re-rank `st.items` against `st.query` using cached `st.labels` and `st.matcher`.
+pub fn State.rerank(mut st: State) {
+    if st.kind == .Grep {
+        return
+    }
+    let lim: u64 = if st.kind == .References { 200 } else { DEFAULT_RESULTS_LIMIT }
+    st.filtered = rank_with_cached(mut st.matcher, st.query, st.items, st.labels, lim)
+    clamp_selection(mut st)
+    st.preview_scroll = 0
+    st.preview_user_scrolled = false
+}
+
+/// Synchronously update query and recompute results (used by sync callers and tests).
+pub fn State.set_query(mut st: State, query: str) needs { std.sys.Fs } {
+    st.query = query.clone()
+    if st.kind == .Grep {
+        st.filtered = grep_files(query, st.items, DEFAULT_RESULTS_LIMIT)
+        clamp_selection(mut st)
+        st.preview_scroll = 0
+        st.preview_user_scrolled = false
+    } else {
+        st.rerank()
+    }
+}
+
+/// Append a streamed batch of discovered files into a Files picker and refresh rankings.
+pub fn State.append_walk_batch(mut st: State, gen: u64, batch: Vec<Item>) -> bool {
+    if st.kind != .Files || st.search_gen != gen {
+        return false
+    }
+    for item in batch {
+        st.labels.push(item.label.clone())
+        st.items.push(item.clone())
+    }
+    st.rerank()
+    true
+}
+
+/// Mark a streaming Files walk complete.
+pub fn State.finish_walk(mut st: State, gen: u64) -> bool {
+    if st.kind != .Files || st.search_gen != gen {
+        return false
+    }
+    st.loading = false
+    true
+}
+
+/// Begin a new asynchronous Live Grep search generation (keeps existing hits until first batch arrives).
+pub fn State.begin_async_grep(mut st: State, gen: u64) {
+    st.search_gen = gen
+    st.loading = true
+    st.grep_has_batch = false
+}
+
+/// Clear Live Grep hits immediately (e.g. when query becomes empty).
+pub fn State.clear_grep_results(mut st: State, gen: u64) {
+    st.search_gen = gen
+    st.loading = false
+    st.grep_has_batch = false
+    st.filtered.clear()
+    st.selected = 0
+    st.clear_preview()
+}
+
+/// Apply one streamed Live Grep result batch for `gen`. Returns `true` if state changed.
+pub fn State.apply_grep_batch(mut st: State, gen: u64, move batch: Vec<Item>) -> bool {
+    if st.kind != .Grep || st.search_gen != gen {
+        return false
+    }
+    if !st.grep_has_batch {
+        st.filtered.clear()
+        st.selected = 0
+        st.grep_has_batch = true
+    }
+    for item in batch {
+        if st.filtered.len() >= DEFAULT_RESULTS_LIMIT {
+            break
+        }
+        st.filtered.push(item.clone())
+    }
+    clamp_selection(mut st)
+    true
+}
+
+/// Mark an asynchronous Live Grep generation complete.
+pub fn State.finish_async_grep(mut st: State, gen: u64) -> bool {
+    if st.kind != .Grep || st.search_gen != gen {
+        return false
+    }
+    st.loading = false
+    if !st.grep_has_batch {
+        st.filtered.clear()
+        st.selected = 0
+        st.clear_preview()
+    }
+    true
 }
 
 pub fn State.move_down(mut st: State) {
@@ -275,14 +546,19 @@ pub fn State.toggle_preview(mut st: State) {
     st.show_preview = !st.show_preview
 }
 
-priv fn split_preview_lines(text: str) -> Vec<str> {
-    let all = text.lines()
+/// Split at most `max_lines` lines from raw UTF-8 bytes using SIMD `find_byte`, avoiding
+/// splitting and cloning the tail of large files that will never be scrolled to.
+priv fn split_preview_lines_bytes(data: [u8], hl: Option<u64>) -> Vec<str> {
+    let max_lines: u64 = match hl {
+        .Some(ln) => std.num.min(ln + 180, MAX_PREVIEW_LINES),
+        .None => DEFAULT_TOP_PREVIEW_LINES,
+    }
     let lines: Vec<str> = []
-    let lim = if all.len() < MAX_PREVIEW_LINES { all.len() } else { MAX_PREVIEW_LINES }
-    let i: u64 = 0
-    while i < lim {
-        lines.push(all[i].clone())
-        i += 1
+    let pos: u64 = 0
+    while pos < data.len && lines.len() < max_lines {
+        let nl = std.bytes.find_byte(data, pos, data.len, 10u8)
+        lines.push(std.text.from_utf8_lossy(data[pos..trim_cr(data, pos, nl)]))
+        pos = if nl < data.len { nl + 1 } else { data.len }
     }
     lines
 }
@@ -295,10 +571,11 @@ pub fn State.set_preview_doc(mut st: State, doc: PreviewDoc) {
     st.preview_key = doc.cache_key.clone()
     st.preview_scroll = 0
     st.preview_user_scrolled = false
+    let raw = std.bytes.of_str(doc.text)
     st.preview = .File {
         title: doc.title.clone(),
         path: doc.path.clone(),
-        lines: split_preview_lines(doc.text),
+        lines: split_preview_lines_bytes(raw.view_of(), doc.highlight_line),
         highlight_line: doc.highlight_line,
     }
 }
@@ -330,22 +607,14 @@ pub fn State.load_preview_from_fs(mut st: State) needs { std.sys.Fs } {
     st.preview_scroll = 0
     st.preview_user_scrolled = false
 
-    let raw_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(item.path, MAX_PREVIEW_BYTES)
+    let max_bytes: u64 = if hl is .Some(_) { MAX_PREVIEW_BYTES } else { MAX_PREVIEW_TOP_BYTES }
+    let raw_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(item.path, max_bytes)
     let .Some(bytes) = raw_opt else {
         st.preview = .Empty
         return
     }
     let view_b = bytes.view_of()
-    let i: u64 = 0
-    while i < view_b.len {
-        if view_b[i] == 0 {
-            st.preview = .Binary { title: item.path.clone() }
-            return
-        }
-        i += 1
-    }
-    let text_opt: Option<str> = try bytes.to_str()
-    let .Some(text) = text_opt else {
+    if is_binary_bytes(view_b) {
         st.preview = .Binary { title: item.path.clone() }
         return
     }
@@ -357,7 +626,7 @@ pub fn State.load_preview_from_fs(mut st: State) needs { std.sys.Fs } {
     st.preview = .File {
         title,
         path: item.path.clone(),
-        lines: split_preview_lines(text),
+        lines: split_preview_lines_bytes(view_b, hl),
         highlight_line: hl,
     }
 }
@@ -374,14 +643,14 @@ pub fn State.preview_top_line(st: State, view_h: u64) -> u64 {
     }
     let max_top: u64 = if total > view_h { total - view_h } else { 0 }
     if st.preview_user_scrolled {
-        return if st.preview_scroll > max_top { max_top } else { st.preview_scroll }
+        return std.num.min(st.preview_scroll, max_top)
     }
     match st.preview {
         .File { highlight_line, .. } => {
             if highlight_line is .Some(hl) {
                 let half = view_h / 2
                 let ideal = if hl > half { hl - half } else { 0 }
-                if ideal > max_top { max_top } else { ideal }
+                std.num.min(ideal, max_top)
             } else {
                 0
             }
@@ -402,8 +671,7 @@ pub fn State.scroll_preview(mut st: State, down: bool, step: u64, view_h: u64) {
     let cur = st.preview_top_line(view_h)
     let max_top: u64 = if total > view_h { total - view_h } else { 0 }
     let next: u64 = if down {
-        let cand = cur + step
-        if cand > max_top { max_top } else { cand }
+        std.num.min(cur + step, max_top)
     } else {
         if cur > step { cur - step } else { 0 }
     }
