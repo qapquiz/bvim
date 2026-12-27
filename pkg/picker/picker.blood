@@ -25,6 +25,30 @@ pub struct Item {
     pub buf_idx: Option<u64>,
 }
 
+priv const MAX_PREVIEW_BYTES: u64 = 262144
+priv const MAX_PREVIEW_LINES: u64 = 4000
+
+/// Loaded preview content for the currently selected picker candidate.
+pub enum Preview {
+    Empty,
+    Binary { title: str },
+    File {
+        title: str,
+        path: str,
+        lines: Vec<str>,
+        highlight_line: Option<u64>,
+    },
+}
+
+/// Input descriptor for setting an in-memory picker preview (e.g. open buffers or tests).
+pub struct PreviewDoc {
+    pub cache_key: str,
+    pub title: str,
+    pub path: str,
+    pub text: str,
+    pub highlight_line: Option<u64>,
+}
+
 /// Active picker modal state.
 pub struct State {
     pub kind: Kind,
@@ -33,6 +57,11 @@ pub struct State {
     pub filtered: Vec<Item>,
     pub selected: u64,
     pub root: str,
+    pub preview: Preview,
+    pub preview_scroll: u64,
+    pub preview_user_scrolled: bool,
+    pub show_preview: bool,
+    priv preview_key: str,
 }
 
 /// Walk `root` honoring `.gitignore` and collect up to `limit` regular files.
@@ -133,14 +162,21 @@ pub fn grep_files(pattern: str, files: Vec<Item>, limit: u64) -> Vec<Item> needs
 pub fn State.open_files(root: str) -> State needs { std.sys.Fs } {
     let items = collect_files(root, 4000)
     let filtered = rank_items("", items, 100)
-    State {
+    let st = State {
         kind: .Files,
         query: "",
         items: move items,
         filtered: move filtered,
         selected: 0,
         root: root.clone(),
+        preview: .Empty,
+        preview_scroll: 0,
+        preview_user_scrolled: false,
+        show_preview: true,
+        preview_key: "",
     }
+    st.load_preview_from_fs()
+    st
 }
 
 pub fn State.open_buffers(move items: Vec<Item>) -> State {
@@ -152,6 +188,11 @@ pub fn State.open_buffers(move items: Vec<Item>) -> State {
         filtered: move filtered,
         selected: 0,
         root: ".",
+        preview: .Empty,
+        preview_scroll: 0,
+        preview_user_scrolled: false,
+        show_preview: true,
+        preview_key: "",
     }
 }
 
@@ -164,6 +205,11 @@ pub fn State.open_references(move items: Vec<Item>) -> State {
         filtered: move filtered,
         selected: 0,
         root: ".",
+        preview: .Empty,
+        preview_scroll: 0,
+        preview_user_scrolled: false,
+        show_preview: true,
+        preview_key: "",
     }
 }
 
@@ -176,6 +222,11 @@ pub fn State.open_grep(root: str) -> State needs { std.sys.Fs } {
         filtered: [],
         selected: 0,
         root: root.clone(),
+        preview: .Empty,
+        preview_scroll: 0,
+        preview_user_scrolled: false,
+        show_preview: true,
+        preview_key: "",
     }
 }
 
@@ -192,17 +243,23 @@ pub fn State.set_query(mut st: State, query: str) needs { std.sys.Fs } {
     } else if st.selected >= st.filtered.len() {
         st.selected = st.filtered.len() - 1
     }
+    st.preview_scroll = 0
+    st.preview_user_scrolled = false
 }
 
 pub fn State.move_down(mut st: State) {
     if !st.filtered.is_empty() && st.selected + 1 < st.filtered.len() {
         st.selected += 1
+        st.preview_scroll = 0
+        st.preview_user_scrolled = false
     }
 }
 
 pub fn State.move_up(mut st: State) {
     if st.selected > 0 {
         st.selected -= 1
+        st.preview_scroll = 0
+        st.preview_user_scrolled = false
     }
 }
 
@@ -212,4 +269,144 @@ pub fn State.selected_item(st: State) -> Option<Item> {
     } else {
         .None
     }
+}
+
+pub fn State.toggle_preview(mut st: State) {
+    st.show_preview = !st.show_preview
+}
+
+priv fn split_preview_lines(text: str) -> Vec<str> {
+    let all = text.lines()
+    let lines: Vec<str> = []
+    let lim = if all.len() < MAX_PREVIEW_LINES { all.len() } else { MAX_PREVIEW_LINES }
+    let i: u64 = 0
+    while i < lim {
+        lines.push(all[i].clone())
+        i += 1
+    }
+    lines
+}
+
+/// Populate the picker preview directly from in-memory text (used for open Buffers and tests).
+pub fn State.set_preview_doc(mut st: State, doc: PreviewDoc) {
+    if st.preview_key == doc.cache_key {
+        return
+    }
+    st.preview_key = doc.cache_key.clone()
+    st.preview_scroll = 0
+    st.preview_user_scrolled = false
+    st.preview = .File {
+        title: doc.title.clone(),
+        path: doc.path.clone(),
+        lines: split_preview_lines(doc.text),
+        highlight_line: doc.highlight_line,
+    }
+}
+
+/// Clear the active preview (e.g. when no candidates match).
+pub fn State.clear_preview(mut st: State) {
+    st.preview = .Empty
+    st.preview_key = ""
+    st.preview_scroll = 0
+    st.preview_user_scrolled = false
+}
+
+/// Load and cache the preview for the currently selected file-backed item from `std.sys.Fs`.
+pub fn State.load_preview_from_fs(mut st: State) needs { std.sys.Fs } {
+    let .Some(item) = st.selected_item() else {
+        st.clear_preview()
+        return
+    }
+    let hl: Option<u64> = if st.kind == .Grep || st.kind == .References || item.line > 0 {
+        .Some(item.line)
+    } else {
+        .None
+    }
+    let key = "fs:${item.path}:${item.line}"
+    if st.preview_key == key {
+        return
+    }
+    st.preview_key = key
+    st.preview_scroll = 0
+    st.preview_user_scrolled = false
+
+    let raw_opt: Option<std.bytes.Bytes> = try std.sys.Fs.read_regular_bounded(item.path, MAX_PREVIEW_BYTES)
+    let .Some(bytes) = raw_opt else {
+        st.preview = .Empty
+        return
+    }
+    let view_b = bytes.view_of()
+    let i: u64 = 0
+    while i < view_b.len {
+        if view_b[i] == 0 {
+            st.preview = .Binary { title: item.path.clone() }
+            return
+        }
+        i += 1
+    }
+    let text_opt: Option<str> = try bytes.to_str()
+    let .Some(text) = text_opt else {
+        st.preview = .Binary { title: item.path.clone() }
+        return
+    }
+    let title = if hl is .Some(ln) {
+        "${item.path}:${ln + 1}"
+    } else {
+        item.path.clone()
+    }
+    st.preview = .File {
+        title,
+        path: item.path.clone(),
+        lines: split_preview_lines(text),
+        highlight_line: hl,
+    }
+}
+
+/// Compute the 0-based top line to display in a preview pane of `view_h` rows,
+/// auto-centering `highlight_line` until the user manually scrolls the preview.
+pub fn State.preview_top_line(st: State, view_h: u64) -> u64 {
+    let total: u64 = match st.preview {
+        .File { lines, .. } => lines.len(),
+        _ => return 0,
+    }
+    if total == 0 || view_h == 0 {
+        return 0
+    }
+    let max_top: u64 = if total > view_h { total - view_h } else { 0 }
+    if st.preview_user_scrolled {
+        return if st.preview_scroll > max_top { max_top } else { st.preview_scroll }
+    }
+    match st.preview {
+        .File { highlight_line, .. } => {
+            if highlight_line is .Some(hl) {
+                let half = view_h / 2
+                let ideal = if hl > half { hl - half } else { 0 }
+                if ideal > max_top { max_top } else { ideal }
+            } else {
+                0
+            }
+        },
+        _ => 0,
+    }
+}
+
+/// Scroll the preview pane down or up by `step` lines, clamping within the loaded file.
+pub fn State.scroll_preview(mut st: State, down: bool, step: u64, view_h: u64) {
+    let total: u64 = match st.preview {
+        .File { lines, .. } => lines.len(),
+        _ => return,
+    }
+    if total == 0 || view_h == 0 {
+        return
+    }
+    let cur = st.preview_top_line(view_h)
+    let max_top: u64 = if total > view_h { total - view_h } else { 0 }
+    let next: u64 = if down {
+        let cand = cur + step
+        if cand > max_top { max_top } else { cand }
+    } else {
+        if cur > step { cur - step } else { 0 }
+    }
+    st.preview_scroll = next
+    st.preview_user_scrolled = true
 }

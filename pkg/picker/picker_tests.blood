@@ -27,5 +27,58 @@ test "MemFs file discovery and live regex grep picker" {
         gst.set_query("42")
         assert gst.filtered.len() == 2
         assert gst.filtered[0].label.contains("42")
+
+        // Preview loading highlights target line for grep hits and detects binary files
+        gst.load_preview_from_fs()
+        assert gst.preview is .File { .. }
+        if gst.preview is .File { highlight_line, lines, .. } {
+            assert highlight_line is .Some(_)
+            assert !lines.is_empty()
+        }
+
+        std.sys.Fs.write("repo/src/bin.dat", [0u8, 1u8, 2u8, 3u8])?
+        let bfiles = State.open_files("repo")
+        bfiles.set_query("bin.dat")
+        bfiles.load_preview_from_fs()
+        assert bfiles.preview is .Binary { .. }
     }
+}
+
+test "picker preview centers highlighted line and supports manual scrolling and toggle" {
+    let items: Vec<Item> = [
+        Item { label: "long.blood:31: target", path: "long.blood", line: 30, buf_idx: .None },
+    ]
+    let st = State.open_references(move items)
+    let buf = std.bytes.Bytes.new()
+    for i in 0u64..60 {
+        if i > 0 {
+            buf.push_byte('\n')
+        }
+        buf.push_str("line ")
+        buf.push_u64(i)
+    }
+    let text = buf.to_str() ?? ""
+    st.set_preview_doc(PreviewDoc {
+        cache_key: "k1",
+        title: "long.blood:31",
+        path: "long.blood",
+        text,
+        highlight_line: .Some(30),
+    })
+
+    // Auto-centers line 30 in a 16-row preview -> top = 30 - 8 = 22
+    assert st.preview_top_line(16) == 22
+
+    // Scrolling down advances from centered position; scrolling up returns
+    st.scroll_preview(true, 8, 16)
+    assert st.preview_top_line(16) == 30
+    st.scroll_preview(false, 10, 16)
+    assert st.preview_top_line(16) == 20
+
+    // Toggle hides and restores preview visibility
+    assert st.show_preview
+    st.toggle_preview()
+    assert !st.show_preview
+    st.toggle_preview()
+    assert st.show_preview
 }
