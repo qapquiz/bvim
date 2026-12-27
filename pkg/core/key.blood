@@ -117,6 +117,9 @@ priv fn parse_tag(tag: str) -> Option<KeyEvent> {
     if tag == "Tab" {
         return .Some(KeyEvent.plain(.Tab))
     }
+    if tag == "S-Tab" {
+        return .Some(KeyEvent { code: .Tab, ctrl: false, alt: false, shift: true })
+    }
     if tag == "Left" {
         return .Some(KeyEvent.plain(.Left))
     }

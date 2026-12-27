@@ -962,16 +962,28 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         .BracketNext => {
             ed.awaiting = .None
             clear_pending(mut ed)
-            if key.code is .Char { ch } && ch == 100 && !key.ctrl {
-                return .LspNextDiag
+            if key.code is .Char { ch } && !key.ctrl && !key.alt {
+                if ch == 'd' {
+                    return .LspNextDiag
+                }
+                if ch == 'b' {
+                    cycle_buffer(mut ed, true, 1)
+                    return .None
+                }
             }
             return .None
         },
         .BracketPrev => {
             ed.awaiting = .None
             clear_pending(mut ed)
-            if key.code is .Char { ch } && ch == 100 && !key.ctrl {
-                return .LspPrevDiag
+            if key.code is .Char { ch } && !key.ctrl && !key.alt {
+                if ch == 'd' {
+                    return .LspPrevDiag
+                }
+                if ch == 'b' {
+                    cycle_buffer(mut ed, false, 1)
+                    return .None
+                }
             }
             return .None
         },
@@ -1044,6 +1056,14 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
 
     // Arrow / nav keys
     match key.code {
+        .Tab => {
+            if !key.alt {
+                let cnt = effective_count(ed)
+                clear_pending(mut ed)
+                cycle_buffer(mut ed, !key.shift, cnt)
+            }
+            return .None
+        },
         .Left => {
             let dest = move_left(ed.buffers[ed.active_buf].buf.rope, ed.cursor, effective_count(ed))
             apply_motion(mut ed, dest, false, false)
@@ -1978,12 +1998,12 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
         }
         return .Quit
     }
-    if cmd == "vsplit" || cmd == "vs" {
+    if cmd == "vsplit" || cmd == "vsp" || cmd == "vs" {
         ed.split_active_window(.Vertical)
         return .None
     }
-    if cmd.starts_with("vsplit ") || cmd.starts_with("vs ") {
-        let off: u64 = if cmd.starts_with("vsplit ") { 7 } else { 3 }
+    if cmd.starts_with("vsplit ") || cmd.starts_with("vsp ") || cmd.starts_with("vs ") {
+        let off: u64 = if cmd.starts_with("vsplit ") { 7 } else if cmd.starts_with("vsp ") { 4 } else { 3 }
         let rest_v: view str = cmd[off..cmd.len()]
         return open_split_cmd(mut ed, .Vertical, rest_v.to_owned())
     }
@@ -2057,20 +2077,11 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
         return .None
     }
     if cmd == "bn" || cmd == "bnext" {
-        let n = ed.buffers.len()
-        if n > 1 {
-            record_current_jump(mut ed)
-            ed.switch_buffer_idx((ed.active_buf + 1) % n)
-        }
+        cycle_buffer(mut ed, true, 1)
         return .None
     }
     if cmd == "bp" || cmd == "bprev" {
-        let n = ed.buffers.len()
-        if n > 1 {
-            record_current_jump(mut ed)
-            let prev = if ed.active_buf == 0 { n - 1 } else { ed.active_buf - 1 }
-            ed.switch_buffer_idx(prev)
-        }
+        cycle_buffer(mut ed, false, 1)
         return .None
     }
     if cmd == "bd" || cmd == "bdelete" {
@@ -2565,6 +2576,23 @@ priv fn handle_window_command(mut ed: Editor, key: KeyEvent) {
                 ed.focus_window_idx(target_idx)
             }
         }
+    }
+}
+
+priv fn cycle_buffer(mut ed: Editor, forward: bool, count: u64) {
+    let n = ed.buffers.len()
+    if n <= 1 {
+        return
+    }
+    let step = count % n
+    let target: u64 = if forward {
+        (ed.active_buf + step) % n
+    } else {
+        (ed.active_buf + n - step) % n
+    }
+    if target != ed.active_buf {
+        record_current_jump(mut ed)
+        ed.switch_buffer_idx(target)
     }
 }
 

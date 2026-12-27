@@ -252,3 +252,42 @@ test "apply_plugin_actions mutates buffer and renders titled plugin popup" {
         assert all.contains("Lines: 2")
     }
 }
+
+test "terminal Tab and Shift-Tab (CSI Z) switch active buffer" {
+    let look = terminal.Look {
+        theme: ui.tokens.Theme.Dark,
+        depth: terminal.ColorDepth.Truecolor,
+    }
+    let scr = terminal.Screen.new(look, 60, 10)
+    let ed = bvim.core.Editor.from_str("first", .Some("one.blood"))
+    ed.load_file_contents("second", "two.blood")
+    ed.load_file_contents("third", "three.blood")
+    assert ed.display_name() == "three.blood"
+
+    // Plain Tab (0x09) wraps from three.blood -> one.blood
+    scr.keys_from_start()
+    let tab_ev = scr.read_event_at(b"\t", 1)
+    assert tab_ev is .Key { .. }
+    if tab_ev is .Key { code, mods, .. } {
+        let ke_opt = translate_terminal_key(code, mods)
+        assert ke_opt is .Some(_)
+        if ke_opt is .Some(ke) {
+            let _ = ed.handle_key(ke)
+        }
+    }
+    assert ed.display_name() == "one.blood"
+
+    // Shift-Tab (CSI Z: ESC [ Z) wraps backward from one.blood -> three.blood
+    scr.keys_from_start()
+    let stab_ev = scr.read_event_at(b"\x1b[Z", 2)
+    assert stab_ev is .Key { .. }
+    if stab_ev is .Key { code, mods, .. } {
+        let ke_opt = translate_terminal_key(code, mods)
+        assert ke_opt is .Some(_)
+        if ke_opt is .Some(ke) {
+            assert ke.code == .Tab && ke.shift
+            let _ = ed.handle_key(ke)
+        }
+    }
+    assert ed.display_name() == "three.blood"
+}

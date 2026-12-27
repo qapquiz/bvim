@@ -122,6 +122,25 @@ test "multi-buffer switching closing and per-buffer cursor preservation" {
     assert ed.display_name() == "b.blood"
     assert ed.cursor_position().line == 2
 
+    let _ = ed.feed_keys("[b")
+    assert ed.display_name() == "a.blood"
+    let _ = ed.feed_keys("]b")
+    assert ed.display_name() == "b.blood"
+
+    // <Tab> / <S-Tab> cycle buffers forward and backward (with wrap-around and counts)
+    ed.load_file_contents("third file", "c.blood")
+    assert ed.display_name() == "c.blood"
+    let _ = ed.feed_keys("<Tab>")
+    assert ed.display_name() == "a.blood"
+    let _ = ed.feed_keys("<S-Tab>")
+    assert ed.display_name() == "c.blood"
+    let _ = ed.feed_keys("2<S-Tab>")
+    assert ed.display_name() == "a.blood"
+    let _ = ed.feed_keys("2<Tab>")
+    assert ed.display_name() == "c.blood"
+    let _ = ed.feed_keys(":bd<CR>")
+    assert ed.display_name() == "b.blood"
+
     let _ = ed.feed_keys(":ls<CR>")
     assert ed.status_msg.contains("1:a.blood")
     assert ed.status_msg.contains("2*:b.blood")
@@ -186,6 +205,13 @@ test "split windows support independent cursors navigation and closing" {
     // Close second split with <C-w>q
     let _ = ed.feed_keys("<C-w>q")
     assert ed.window_count() == 1
+
+    // :vsp and :vsp <file> aliases for vertical splits
+    let _ = ed.feed_keys(":vsp<CR>")
+    assert ed.window_count() == 2
+    let open_req = ed.feed_keys(":vsp extra.blood<CR>")
+    assert ed.window_count() == 3
+    assert open_req == .Open { path: "extra.blood" }
 }
 
 test "LSP keybindings emit hover definition completion and diagnostic requests" {
