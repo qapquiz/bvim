@@ -184,7 +184,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                 }
                             }
                             if picker is .Some(_) {
-                                picker = handle_picker_key(mut ed, move picker, ke)
+                                picker = handle_picker_key(mut ed, move picker, ke, scr.rows.to_u64())
                             } else if explorer is .Some(_) {
                                 explorer = handle_explorer_key(mut ed, move explorer, ke)
                             } else if term_focused && term_pane is .Some(_) {
@@ -214,6 +214,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                             } else {
                                                 bvim.picker.State.open_files(".")
                                             }
+                                            sync_picker_preview(ed, mut st)
                                             picker = .Some(move st)
                                         },
                                         .LspHover => {
@@ -672,7 +673,9 @@ priv fn pump_lsp(
                     if ref_items.is_empty() {
                         ed.set_message("No references found", false)
                     } else {
-                        picker = .Some(bvim.picker.State.open_references(move ref_items))
+                        let ref_st = bvim.picker.State.open_references(move ref_items)
+                        sync_picker_preview(ed, mut ref_st)
+                        picker = .Some(move ref_st)
                     }
                 }
             },
@@ -947,36 +950,103 @@ priv fn apply_explorer_action(
     }
 }
 
+priv fn sync_picker_preview(ed: bvim.core.Editor, mut st: bvim.picker.State) needs { std.sys.Fs } {
+    if !st.show_preview {
+        return
+    }
+    let .Some(item) = st.selected_item() else {
+        st.clear_preview()
+        return
+    }
+    if item.buf_idx is .Some(bidx) {
+        if bidx < ed.buffers.len() {
+            let name = ed.buffers[bidx].display_name()
+            let path: str = match ed.buffers[bidx].path {
+                .Some(p) => p.clone(),
+                .None => name.clone(),
+            }
+            let cur_byte = if bidx == ed.active_buf { ed.cursor } else { ed.buffers[bidx].saved_cursor }
+            let cur_line = ed.buffers[bidx].buf.rope.byte_to_line(cur_byte)
+            let key = "buf:${ed.buffers[bidx].id.id}:${ed.buffers[bidx].buf.rev}:${cur_line}"
+            let title = "$name:${cur_line + 1}"
+            st.set_preview_doc(bvim.picker.PreviewDoc {
+                cache_key: key,
+                title,
+                path,
+                text: ed.buffers[bidx].buf.rope.to_str(),
+                highlight_line: .Some(cur_line),
+            })
+            return
+        }
+    }
+    st.load_preview_from_fs()
+}
+
+priv fn open_picker_selection(mut ed: bvim.core.Editor, st: bvim.picker.State, split_dir: Option<bvim.core.SplitDir>) needs { std.sys.Fs } {
+    if st.selected_item() is .Some(item) {
+        if split_dir is .Some(dir) {
+            ed.split_active_window(dir)
+        }
+        if item.buf_idx is .Some(bidx) {
+            ed.switch_buffer_idx(bidx)
+        } else {
+            open_file_into(mut ed, item.path)
+            if item.line > 0 || st.kind == .References || st.kind == .Grep {
+                ed.goto_line(item.line)
+            }
+        }
+    }
+}
+
 priv fn handle_picker_key(
     mut ed: bvim.core.Editor,
     move picker: Option<bvim.picker.State>,
     key: bvim.core.KeyEvent,
+    screen_rows: u64,
 ) -> Option<bvim.picker.State> needs { std.sys.Fs } {
     let .Some(st) = picker else {
         return .None
     }
-    if key.code == .Escape || (key.ctrl && key.code == .Char { ch: 99 }) {
+    if key.code == .Escape || (key.ctrl && key.code == (.Char { ch: 'c' })) {
         return .None
     }
-    if key.code == .Down || (key.ctrl && (key.code == .Char { ch: 106 } || key.code == .Char { ch: 110 })) {
+    if key.code == .Down || (key.ctrl && (key.code == (.Char { ch: 'j' }) || key.code == (.Char { ch: 'n' }))) {
         st.move_down()
+        sync_picker_preview(ed, mut st)
         return .Some(move st)
     }
-    if key.code == .Up || (key.ctrl && (key.code == .Char { ch: 107 } || key.code == .Char { ch: 112 })) {
+    if key.code == .Up || (key.ctrl && (key.code == (.Char { ch: 'k' }) || key.code == (.Char { ch: 'p' }))) {
         st.move_up()
+        sync_picker_preview(ed, mut st)
         return .Some(move st)
+    }
+    if key.code == .PageDown || (key.ctrl && key.code == (.Char { ch: 'd' })) {
+        let view_h = picker_preview_body_height(screen_rows)
+        let step = if view_h > 2 { view_h / 2 } else { 1 }
+        st.scroll_preview(true, step, view_h)
+        return .Some(move st)
+    }
+    if key.code == .PageUp || (key.ctrl && key.code == (.Char { ch: 'u' })) {
+        let view_h = picker_preview_body_height(screen_rows)
+        let step = if view_h > 2 { view_h / 2 } else { 1 }
+        st.scroll_preview(false, step, view_h)
+        return .Some(move st)
+    }
+    if key.alt && key.code == (.Char { ch: 'p' }) {
+        st.toggle_preview()
+        sync_picker_preview(ed, mut st)
+        return .Some(move st)
+    }
+    if key.ctrl && key.code == (.Char { ch: 'v' }) {
+        open_picker_selection(mut ed, st, .Some(.Vertical))
+        return .None
+    }
+    if key.ctrl && key.code == (.Char { ch: 's' }) {
+        open_picker_selection(mut ed, st, .Some(.Horizontal))
+        return .None
     }
     if key.code == .Enter {
-        if st.selected_item() is .Some(item) {
-            if item.buf_idx is .Some(bidx) {
-                ed.switch_buffer_idx(bidx)
-            } else {
-                open_file_into(mut ed, item.path)
-                if item.line > 0 || st.kind == .References || st.kind == .Grep {
-                    ed.goto_line(item.line)
-                }
-            }
-        }
+        open_picker_selection(mut ed, st, .None)
         return .None
     }
     if key.code == .Backspace {
@@ -984,12 +1054,14 @@ priv fn handle_picker_key(
             let cut = st.query.floor_char_boundary(st.query.len() - 1)
             let v: view str = st.query[0..cut]
             st.set_query(v.to_owned())
+            sync_picker_preview(ed, mut st)
         }
         return .Some(move st)
     }
     if key.code is .Char { ch } && !key.ctrl && !key.alt {
         let next_q = "${st.query}${bvim.core.scalar_to_str(ch)}"
         st.set_query(next_q)
+        sync_picker_preview(ed, mut st)
     }
     .Some(move st)
 }

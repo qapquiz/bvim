@@ -388,3 +388,49 @@ test "terminal Tab and Shift-Tab (CSI Z) switch active buffer" {
     }
     assert ed.display_name() == "three.blood"
 }
+
+test "render_picker_overlay draws fzf-lua side-by-side syntax preview with match highlight and controls" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("ws")?
+        std.sys.write_text("ws/demo.blood", "fn first() {}\nfn target() -> u64 { 42 }\nfn last() {}\n")?
+
+        let ed = bvim.core.Editor.from_str("unsaved live text\nsecond line", .Some("notes.blood"))
+        let _ = ed.feed_keys("i! <Esc>")
+
+        // 1. Live Grep preview highlights the matched line and renders syntax-highlighted code
+        let gst = bvim.picker.State.open_grep("ws")
+        gst.set_query("target")
+        sync_picker_preview(ed, mut gst)
+
+        let palette = dark_palette()
+        let g = terminal.new_grid(100, 18)
+        render_editor(mut g, ed, palette)
+        render_picker_overlay(mut g, gst, palette)
+
+        let dump = grid_text(g)
+        assert dump.contains("Live Grep (1)")
+        assert dump.contains("demo.blood:2")
+        assert dump.contains("fn target() -> u64 { 42 }")
+        assert dump.contains("┬")
+        assert dump.contains("┴")
+
+        // 2. Buffers picker previews unsaved in-memory edits via sync_picker_preview
+        let bst = bvim.picker.State.open_buffers(buffer_picker_items(ed))
+        sync_picker_preview(ed, mut bst)
+        let g2 = terminal.new_grid(100, 18)
+        render_picker_overlay(mut g2, bst, palette)
+        let dump2 = grid_text(g2)
+        assert dump2.contains("! unsaved live text")
+
+        // 3. Alt-p toggles preview off; Alt-p toggles back on
+        let toggled = handle_picker_key(mut ed, .Some(move bst), bvim.core.KeyEvent { code: .Char { ch: 'p' }, ctrl: false, alt: true, shift: false }, 18)
+        assert toggled is .Some(_)
+        if toggled is .Some(st_off) {
+            assert !st_off.show_preview
+            let g3 = terminal.new_grid(100, 18)
+            render_picker_overlay(mut g3, st_off, palette)
+            let dump3 = grid_text(g3)
+            assert !dump3.contains("┬")
+        }
+    }
+}

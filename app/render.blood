@@ -222,17 +222,57 @@ pub fn render_editor_full(
     }
 }
 
-/// Render a centered floating picker overlay (Files / Buffers / Live Grep) on top of `g`.
+/// Compute the preview body row count for a picker overlay on a terminal of `total_rows`.
+pub fn picker_preview_body_height(total_rows: u64) -> u64 {
+    let box_h: u64 = (total_rows * 4) / 5
+    let h: u64 = if box_h > 28 {
+        28
+    } else if box_h < 6 {
+        if total_rows > 2 { total_rows - 2 } else { total_rows }
+    } else {
+        box_h
+    }
+    if h > 2 { h - 2 } else { 1 }
+}
+
+priv fn truncate_left_title(s: str, max_chars: u64) -> str {
+    if max_chars == 0 {
+        return ""
+    }
+    let total = str_char_len(s)
+    if total <= max_chars {
+        return s.clone()
+    }
+    if max_chars <= 1 {
+        return "…"
+    }
+    let tail = slice_chars(s, total - (max_chars - 1), total)
+    "…$tail"
+}
+
+/// Render a centered floating picker overlay (Files / Buffers / Live Grep / References)
+/// with an `fzf-lua`-style side-by-side syntax-highlighted preview pane when space permits.
 pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, palette: Palette) {
     let cols = g.cols
     let rows = g.rows
     if cols < 16 || rows < 8 {
         return
     }
-    let box_w: u64 = (cols * 4) / 5
-    let w: u64 = if box_w > 96 { 96 } else if box_w < 20 { cols - 2 } else { box_w }
-    let box_h: u64 = (rows * 3) / 4
-    let h: u64 = if box_h > 22 { 22 } else if box_h < 6 { rows - 2 } else { box_h }
+    let use_preview = picker.show_preview && cols >= 64
+    let w: u64 = if use_preview {
+        let bw = (cols * 9) / 10
+        let capped = if bw > 132 { 132 } else { bw }
+        if capped > cols - 2 { cols - 2 } else { capped }
+    } else {
+        let bw = (cols * 4) / 5
+        if bw > 96 { 96 } else if bw < 20 { cols - 2 } else { bw }
+    }
+    let h: u64 = if use_preview {
+        picker_preview_body_height(rows) + 2
+    } else {
+        let bh = (rows * 3) / 4
+        if bh > 22 { 22 } else if bh < 6 { rows - 2 } else { bh }
+    }
     let x0: u64 = (cols - w) / 2
     let y0: u64 = (rows - h) / 2
 
@@ -240,20 +280,25 @@ pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, pa
     terminal.clear_rect(mut g, area, palette.popup_bg)
     draw_box_border(mut g, x0, y0, w, h, palette.gutter_active)
 
+    let sep_x: u64 = if use_preview { x0 + (w * 45) / 100 } else { x0 + w - 1 }
+    let list_inner_w: u64 = if sep_x > x0 + 1 { sep_x - (x0 + 1) } else { 1 }
+
+    // Horizontal prompt divider across the left list pane.
     let cx: u64 = x0 + 1
-    while cx + 1 < x0 + w {
+    while cx < sep_x {
         let _ = terminal.put_str_clipped(mut g, cx, y0 + 2, 1, "─", palette.gutter)
         cx += 1
     }
     let _ = terminal.put_str_clipped(mut g, x0, y0 + 2, 1, "├", palette.gutter_active)
-    let _ = terminal.put_str_clipped(mut g, x0 + w - 1, y0 + 2, 1, "┤", palette.gutter_active)
+    let _ = terminal.put_str_clipped(mut g, sep_x, y0 + 2, 1, "┤", palette.gutter_active)
 
     let title = " ${picker.kind.title()} (${picker.filtered.len()}) "
-    let _ = terminal.put_str_clipped(mut g, x0 + 2, y0, if w > 4 { w - 4 } else { 0 }, title, palette.gutter_active)
+    let title_w = if list_inner_w > 2 { list_inner_w - 2 } else { list_inner_w }
+    let _ = terminal.put_str_clipped(mut g, x0 + 2, y0, title_w, title, palette.gutter_active)
 
-    let inner_w: u64 = if w > 4 { w - 4 } else { 1 }
+    let prompt_w: u64 = if list_inner_w > 2 { list_inner_w - 2 } else { 1 }
     let prompt = "> ${picker.query}"
-    let _ = terminal.put_str_clipped(mut g, x0 + 2, y0 + 1, inner_w, prompt, palette.cmdline)
+    let _ = terminal.put_str_clipped(mut g, x0 + 2, y0 + 1, prompt_w, prompt, palette.cmdline)
 
     let list_rows: u64 = if h > 4 { h - 4 } else { 0 }
     let scroll_top: u64 = if picker.selected >= list_rows && list_rows > 0 {
@@ -270,17 +315,141 @@ pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, pa
         let is_sel = idx == picker.selected
         let st = if is_sel { palette.selection } else { palette.popup_bg }
         let row_y = y0 + 3 + row_i
-        let row_area = ui.tokens.Area.new((x0 + 1).to_u16(), row_y.to_u16(), (w - 2).to_u16(), 1)
+        let row_area = ui.tokens.Area.new((x0 + 1).to_u16(), row_y.to_u16(), list_inner_w.to_u16(), 1)
         terminal.clear_rect(mut g, row_area, st)
         let prefix = if is_sel { "> " } else { "  " }
         let line_label = "$prefix${picker.filtered[idx].label}"
-        let _ = terminal.put_str_clipped(mut g, x0 + 1, row_y, w - 2, line_label, st)
+        let _ = terminal.put_str_clipped(mut g, x0 + 1, row_y, list_inner_w, line_label, st)
         row_i += 1
     }
 
+    if use_preview {
+        // Draw vertical split divider with box-drawing junctions.
+        let _ = terminal.put_str_clipped(mut g, sep_x, y0, 1, "┬", palette.gutter_active)
+        let _ = terminal.put_str_clipped(mut g, sep_x, y0 + 1, 1, "│", palette.gutter_active)
+        let _ = terminal.put_str_clipped(mut g, sep_x, y0 + 2, 1, "┤", palette.gutter_active)
+        let sy = y0 + 3
+        while sy + 1 < y0 + h {
+            let _ = terminal.put_str_clipped(mut g, sep_x, sy, 1, "│", palette.gutter_active)
+            sy += 1
+        }
+        let _ = terminal.put_str_clipped(mut g, sep_x, y0 + h - 1, 1, "┴", palette.gutter_active)
+
+        let prev_x = sep_x + 1
+        let prev_w: u64 = if x0 + w > prev_x + 1 { (x0 + w - 1) - prev_x } else { 0 }
+        let prev_h: u64 = if h > 2 { h - 2 } else { 0 }
+        draw_picker_preview(mut g, picker, prev_x, y0, prev_w, prev_h, palette)
+
+        let hint = " ^d/^u:preview  ^v/^s:split  Alt-p:toggle "
+        if prev_w > 4 {
+            let hw = if hint.len() < prev_w - 2 { hint.len() } else { prev_w - 2 }
+            let _ = terminal.put_str_clipped(mut g, prev_x + 1, y0 + h - 1, hw, hint, palette.gutter)
+        }
+    }
+
     let cursor_x = x0 + 2 + prompt.len()
-    let max_cx = x0 + w - 2
+    let max_cx = if sep_x > 1 { sep_x - 1 } else { x0 + 2 }
     terminal.set_cursor(mut g, if cursor_x < max_cx { cursor_x } else { max_cx }, y0 + 1, true)
+}
+
+priv fn draw_picker_preview(
+    mut g: terminal.Grid,
+    picker: bvim.picker.State,
+    x0: u64,
+    y_border: u64,
+    w: u64,
+    h: u64,
+    palette: Palette,
+) {
+    if w < 4 || h == 0 {
+        return
+    }
+    let body_y = y_border + 1
+    match picker.preview {
+        .Empty => {
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, y_border, w - 2, " Preview ", palette.gutter)
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, body_y, w - 2, " (no preview)", palette.gutter)
+        },
+        .Binary { title } => {
+            let shown = truncate_left_title(title, if w > 4 { w - 4 } else { 1 })
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, y_border, w - 2, " $shown ", palette.gutter_active)
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, body_y, w - 2, " [binary file]", palette.gutter)
+        },
+        .File { title, path, lines, highlight_line } => {
+            let shown = truncate_left_title(title, if w > 4 { w - 4 } else { 1 })
+            let _ = terminal.put_str_clipped(mut g, x0 + 1, y_border, w - 2, " $shown ", palette.gutter_active)
+            if lines.is_empty() {
+                let _ = terminal.put_str_clipped(mut g, x0 + 1, body_y, w - 2, " (empty file)", palette.gutter)
+                return
+            }
+
+            let top = picker.preview_top_line(h)
+            let total = lines.len()
+            let max_num = if top + h < total { top + h } else { total }
+            let num_w = digits_u64(if max_num > 0 { max_num } else { 1 })
+            let g_w: u64 = if num_w + 2 < w { num_w + 2 } else { 0 }
+            let code_x = x0 + g_w
+            let code_w: u64 = if w > g_w { w - g_w } else { 0 }
+
+            let lexer = bvim.highlight.lexer_for_path(.Some(path.clone()))
+            let syn_spans: Vec<syntax.Span> = []
+            let warmup_start: u64 = if top > 32 { top - 32 } else { 0 }
+            let wln = warmup_start
+            while wln < top && wln < total {
+                bvim.highlight.lex_line_into(mut lexer, lines[wln], mut syn_spans)
+                wln += 1
+            }
+
+            let r: u64 = 0
+            while r < h {
+                let line_idx = top + r
+                if line_idx >= total {
+                    break
+                }
+                let row_y = body_y + r
+                let is_hl = highlight_line == .Some(line_idx)
+                let row_bg = if is_hl { palette.selection.bg } else { palette.popup_bg.bg }
+                if is_hl {
+                    let hl_area = ui.tokens.Area.new(x0.to_u16(), row_y.to_u16(), w.to_u16(), 1)
+                    terminal.clear_rect(mut g, hl_area, palette.selection)
+                }
+
+                if g_w > 0 {
+                    let g_fg = if is_hl { palette.gutter_active.fg } else { palette.gutter.fg }
+                    let g_attr = if is_hl { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }
+                    let g_style = terminal.style_full(g_fg, row_bg, g_attr)
+                    let num_label = right_pad_num(line_idx + 1, num_w + 1)
+                    let _ = terminal.put_str_clipped(mut g, x0, row_y, g_w, num_label, g_style)
+                }
+
+                let ln = lines[line_idx]
+                bvim.highlight.lex_line_into(mut lexer, ln, mut syn_spans)
+                let i: u64 = 0
+                let col_off: u64 = 0
+                while i < ln.len() && col_off < code_w {
+                    let d = std.text.decode_char(ln, i)
+                    let tone = bvim.highlight.tone_at_byte(syn_spans, i)
+                    let base_st = style_for_syntax_tone(tone, palette)
+                    let st = terminal.style_full(base_st.fg, row_bg, base_st.attr)
+                    if d.c == 9 {
+                        let spaces = 4 - (col_off % 4)
+                        let k: u64 = 0
+                        while k < spaces && col_off < code_w {
+                            let _ = terminal.put_str_clipped(mut g, code_x + col_off, row_y, 1, " ", st)
+                            col_off += 1
+                            k += 1
+                        }
+                    } else {
+                        let piece: view str = ln[i..(i + d.len)]
+                        let nx = terminal.put_str_clipped(mut g, code_x + col_off, row_y, code_w - col_off, piece.to_owned(), st)
+                        col_off = if nx > code_x { nx - code_x } else { col_off + 1 }
+                    }
+                    i += d.len
+                }
+                r += 1
+            }
+        },
+    }
 }
 
 priv fn draw_box_border(mut g: terminal.Grid, x0: u64, y0: u64, w: u64, h: u64, style: terminal.Style) {
