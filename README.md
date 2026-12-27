@@ -2,7 +2,7 @@
 
 [![CI & Release](https://github.com/qapquiz/bvim/actions/workflows/ci-release.yml/badge.svg)](https://github.com/qapquiz/bvim/actions/workflows/ci-release.yml)
 
-A fast, batteries-included, Neovim-inspired modal text editor written in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.23`).
+A fast, batteries-included, Neovim-inspired modal text editor written in **[Blood](https://github.com/anomalyco/blood)** (`v0.0.25`).
 
 `bvim` pairs Vim modal editing, split windows, fuzzy picking, 13-language syntax highlighting, native Git diff signs, an async LSP client, declarative TOML configuration with live hot-reload, and an embedded `:terminal` emulator — built on a pure, capability-free headless core (`caps: []`) with zero garbage collector and no embedded scripting VM.
 
@@ -35,7 +35,7 @@ Customize with flags (`--version v0.1.0`, `--dir /usr/local/bin`, `--no-plugins`
 
 ### Prerequisites (Build from Source)
 
-- **Blood `0.0.23`** (`blood --version`)
+- **Blood `0.0.25`** (`blood --version`)
 - **Clang 16+** (for native builds)
 
 ### Build & Run
@@ -311,7 +311,7 @@ See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete 
 
 ```text
 bvim/
-├── workspace.blood          # Workspace members & toolchain pin (0.0.23)
+├── workspace.blood          # Workspace members & toolchain pin (0.0.25)
 ├── app/                     # Thin pkg/terminal host shell, renderer, I/O, overlays
 ├── pkg/
     ├── text/                # bvim.text (caps: []) — Rope, UndoTree, Extmarks, Buffer

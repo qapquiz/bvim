@@ -11,7 +11,7 @@ description: >-
 
 `bvim` plugins run **out-of-process** over `Content-Length`-framed JSON-RPC 2.0 on stdin/stdout (the same transport as LSP). Write plugins as native Blood executables using `bvim.plugin` (`pkg/plugin`), or in any language speaking the stdio protocol documented in [references/protocol.md](./references/protocol.md).
 
-> If writing Blood code, also follow the `blood` skill (`v0.0.23` syntax, ownership, and lint rules).
+> If writing Blood code, also follow the `blood` skill (`v0.0.25` syntax, ownership, and lint rules).
 
 ## Workflow
 
