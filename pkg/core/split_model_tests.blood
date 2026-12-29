@@ -1,0 +1,635 @@
+namespace bvim.core
+
+/// Independent reference tree for up to 3 split panes (leaf indices are indices into `windows`).
+/// Encoded as a flat `Copy` value so `SplitState` can derive `Eq`, `Hash`, `Copy`.
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+priv struct Rect4 {
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+}
+
+/// Abstract model state for up to 3 windows and 2 buffers on an 80x21 pane viewport.
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+priv struct SplitState {
+    win_count: u8,
+    buf_count: u8,
+    active_win: u8,
+    active_buf: u8,
+    win_buf0: u8,
+    win_buf1: u8,
+    win_buf2: u8,
+    // Geometry of each window in `windows` order (zeroed for unused slots)
+    r0: Rect4,
+    r1: Rect4,
+    r2: Rect4,
+    // Tree encoding so the independent model can split/close without calling SplitLayout:
+    // kind: 0 = Single(0)
+    //       1 = Two(dir0: 0=V,1=H; left=l0, right=l1)
+    //       2 = LeftSplit(root_dir, sub_dir; ll, lr, r)
+    //       3 = RightSplit(root_dir, sub_dir; l, rl, rr)
+    tree_kind: u8,
+    root_dir: u8,
+    sub_dir: u8,
+    slot0: u8,
+    slot1: u8,
+    slot2: u8,
+}
+
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+priv enum SplitAct {
+    VSplit,
+    HSplit,
+    CloseWin,
+    NavLeftCtrl,
+    NavDownCtrl,
+    NavUpCtrl,
+    NavRightCtrl,
+    NavLeftWinW,
+    NavRightWinW,
+    CycleWin,
+    NewBuf,
+    NextBuf,
+    CloseBuf,
+}
+
+@derive(Copy)
+priv struct SplitModel {
+    max_wins: u8,
+    max_bufs: u8,
+    bug_ignore_ctrl_h: bool,
+}
+
+priv fn zero_rect() -> Rect4 {
+    Rect4 { x: 0, y: 0, w: 0, h: 0 }
+}
+
+priv fn split_rect_v(r: Rect4) -> (Rect4, Rect4) {
+    let sep: u16 = if r.w >= 3 { 1 } else { 0 }
+    let avail: u16 = if r.w > sep { r.w - sep } else { r.w }
+    let lw0: u16 = avail / 2
+    let lw: u16 = if lw0 == 0 && avail > 1 { 1 } else if lw0 >= avail && avail > 1 { avail - 1 } else { lw0 }
+    let rw: u16 = if avail > lw { avail - lw } else { 0 }
+    (
+        Rect4 { x: r.x, y: r.y, w: lw, h: r.h },
+        Rect4 { x: r.x + lw + sep, y: r.y, w: rw, h: r.h },
+    )
+}
+
+priv fn split_rect_h(r: Rect4) -> (Rect4, Rect4) {
+    let lh0: u16 = r.h / 2
+    let lh: u16 = if lh0 < 2 && r.h >= 4 { 2 } else if lh0 + 2 > r.h && r.h >= 4 { r.h - 2 } else { lh0 }
+    let rh: u16 = if r.h > lh { r.h - lh } else { 0 }
+    (
+        Rect4 { x: r.x, y: r.y, w: r.w, h: lh },
+        Rect4 { x: r.x, y: r.y + lh, w: r.w, h: rh },
+    )
+}
+
+priv fn split_rect(r: Rect4, dir: u8) -> (Rect4, Rect4) {
+    if dir == 0 { split_rect_v(r) } else { split_rect_h(r) }
+}
+
+priv fn state_win_buf(s: SplitState, idx: u8) -> u8 {
+    if idx == 0 { s.win_buf0 } else if idx == 1 { s.win_buf1 } else { s.win_buf2 }
+}
+
+priv fn state_set_win_buf(s: SplitState, idx: u8, b: u8) -> SplitState {
+    let out = s
+    if idx == 0 { out.win_buf0 = b }
+    else if idx == 1 { out.win_buf1 = b }
+    else { out.win_buf2 = b }
+    out
+}
+
+priv fn state_rect(s: SplitState, idx: u8) -> Rect4 {
+    if idx == 0 { s.r0 } else if idx == 1 { s.r1 } else { s.r2 }
+}
+
+priv fn state_set_rect(s: SplitState, idx: u8, r: Rect4) -> SplitState {
+    let out = s
+    if idx == 0 { out.r0 = r }
+    else if idx == 1 { out.r1 = r }
+    else { out.r2 = r }
+    out
+}
+
+priv fn recompute_model_rects(s: SplitState) -> SplitState {
+    let out = s
+    out.r0 = zero_rect()
+    out.r1 = zero_rect()
+    out.r2 = zero_rect()
+    let root = Rect4 { x: 0, y: 0, w: 80, h: 21 }
+    if out.tree_kind == 0 {
+        out = state_set_rect(out, out.slot0, root)
+    } else if out.tree_kind == 1 {
+        let (a, b) = split_rect(root, out.root_dir)
+        out = state_set_rect(out, out.slot0, a)
+        out = state_set_rect(out, out.slot1, b)
+    } else if out.tree_kind == 2 {
+        let (l, r) = split_rect(root, out.root_dir)
+        let (ll, lr) = split_rect(l, out.sub_dir)
+        out = state_set_rect(out, out.slot0, ll)
+        out = state_set_rect(out, out.slot1, lr)
+        out = state_set_rect(out, out.slot2, r)
+    } else {
+        let (l, r) = split_rect(root, out.root_dir)
+        let (rl, rr) = split_rect(r, out.sub_dir)
+        out = state_set_rect(out, out.slot0, l)
+        out = state_set_rect(out, out.slot1, rl)
+        out = state_set_rect(out, out.slot2, rr)
+    }
+    out
+}
+
+priv fn model_neighbor(s: SplitState, dir: NavDir) -> Option<u8> {
+    let cur = state_rect(s, s.active_win)
+    let best: Option<u8> = .None
+    let best_dist: u64 = 1_000_000
+    let i: u8 = 0
+    while i < s.win_count {
+        if i != s.active_win {
+            let r = state_rect(s, i)
+            let ok: bool = false
+            let dist: u64 = 0
+            match dir {
+                .Left => {
+                    if r.y < cur.y + cur.h && r.y + r.h > cur.y && r.x + r.w <= cur.x {
+                        ok = true
+                        dist = (cur.x - (r.x + r.w)).to_u64()
+                    }
+                },
+                .Right => {
+                    if r.y < cur.y + cur.h && r.y + r.h > cur.y && r.x >= cur.x + cur.w {
+                        ok = true
+                        dist = (r.x - (cur.x + cur.w)).to_u64()
+                    }
+                },
+                .Up => {
+                    if r.x < cur.x + cur.w && r.x + r.w > cur.x && r.y + r.h <= cur.y {
+                        ok = true
+                        dist = (cur.y - (r.y + r.h)).to_u64()
+                    }
+                },
+                .Down => {
+                    if r.x < cur.x + cur.w && r.x + r.w > cur.x && r.y >= cur.y + cur.h {
+                        ok = true
+                        dist = (r.y - (cur.y + cur.h)).to_u64()
+                    }
+                },
+            }
+            if ok && dist < best_dist {
+                best_dist = dist
+                best = .Some(i)
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+priv fn drop_slot(v: u8, dropped: u8) -> u8 {
+    if v > dropped { v - 1 } else { v }
+}
+
+priv fn model_split_step(m: SplitModel, s: SplitState, a: SplitAct) -> Option<SplitState> {
+    match a {
+        .VSplit | .HSplit => {
+            if s.win_count >= m.max_wins {
+                return .None
+            }
+            let dir: u8 = if a == .VSplit { 0 } else { 1 }
+            let new_idx = s.win_count
+            let next = state_set_win_buf(s, new_idx, s.active_buf)
+            next.win_count = s.win_count + 1
+            if s.tree_kind == 0 {
+                next.tree_kind = 1
+                next.root_dir = dir
+                next.slot0 = s.slot0
+                next.slot1 = new_idx
+            } else if s.tree_kind == 1 {
+                if s.active_win == s.slot0 {
+                    next.tree_kind = 2
+                    next.sub_dir = dir
+                    next.slot0 = s.slot0
+                    next.slot1 = new_idx
+                    next.slot2 = s.slot1
+                } else {
+                    next.tree_kind = 3
+                    next.sub_dir = dir
+                    next.slot0 = s.slot0
+                    next.slot1 = s.slot1
+                    next.slot2 = new_idx
+                }
+            } else {
+                return .None
+            }
+            next.active_win = new_idx
+            .Some(recompute_model_rects(next))
+        },
+        .CloseWin => {
+            if s.win_count <= 1 {
+                return .Some(s)
+            }
+            let d = s.active_win
+            let next = s
+            // Shift win_bufs down past `d`
+            if d == 0 {
+                next.win_buf0 = s.win_buf1
+                next.win_buf1 = s.win_buf2
+                next.win_buf2 = 0
+            } else if d == 1 {
+                next.win_buf1 = s.win_buf2
+                next.win_buf2 = 0
+            } else {
+                next.win_buf2 = 0
+            }
+            next.win_count = s.win_count - 1
+            // Collapse parent branch matching `SplitLayout.close` + `first_leaf`
+            let focus_old: u8 = 0
+            if s.tree_kind == 1 {
+                let surv = if s.slot0 == d { s.slot1 } else { s.slot0 }
+                next.tree_kind = 0
+                next.root_dir = 0
+                next.sub_dir = 0
+                next.slot0 = drop_slot(surv, d)
+                next.slot1 = 0
+                next.slot2 = 0
+                focus_old = surv
+            } else if s.tree_kind == 2 {
+                if d == s.slot0 || d == s.slot1 {
+                    let surv = if d == s.slot0 { s.slot1 } else { s.slot0 }
+                    next.tree_kind = 1
+                    next.sub_dir = 0
+                    next.slot0 = drop_slot(surv, d)
+                    next.slot1 = drop_slot(s.slot2, d)
+                    next.slot2 = 0
+                    focus_old = surv
+                } else {
+                    // Closing right leaf promotes left subtree (`sub_dir` becomes `root_dir`)
+                    next.tree_kind = 1
+                    next.root_dir = s.sub_dir
+                    next.sub_dir = 0
+                    next.slot0 = drop_slot(s.slot0, d)
+                    next.slot1 = drop_slot(s.slot1, d)
+                    next.slot2 = 0
+                    focus_old = s.slot0
+                }
+            } else {
+                // tree_kind == 3: Left=slot0, Right=(slot1, slot2)
+                if d == s.slot1 || d == s.slot2 {
+                    let surv = if d == s.slot1 { s.slot2 } else { s.slot1 }
+                    next.tree_kind = 1
+                    next.sub_dir = 0
+                    next.slot0 = drop_slot(s.slot0, d)
+                    next.slot1 = drop_slot(surv, d)
+                    next.slot2 = 0
+                    focus_old = surv
+                } else {
+                    next.tree_kind = 1
+                    next.root_dir = s.sub_dir
+                    next.sub_dir = 0
+                    next.slot0 = drop_slot(s.slot1, d)
+                    next.slot1 = drop_slot(s.slot2, d)
+                    next.slot2 = 0
+                    focus_old = s.slot1
+                }
+            }
+            next.active_win = drop_slot(focus_old, d)
+            next.active_buf = state_win_buf(next, next.active_win)
+            .Some(recompute_model_rects(next))
+        },
+        .NavLeftCtrl => {
+            if m.bug_ignore_ctrl_h {
+                return .Some(s)
+            }
+            let next = s
+            if model_neighbor(s, .Left) is .Some(t) {
+                next.active_win = t
+                next.active_buf = state_win_buf(next, t)
+            }
+            .Some(next)
+        },
+        .NavLeftWinW => {
+            let next = s
+            if model_neighbor(s, .Left) is .Some(t) {
+                next.active_win = t
+                next.active_buf = state_win_buf(next, t)
+            }
+            .Some(next)
+        },
+        .NavDownCtrl => {
+            let next = s
+            if model_neighbor(s, .Down) is .Some(t) {
+                next.active_win = t
+                next.active_buf = state_win_buf(next, t)
+            }
+            .Some(next)
+        },
+        .NavUpCtrl => {
+            let next = s
+            if model_neighbor(s, .Up) is .Some(t) {
+                next.active_win = t
+                next.active_buf = state_win_buf(next, t)
+            }
+            .Some(next)
+        },
+        .NavRightCtrl | .NavRightWinW => {
+            let next = s
+            if model_neighbor(s, .Right) is .Some(t) {
+                next.active_win = t
+                next.active_buf = state_win_buf(next, t)
+            }
+            .Some(next)
+        },
+        .CycleWin => {
+            let next = s
+            if s.win_count > 1 {
+                next.active_win = (s.active_win + 1) % s.win_count
+                next.active_buf = state_win_buf(next, next.active_win)
+            }
+            .Some(next)
+        },
+        .NewBuf => {
+            if s.buf_count >= m.max_bufs {
+                return .None
+            }
+            let nb = s.buf_count
+            let next = state_set_win_buf(s, s.active_win, nb)
+            next.buf_count = s.buf_count + 1
+            next.active_buf = nb
+            .Some(next)
+        },
+        .NextBuf => {
+            let next = s
+            if s.buf_count > 1 {
+                let nb = (s.active_buf + 1) % s.buf_count
+                next.active_buf = nb
+                next = state_set_win_buf(next, next.active_win, nb)
+            }
+            .Some(next)
+        },
+        .CloseBuf => {
+            let next = s
+            if s.buf_count <= 1 {
+                next.buf_count = 1
+                next.active_buf = 0
+                .Some(next)
+            } else {
+                let drop = s.active_buf
+                next.buf_count = s.buf_count - 1
+                next.active_buf = if drop >= next.buf_count { next.buf_count - 1 } else { drop }
+                let i: u8 = 0
+                while i < next.win_count {
+                    let wb = state_win_buf(next, i)
+                    let nb: u8 = if wb == drop {
+                        next.active_buf
+                    } else if wb > drop {
+                        wb - 1
+                    } else {
+                        wb
+                    }
+                    next = state_set_win_buf(next, i, nb)
+                    i += 1
+                }
+                .Some(next)
+            }
+        },
+    }
+}
+
+priv fn rects_overlap(a: Rect4, b: Rect4) -> bool {
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+impl verify.Named<SplitAct> for SplitModel {
+    fn action_name(_m: Self, a: SplitAct) -> str {
+        match a {
+            .VSplit => "vsplit",
+            .HSplit => "split",
+            .CloseWin => "close_win",
+            .NavLeftCtrl => "ctrl_h",
+            .NavDownCtrl => "ctrl_j",
+            .NavUpCtrl => "ctrl_k",
+            .NavRightCtrl => "ctrl_l",
+            .NavLeftWinW => "ctrl_w_h",
+            .NavRightWinW => "ctrl_w_l",
+            .CycleWin => "ctrl_w_w",
+            .NewBuf => "enew",
+            .NextBuf => "bn",
+            .CloseBuf => "bd_force",
+        }
+    }
+}
+
+impl verify.Model<SplitState, SplitAct> for SplitModel {
+    fn init(_m: Self, mut out: Vec<SplitState>) {
+        let s = SplitState {
+            win_count: 1,
+            buf_count: 1,
+            active_win: 0,
+            active_buf: 0,
+            win_buf0: 0,
+            win_buf1: 0,
+            win_buf2: 0,
+            r0: zero_rect(),
+            r1: zero_rect(),
+            r2: zero_rect(),
+            tree_kind: 0,
+            root_dir: 0,
+            sub_dir: 0,
+            slot0: 0,
+            slot1: 0,
+            slot2: 0,
+        }
+        out.push(recompute_model_rects(s))
+    }
+
+    fn actions(m: Self, s: SplitState, mut out: Vec<SplitAct>) {
+        if s.win_count < m.max_wins {
+            out.push(.VSplit)
+            out.push(.HSplit)
+        }
+        out.push(.CloseWin)
+        out.push(.NavLeftCtrl)
+        out.push(.NavDownCtrl)
+        out.push(.NavUpCtrl)
+        out.push(.NavRightCtrl)
+        out.push(.NavLeftWinW)
+        out.push(.NavRightWinW)
+        out.push(.CycleWin)
+        if s.buf_count < m.max_bufs {
+            out.push(.NewBuf)
+        }
+        out.push(.NextBuf)
+        out.push(.CloseBuf)
+    }
+
+    fn step(m: Self, s: SplitState, a: SplitAct) -> Option<SplitState> {
+        model_split_step(m, s, a)
+    }
+
+    fn check(m: Self, s: SplitState, mut broken: Vec<verify.FailureId>) {
+        if s.win_count == 0 || s.active_win >= s.win_count {
+            broken.push(verify.FailureId.invariant("active_win", .Custom("active_win_oob")))
+        }
+        if s.buf_count == 0 || s.active_buf >= s.buf_count {
+            broken.push(verify.FailureId.invariant("active_buf", .Custom("active_buf_oob")))
+        }
+        if state_win_buf(s, s.active_win) != s.active_buf {
+            broken.push(verify.FailureId.invariant("active_buf", .Custom("active_buf_desync")))
+        }
+        let i: u8 = 0
+        while i < s.win_count {
+            if state_win_buf(s, i) >= s.buf_count {
+                broken.push(verify.FailureId.invariant("win_buf", .Custom("win_buf_oob")))
+            }
+            let ri = state_rect(s, i)
+            if ri.w == 0 || ri.h == 0 || ri.x + ri.w > 80 || ri.y + ri.h > 21 {
+                broken.push(verify.FailureId.invariant("pane_rect", .Custom("rect_oob")))
+            }
+            let j: u8 = i + 1
+            while j < s.win_count {
+                if rects_overlap(ri, state_rect(s, j)) {
+                    broken.push(verify.FailureId.invariant("pane_rect", .Custom("rect_overlap")))
+                }
+                j += 1
+            }
+            i += 1
+        }
+        // <C-h> and <C-w>h must always agree on the next state
+        if model_split_step(m, s, .NavLeftCtrl) != model_split_step(m, s, .NavLeftWinW) {
+            broken.push(verify.FailureId.invariant("ctrl_h_parity", .Custom("ctrl_h_vs_ctrl_w_h")))
+        }
+    }
+}
+
+priv struct SplitSut {
+    ed: Editor,
+    // Mirror of the canonical tree encoding only for matching `SplitState`'s tree fields;
+    // all window counts, buffer indices, active indices, and pane rects come directly from `ed`.
+    shadow: SplitState,
+    model: SplitModel,
+}
+
+priv fn make_split_sut() -> SplitSut {
+    let ed = Editor.from_str("hello\nworld", .Some("a.blood"))
+    ed.set_viewport(20, 80)
+    let _ = ed.feed_keys("j$")
+    let starts: Vec<SplitState> = []
+    let model = SplitModel { max_wins: 3, max_bufs: 2, bug_ignore_ctrl_h: false }
+    verify.Model.init(model, mut starts)
+    SplitSut { ed, shadow: starts[0], model }
+}
+
+priv fn assert_editor_split_invariants(ed: Editor) -> bool {
+    if ed.windows.is_empty() || ed.active_win >= ed.windows.len() {
+        return false
+    }
+    if ed.buffers.is_empty() || ed.active_buf >= ed.buffers.len() {
+        return false
+    }
+    if ed.windows[ed.active_win].buf_idx != ed.active_buf {
+        return false
+    }
+    let rects = ed.window_rects(80, 21)
+    if rects.len() != ed.windows.len() {
+        return false
+    }
+    for w in ed.windows {
+        if w.buf_idx >= ed.buffers.len() {
+            return false
+        }
+        let rope = ed.buffers[w.buf_idx].buf.rope
+        if w.cursor > rope.byte_len() || !rope.is_char_boundary(w.cursor) {
+            return false
+        }
+    }
+    true
+}
+
+impl verify.Sut<SplitState, SplitAct> for SplitSut {
+    fn reset(mut sut: Self) {
+        let fresh = make_split_sut()
+        sut.ed = move fresh.ed
+        sut.shadow = fresh.shadow
+    }
+
+    fn apply(mut sut: Self, a: SplitAct) fails { verify.Refused } {
+        let keys = match a {
+            .VSplit => ":vsplit<CR>",
+            .HSplit => ":split<CR>",
+            .CloseWin => "<C-w>q",
+            .NavLeftCtrl => "<C-h>",
+            .NavDownCtrl => "<C-j>",
+            .NavUpCtrl => "<C-k>",
+            .NavRightCtrl => "<C-l>",
+            .NavLeftWinW => "<C-w>h",
+            .NavRightWinW => "<C-w>l",
+            .CycleWin => "<C-w>w",
+            .NewBuf => ":enew<CR>",
+            .NextBuf => ":bn<CR>",
+            .CloseBuf => ":bd!<CR>",
+        }
+        let _ = sut.ed.feed_keys(keys)
+        if !assert_editor_split_invariants(sut.ed) {
+            fail verify.Refused {}
+        }
+        if model_split_step(sut.model, sut.shadow, a) is .Some(next) {
+            sut.shadow = next
+        }
+    }
+
+    fn observe(sut: Self) -> SplitState {
+        let ed = sut.ed
+        let rects = ed.window_rects(80, 21)
+        let obs = sut.shadow
+        obs.win_count = ed.windows.len().to_u8()
+        obs.buf_count = ed.buffers.len().to_u8()
+        obs.active_win = ed.active_win.to_u8()
+        obs.active_buf = ed.active_buf.to_u8()
+        obs.win_buf0 = if ed.windows.len() > 0 { ed.windows[0].buf_idx.to_u8() } else { 0 }
+        obs.win_buf1 = if ed.windows.len() > 1 { ed.windows[1].buf_idx.to_u8() } else { 0 }
+        obs.win_buf2 = if ed.windows.len() > 2 { ed.windows[2].buf_idx.to_u8() } else { 0 }
+        obs.r0 = zero_rect()
+        obs.r1 = zero_rect()
+        obs.r2 = zero_rect()
+        let i: u64 = 0
+        while i < ed.windows.len() && i < 3 {
+            let wid = ed.windows[i].id
+            for r in rects {
+                if r.win_id == wid {
+                    obs = state_set_rect(obs, i.to_u8(), Rect4 {
+                        x: r.x.to_u16(),
+                        y: r.y.to_u16(),
+                        w: r.w.to_u16(),
+                        h: r.h.to_u16(),
+                    })
+                    break
+                }
+            }
+            i += 1
+        }
+        obs
+    }
+}
+
+test "model check split tree and multi-buffer lifecycle conformance" {
+    let model = SplitModel { max_wins: 3, max_bufs: 2, bug_ignore_ctrl_h: false }
+    let sp = verify.spec<SplitModel, SplitState, SplitAct>(model)
+    let space = sp.explore(.{ name: "bvim_splits", deadlock: true })
+    assert space.is_exhausted()
+
+    let sut = make_split_sut()
+    sp.conform(space, mut sut, .{ name: "bvim_splits" })
+
+    // Mutation gate: a mutant breaking <C-h> vs <C-w>h parity must be caught.
+    let mutant = SplitModel { max_wins: 3, max_bufs: 2, bug_ignore_ctrl_h: true }
+    let mutant_proof = verify.spec<SplitModel, SplitState, SplitAct>(mutant)
+        .try_explore(.{ name: "bvim_splits", deadlock: true }).verdict
+    verify.breaks("broken_ctrl_h", mutant_proof, .{
+        op: .Some("ctrl_h_parity"),
+        kind: .Some(.Custom("ctrl_h_vs_ctrl_w_h")),
+    }).assert_caught()
+}

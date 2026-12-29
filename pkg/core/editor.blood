@@ -440,6 +440,13 @@ pub fn Editor.close_active_buffer(mut ed: Editor, force: bool) -> bool {
         ed.cursor = 0
         ed.desired_col = 0
         ed.top_line = 0
+        for w in mut ed.windows {
+            w.buf_idx = 0
+            w.cursor = 0
+            w.desired_col = 0
+            w.top_line = 0
+            w.left_col = 0
+        }
         ed.mode = .Normal
         clear_pending(mut ed)
         refresh_search_marks(mut ed)

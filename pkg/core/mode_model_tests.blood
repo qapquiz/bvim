@@ -1,0 +1,362 @@
+namespace bvim.core
+
+/// Observable modal and prefix-awaiting state of `Editor`.
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+priv struct ModeState {
+    // 0=Normal, 1=Insert, 2=Visual, 3=VisualLine, 4=Command, 5=SearchForward
+    mode: u8,
+    // 0=None, 1=WinCmd, 2=GPrefix, 3=ZPrefix, 4=MacroRecord
+    awaiting: u8,
+    has_op: bool,
+    recording: bool,
+    has_err: bool,
+}
+
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+priv enum ModeAct {
+    Esc,
+    EnterInsert,
+    EnterVisual,
+    EnterVisualLine,
+    EnterCmd,
+    EnterSearch,
+    StartDelete,
+    StartG,
+    StartZ,
+    StartWin,
+    PressQ,
+    CharA,
+    Submit,
+    ValidEx,
+    InjectErr,
+}
+
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+priv enum ModePred {
+    NotCleanNormal,
+    CleanNormal,
+}
+
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+priv enum ModeLaw {
+    PressEsc,
+}
+
+@derive(Copy)
+priv struct ModeModel {
+    bug_keep_stale_err: bool,
+}
+
+priv fn mode_step(m: ModeModel, s: ModeState, a: ModeAct) -> Option<ModeState> {
+    let next = s
+    if a == .InjectErr {
+        if s.mode == 0 && s.awaiting == 0 && !s.has_op && !s.has_err {
+            next.has_err = true
+            return .Some(next)
+        }
+        return .None
+    }
+    if a == .ValidEx {
+        if s.mode == 0 && s.awaiting == 0 && !s.has_op {
+            if !m.bug_keep_stale_err {
+                next.has_err = false
+            }
+            return .Some(next)
+        }
+        return .None
+    }
+    if a == .Esc {
+        // In Command/Search, handle_cmdline Esc returns to Normal without clearing status_msg;
+        // in Normal, Esc clears awaiting, pending_op, and status_msg.
+        if s.mode == 0 {
+            next.awaiting = 0
+            next.has_op = false
+            next.has_err = false
+        } else {
+            next.mode = 0
+        }
+        return .Some(next)
+    }
+
+    // Non-Normal modes
+    if s.mode == 1 {
+        // Insert: printable/control keys stay in Insert
+        return .Some(next)
+    }
+    if s.mode == 2 || s.mode == 3 {
+        // Visual / VisualLine: `d` deletes and returns to Normal; `v`/`V` toggles back to Normal
+        if a == .StartDelete || (s.mode == 2 && a == .EnterVisual) || (s.mode == 3 && a == .EnterVisualLine) {
+            next.mode = 0
+        } else if s.mode == 2 && a == .EnterVisualLine {
+            next.mode = 3
+        } else if s.mode == 3 && a == .EnterVisual {
+            next.mode = 2
+        }
+        return .Some(next)
+    }
+    if s.mode == 4 || s.mode == 5 {
+        // Command / SearchForward
+        if a == .Submit {
+            next.mode = 0
+            if !m.bug_keep_stale_err {
+                next.has_err = false
+            }
+        }
+        return .Some(next)
+    }
+
+    // Normal mode with awaiting prefix
+    if s.awaiting != 0 {
+        let was = s.awaiting
+        next.awaiting = 0
+        if was == 4 && a == .CharA {
+            next.recording = true
+            next.has_err = false
+        }
+        next.has_op = false
+        return .Some(next)
+    }
+
+    // Normal mode top-level keys
+    match a {
+        .EnterInsert => {
+            if !s.has_op { next.mode = 1 }
+            next.has_op = false
+        },
+        .EnterVisual => {
+            if !s.has_op { next.mode = 2 }
+            next.has_op = false
+        },
+        .EnterVisualLine => {
+            if !s.has_op { next.mode = 3 }
+            next.has_op = false
+        },
+        .EnterCmd => {
+            next.mode = 4
+            next.has_op = false
+        },
+        .EnterSearch => {
+            next.mode = 5
+            next.has_op = false
+        },
+        .StartDelete => {
+            next.has_op = !s.has_op
+        },
+        .StartG => {
+            next.awaiting = 2
+        },
+        .StartZ => {
+            next.awaiting = 3
+        },
+        .StartWin => {
+            next.awaiting = 1
+            next.has_op = false
+        },
+        .PressQ => {
+            if !s.has_op {
+                if s.recording {
+                    next.recording = false
+                    next.has_err = false
+                } else {
+                    next.awaiting = 4
+                }
+            }
+        },
+        .CharA => {
+            if !s.has_op { next.mode = 1 }
+            next.has_op = false
+        },
+        _ => {},
+    }
+    .Some(next)
+}
+
+impl verify.Named<ModeAct> for ModeModel {
+    fn action_name(_m: Self, a: ModeAct) -> str {
+        match a {
+            .Esc => "esc",
+            .EnterInsert => "i",
+            .EnterVisual => "v",
+            .EnterVisualLine => "V",
+            .EnterCmd => "colon",
+            .EnterSearch => "slash",
+            .StartDelete => "d",
+            .StartG => "g",
+            .StartZ => "z",
+            .StartWin => "ctrl_w",
+            .PressQ => "q",
+            .CharA => "a",
+            .Submit => "enter",
+            .ValidEx => "valid_ex",
+            .InjectErr => "inject_err",
+        }
+    }
+}
+
+impl verify.Model<ModeState, ModeAct> for ModeModel {
+    fn init(_m: Self, mut out: Vec<ModeState>) {
+        out.push(ModeState { mode: 0, awaiting: 0, has_op: false, recording: false, has_err: false })
+    }
+
+    fn actions(_m: Self, s: ModeState, mut out: Vec<ModeAct>) {
+        out.push(.Esc)
+        if s.mode == 0 {
+            if s.awaiting == 0 && !s.has_op {
+                out.push(.EnterInsert)
+                out.push(.EnterVisual)
+                out.push(.EnterVisualLine)
+                out.push(.EnterCmd)
+                out.push(.EnterSearch)
+                out.push(.StartDelete)
+                out.push(.StartG)
+                out.push(.StartZ)
+                out.push(.StartWin)
+                out.push(.PressQ)
+                out.push(.ValidEx)
+                if !s.has_err {
+                    out.push(.InjectErr)
+                }
+            } else if s.awaiting != 0 {
+                out.push(.CharA)
+            } else {
+                // has_op == true
+                out.push(.StartDelete)
+                out.push(.StartG)
+            }
+        } else if s.mode == 2 || s.mode == 3 {
+            out.push(.EnterVisual)
+            out.push(.EnterVisualLine)
+            out.push(.StartDelete)
+        } else if s.mode == 4 || s.mode == 5 {
+            out.push(.Submit)
+        }
+    }
+
+    fn step(m: Self, s: ModeState, a: ModeAct) -> Option<ModeState> {
+        mode_step(m, s, a)
+    }
+
+    fn check(m: Self, s: ModeState, mut broken: Vec<verify.FailureId>) {
+        if s.mode != 0 && (s.awaiting != 0 || s.has_op) {
+            broken.push(verify.FailureId.invariant("mode_clean", .Custom("non_normal_has_pending")))
+        }
+        // In Normal idle with an error, ValidEx must clear `has_err`.
+        if s.mode == 0 && s.awaiting == 0 && !s.has_op && s.has_err {
+            if mode_step(m, s, .ValidEx) is .Some(after) && after.has_err {
+                broken.push(verify.FailureId.invariant("valid_ex_clears_err", .Custom("stale_err_after_ex")))
+            }
+        }
+    }
+}
+
+impl verify.Temporal<ModeState, ModeAct, ModePred, ModeLaw> for ModeModel {
+    fn holds(_m: Self, p: ModePred, s: ModeState) -> bool {
+        let clean = s.mode == 0 && s.awaiting == 0 && !s.has_op
+        match p {
+            .CleanNormal => clean,
+            .NotCleanNormal => !clean,
+        }
+    }
+
+    fn law(_m: Self, a: ModeAct) -> Option<ModeLaw> {
+        if a == .Esc { .Some(.PressEsc) } else { .None }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<ModePred>>, mut fair: Vec<verify.Fairness<ModeLaw>>) {
+        // Under weak fairness on <Esc>, every non-Normal/pending state returns to idle Normal.
+        props.push(.LeadsTo { trigger: .NotCleanNormal, response: .CleanNormal })
+        fair.push(.Weak { law: .PressEsc })
+    }
+}
+
+priv struct ModeSut {
+    ed: Editor,
+}
+
+priv fn make_mode_sut() -> ModeSut {
+    let ed = Editor.from_str("alpha beta\ngamma delta", .Some("demo.blood"))
+    ed.set_viewport(10, 40)
+    ModeSut { ed }
+}
+
+priv fn encode_mode(m: Mode) -> u8 {
+    match m {
+        .Normal => 0,
+        .Insert => 1,
+        .Visual => 2,
+        .VisualLine => 3,
+        .Command => 4,
+        .SearchForward => 5,
+        .SearchBackward => 5,
+    }
+}
+
+priv fn encode_awaiting(a: Awaiting) -> u8 {
+    match a {
+        .None => 0,
+        .WinCmd => 1,
+        .GPrefix => 2,
+        .ZPrefix => 3,
+        .MacroRecord => 4,
+        _ => 5,
+    }
+}
+
+impl verify.Sut<ModeState, ModeAct> for ModeSut {
+    fn reset(mut sut: Self) {
+        sut.ed = make_mode_sut().ed
+    }
+
+    fn apply(mut sut: Self, a: ModeAct) fails { verify.Refused } {
+        match a {
+            .InjectErr => sut.ed.set_message("Not an editor command: aabbss", true),
+            .ValidEx => { let _ = sut.ed.feed_keys(":set nu<CR>") },
+            .Esc => { let _ = sut.ed.handle_key(KeyEvent.esc()) },
+            .EnterInsert => { let _ = sut.ed.handle_key(KeyEvent.ch('i')) },
+            .EnterVisual => { let _ = sut.ed.handle_key(KeyEvent.ch('v')) },
+            .EnterVisualLine => { let _ = sut.ed.handle_key(KeyEvent.ch('V')) },
+            .EnterCmd => { let _ = sut.ed.handle_key(KeyEvent.ch(':')) },
+            .EnterSearch => { let _ = sut.ed.handle_key(KeyEvent.ch('/')) },
+            .StartDelete => { let _ = sut.ed.handle_key(KeyEvent.ch('d')) },
+            .StartG => { let _ = sut.ed.handle_key(KeyEvent.ch('g')) },
+            .StartZ => { let _ = sut.ed.handle_key(KeyEvent.ch('z')) },
+            .StartWin => { let _ = sut.ed.handle_key(KeyEvent.ctrl_ch('w')) },
+            .PressQ => { let _ = sut.ed.handle_key(KeyEvent.ch('q')) },
+            .CharA => { let _ = sut.ed.handle_key(KeyEvent.ch('a')) },
+            .Submit => { let _ = sut.ed.handle_key(KeyEvent.enter()) },
+        }
+        let rope = sut.ed.buffers[sut.ed.active_buf].buf.rope
+        if sut.ed.cursor > rope.byte_len() || !rope.is_char_boundary(sut.ed.cursor) {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(sut: Self) -> ModeState {
+        ModeState {
+            mode: encode_mode(sut.ed.mode),
+            awaiting: encode_awaiting(sut.ed.awaiting),
+            has_op: sut.ed.pending_op is .Some(_),
+            recording: sut.ed.recording_macro is .Some(_),
+            has_err: sut.ed.status_is_err,
+        }
+    }
+}
+
+test "model check modal state machine safety liveness and Editor conformance" {
+    let sp = verify.spec<ModeModel, ModeState, ModeAct>(ModeModel { bug_keep_stale_err: false })
+    let space = sp.explore(.{ name: "bvim_modes", deadlock: true })
+    assert space.is_exhausted()
+
+    sp.liveness(space, .{ name: "bvim_modes_liveness" })
+
+    let sut = make_mode_sut()
+    sp.conform(space, mut sut, .{ name: "bvim_modes" })
+
+    // Mutation gate: Issue #1 regression (stale error persisting after valid Ex command) must be caught.
+    let mutant_proof = verify.spec<ModeModel, ModeState, ModeAct>(ModeModel { bug_keep_stale_err: true })
+        .try_explore(.{ name: "bvim_modes", deadlock: true }).verdict
+    verify.breaks("issue1_stale_err", mutant_proof, .{
+        op: .Some("valid_ex_clears_err"),
+        kind: .Some(.Custom("stale_err_after_ex")),
+    }).assert_caught()
+}

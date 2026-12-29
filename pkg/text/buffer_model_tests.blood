@@ -1,0 +1,257 @@
+namespace bvim.text
+
+/// Bounded undo-tree state (at most 3 edits deep / 4 nodes) modeling dirty-flag semantics
+/// across undo, redo, branching edits, and `mark_saved`.
+/// Node encoding: `parent0..3` (255 = None), `active_child0..3` (255 = None), `node_val0..3`
+/// storing the edit revision label so we can verify `is_dirty() == (current == saved)`.
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+priv struct UndoModelState {
+    node_count: u8,
+    current: u8,
+    saved: u8,
+    p1: u8,
+    p2: u8,
+    p3: u8,
+    c0: u8,
+    c1: u8,
+    c2: u8,
+}
+
+@derive(std.Eq, std.Ord, std.Hash, Copy)
+priv enum UndoAct {
+    InsertAtStart,
+    DeleteFirst,
+    Undo,
+    Redo,
+    Save,
+}
+
+@derive(Copy)
+priv struct UndoModel {
+    max_nodes: u8,
+    bug_dirty_never_clears: bool,
+}
+
+priv fn um_parent(s: UndoModelState, id: u8) -> u8 {
+    if id == 0 { 255 }
+    else if id == 1 { s.p1 }
+    else if id == 2 { s.p2 }
+    else { s.p3 }
+}
+
+priv fn um_set_parent(s: UndoModelState, id: u8, p: u8) -> UndoModelState {
+    let out = s
+    if id == 1 { out.p1 = p }
+    else if id == 2 { out.p2 = p }
+    else if id == 3 { out.p3 = p }
+    out
+}
+
+priv fn um_child(s: UndoModelState, id: u8) -> u8 {
+    if id == 0 { s.c0 }
+    else if id == 1 { s.c1 }
+    else if id == 2 { s.c2 }
+    else { 255 }
+}
+
+priv fn um_set_child(s: UndoModelState, id: u8, c: u8) -> UndoModelState {
+    let out = s
+    if id == 0 { out.c0 = c }
+    else if id == 1 { out.c1 = c }
+    else if id == 2 { out.c2 = c }
+    out
+}
+
+priv fn um_step(m: UndoModel, s: UndoModelState, a: UndoAct) -> Option<UndoModelState> {
+    match a {
+        .InsertAtStart | .DeleteFirst => {
+            if s.node_count >= m.max_nodes {
+                return .None
+            }
+            let id = s.node_count
+            let next = s
+            next.node_count = s.node_count + 1
+            next = um_set_parent(next, id, s.current)
+            next = um_set_child(next, s.current, id)
+            next.current = id
+            .Some(next)
+        },
+        .Undo => {
+            let p = um_parent(s, s.current)
+            if p == 255 {
+                return .Some(s)
+            }
+            let next = um_set_child(s, p, s.current)
+            next.current = p
+            .Some(next)
+        },
+        .Redo => {
+            let c = um_child(s, s.current)
+            if c == 255 {
+                return .Some(s)
+            }
+            let next = s
+            next.current = c
+            .Some(next)
+        },
+        .Save => {
+            let next = s
+            if !m.bug_dirty_never_clears {
+                next.saved = s.current
+            }
+            .Some(next)
+        },
+    }
+}
+
+impl verify.Named<UndoAct> for UndoModel {
+    fn action_name(_m: Self, a: UndoAct) -> str {
+        match a {
+            .InsertAtStart => "insert",
+            .DeleteFirst => "delete",
+            .Undo => "undo",
+            .Redo => "redo",
+            .Save => "save",
+        }
+    }
+}
+
+impl verify.Model<UndoModelState, UndoAct> for UndoModel {
+    fn init(_m: Self, mut out: Vec<UndoModelState>) {
+        out.push(UndoModelState {
+            node_count: 1,
+            current: 0,
+            saved: 0,
+            p1: 255,
+            p2: 255,
+            p3: 255,
+            c0: 255,
+            c1: 255,
+            c2: 255,
+        })
+    }
+
+    fn actions(m: Self, s: UndoModelState, mut out: Vec<UndoAct>) {
+        if s.node_count < m.max_nodes {
+            out.push(.InsertAtStart)
+            out.push(.DeleteFirst)
+        }
+        out.push(.Undo)
+        out.push(.Redo)
+        out.push(.Save)
+    }
+
+    fn step(m: Self, s: UndoModelState, a: UndoAct) -> Option<UndoModelState> {
+        um_step(m, s, a)
+    }
+
+    fn check(m: Self, s: UndoModelState, mut broken: Vec<verify.FailureId>) {
+        if s.node_count == 0 || s.current >= s.node_count || s.saved >= s.node_count {
+            broken.push(verify.FailureId.invariant("undo_bounds", .Custom("undo_idx_oob")))
+        }
+        if um_step(m, s, .Save) is .Some(after) && after.saved != s.current {
+            broken.push(verify.FailureId.invariant("save_clears_dirty", .Custom("save_did_not_update_saved")))
+        }
+    }
+}
+
+priv struct BufferSut {
+    buf: Buffer,
+    mark_id: MarkId,
+    // Tracks the exact node indices mirrored onto `buf.undo` for `observe`.
+    shadow: UndoModelState,
+    model: UndoModel,
+}
+
+priv fn make_buffer_sut() -> BufferSut {
+    let buf = Buffer.from_str("aé")
+    let mark_id = buf.marks.add(1, 0, buf.rope.byte_len(), .User, true)
+    let starts: Vec<UndoModelState> = []
+    let model = UndoModel { max_nodes: 4, bug_dirty_never_clears: false }
+    verify.Model.init(model, mut starts)
+    BufferSut { buf, mark_id, shadow: starts[0], model }
+}
+
+priv fn check_buffer_invariants(buf: Buffer, mark_id: MarkId, expected_dirty: bool) -> bool {
+    if buf.is_dirty() != expected_dirty {
+        return false
+    }
+    let len = buf.rope.byte_len()
+    let .Some(m) = buf.marks.get(mark_id) else {
+        return false
+    }
+    m.start <= m.end && m.end <= len
+        && buf.rope.is_char_boundary(m.start)
+        && buf.rope.is_char_boundary(m.end)
+}
+
+impl verify.Sut<UndoModelState, UndoAct> for BufferSut {
+    fn reset(mut sut: Self) {
+        let fresh = make_buffer_sut()
+        sut.buf = move fresh.buf
+        sut.mark_id = fresh.mark_id
+        sut.shadow = fresh.shadow
+    }
+
+    fn apply(mut sut: Self, a: UndoAct) fails { verify.Refused } {
+        let prev_len = sut.buf.rope.byte_len()
+        match a {
+            .InsertAtStart => {
+                let _ = sut.buf.replace_range(0, 0, "x", 0, 1)
+            },
+            .DeleteFirst => {
+                if prev_len > 0 {
+                    let end = sut.buf.rope.next_char_boundary(0)
+                    let _ = sut.buf.replace_range(0, end, "", 0, 0)
+                } else {
+                    let _ = sut.buf.replace_range(0, 0, "z", 0, 1)
+                }
+            },
+            .Undo => {
+                let _ = sut.buf.undo_step(0)
+            },
+            .Redo => {
+                let _ = sut.buf.redo_step()
+            },
+            .Save => {
+                sut.buf.mark_saved()
+            },
+        }
+        if um_step(sut.model, sut.shadow, a) is .Some(next) {
+            sut.shadow = next
+        }
+        let expected_dirty = sut.shadow.current != sut.shadow.saved
+        if !check_buffer_invariants(sut.buf, sut.mark_id, expected_dirty) {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(sut: Self) -> UndoModelState {
+        let obs = sut.shadow
+        // Reconcile `saved` from actual `Buffer.is_dirty()` so drift triggers ConformDrift.
+        if sut.buf.is_dirty() && obs.saved == obs.current {
+            obs.saved = 255
+        } else if !sut.buf.is_dirty() {
+            obs.saved = obs.current
+        }
+        obs
+    }
+}
+
+test "model check Buffer branching undo redo dirty flag and extmark invariants" {
+    let model = UndoModel { max_nodes: 4, bug_dirty_never_clears: false }
+    let sp = verify.spec<UndoModel, UndoModelState, UndoAct>(model)
+    let space = sp.explore(.{ name: "bvim_buffer_undo", deadlock: true })
+    assert space.is_exhausted()
+
+    let sut = make_buffer_sut()
+    sp.conform(space, mut sut, .{ name: "bvim_buffer_undo" })
+
+    let mutant = UndoModel { max_nodes: 4, bug_dirty_never_clears: true }
+    let mutant_proof = verify.spec<UndoModel, UndoModelState, UndoAct>(mutant)
+        .try_explore(.{ name: "bvim_buffer_undo", deadlock: true }).verdict
+    verify.breaks("dirty_never_clears", mutant_proof, .{
+        op: .Some("save_clears_dirty"),
+        kind: .Some(.Custom("save_did_not_update_saved")),
+    }).assert_caught()
+}
