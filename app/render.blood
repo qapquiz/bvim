@@ -288,7 +288,7 @@ pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, pa
     // Horizontal prompt divider across the left list pane.
     let cx: u64 = x0 + 1
     while cx < sep_x {
-        let _ = terminal.put_str_clipped(mut g, cx, y0 + 2, 1, "─", palette.gutter)
+        let _ = terminal.put_str_clipped(mut g, cx, y0 + 2, 1, "─", palette.gutter_active)
         cx += 1
     }
     let _ = terminal.put_str_clipped(mut g, x0, y0 + 2, 1, "├", palette.gutter_active)
