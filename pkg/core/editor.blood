@@ -2049,6 +2049,7 @@ priv fn handle_cmdline(mut ed: Editor, key: KeyEvent) -> IoRequest {
         let input = std.mem.replace(mut ed.cmdline, "")
         let was_mode = ed.mode
         ed.mode = .Normal
+        ed.set_message("", false)
         if was_mode == .Command {
             return execute_ex_command(mut ed, input)
         } else {

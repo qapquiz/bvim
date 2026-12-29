@@ -91,6 +91,11 @@ test "ex commands write quit guard and options" {
 
     let _ = ed.feed_keys(":set rnu<CR>")
     assert ed.options.relativenumber
+
+    // Running a valid command clears a previous command-line error
+    ed.set_message("Not an editor command: aabbss", true)
+    assert ed.feed_keys(":Plugins<CR>") == .ListPlugins
+    assert !ed.status_is_err && ed.status_msg.is_empty()
 }
 
 test "pair text objects handle nested delimiters" {
