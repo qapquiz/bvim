@@ -180,12 +180,13 @@ test "render_editor_full renders LSP diagnostics undercurl hover card and comple
 
 test "MemFs config hot-reload applies options theme keymaps and preserves last-good on error" {
     provide { std.sys.MemFs } {
-        std.sys.write_text("config.toml", "[editor]\nrelativenumber = true\ntabstop = 2\ntheme = \"light\"\n[keys.normal]\n\"<C-s>\" = \":w<CR>\"\n")?
+        std.sys.write_text("config.toml", "[editor]\nrelativenumber = true\ntabstop = 2\neob = \" \"\ntheme = \"light\"\n[keys.normal]\n\"<C-s>\" = \":w<CR>\"\n")?
         let ed = bvim.core.Editor.from_str("hello", .Some("a.txt"))
         let rt = ConfigRuntime.new(.Some("config.toml"))
         assert rt.reload(mut ed, false)
         assert ed.options.relativenumber
         assert ed.options.tabstop == 2
+        assert ed.options.eob == 32
         assert rt.settings.theme == .Light
 
         // Custom <C-s> keymap expands to :w<CR>
@@ -199,11 +200,35 @@ test "MemFs config hot-reload applies options theme keymaps and preserves last-g
         assert ed.status_is_err
 
         // Fixing TOML hot-reloads cleanly
-        std.sys.write_text("config.toml", "[editor]\nrelativenumber = false\ntheme = \"dark\"\n")?
+        std.sys.write_text("config.toml", "[editor]\nrelativenumber = false\neob = \"·\"\ntheme = \"dark\"\n")?
         assert rt.reload(mut ed, true)
         assert !ed.options.relativenumber
+        assert ed.options.eob == 183
         assert rt.settings.theme == .Dark
     }
+}
+
+test "render_editor respects configured eob marker including blank and unicode" {
+    let ed = bvim.core.Editor.from_str("only line", .Some("demo.blood"))
+    ed.set_viewport(4, 30)
+    let g = terminal.new_grid(30, 6)
+
+    // Space hides the end-of-buffer marker
+    ed.options.eob = 32
+    render_editor(mut g, ed, dark_palette())
+    assert grid_row_text(g, 0) == "   1 only line"
+    assert grid_row_text(g, 1) == ""
+    assert grid_row_text(g, 2) == ""
+
+    // Empty (0) also hides the marker
+    ed.options.eob = 0
+    render_editor(mut g, ed, dark_palette())
+    assert grid_row_text(g, 1) == ""
+
+    // Custom Unicode scalar draws that marker
+    ed.options.eob = 183
+    render_editor(mut g, ed, dark_palette())
+    assert grid_row_text(g, 1) == "·"
 }
 
 test "render_vt_pane draws embedded terminal output and mode status bar" {

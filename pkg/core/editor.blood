@@ -110,6 +110,7 @@ pub struct EditorOptions {
     pub tabstop: u64 = 4,
     pub expandtab: bool = true,
     pub scrolloff: u64 = 3,
+    pub eob: u32 = 126,
 }
 
 /// Pure, capability-free modal editor state machine.

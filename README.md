@@ -63,6 +63,7 @@ relativenumber = false
 tabstop = 4
 expandtab = true
 scrolloff = 3
+eob = "~"      # end-of-buffer marker ("~" by default; " " or "" to hide)
 theme = "dark" # "dark" or "light"
 
 [lsp.blood]

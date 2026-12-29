@@ -90,6 +90,7 @@ pub struct Settings {
     pub tabstop: u64,
     pub expandtab: bool,
     pub scrolloff: u64,
+    pub eob: str,
     pub theme: ThemeChoice,
     pub lsp_servers: Map<str, LspServerConfig>,
     pub normal_keymaps: Vec<KeymapEntry>,
@@ -106,6 +107,7 @@ pub fn Settings.default() -> Settings {
         tabstop: 4,
         expandtab: true,
         scrolloff: 3,
+        eob: "~",
         theme: .Dark,
         lsp_servers: Map.new<str, LspServerConfig>(),
         normal_keymaps: [],
@@ -210,6 +212,19 @@ priv fn parse_editor_section(mut settings: Settings, val: toml.Value) fails { Er
             settings.tabstop = ts
         } else if entry.key == "scrolloff" {
             settings.scrolloff = expect_u64("editor.scrolloff", entry.value)?
+        } else if entry.key == "eob" {
+            let s = expect_str("editor.eob", entry.value)?
+            let count: u64 = 0
+            for ch in s.chars() {
+                if ch < 32 || ch == 127 {
+                    fail Error { message: "editor.eob must not be a control character" }
+                }
+                count += 1
+            }
+            if count > 1 {
+                fail Error { message: "editor.eob must be empty or a single character" }
+            }
+            settings.eob = s
         } else if entry.key == "theme" {
             let name = expect_str("editor.theme", entry.value)?
             if name == "dark" {

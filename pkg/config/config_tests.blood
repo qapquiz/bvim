@@ -7,6 +7,7 @@ test "empty config produces default settings" {
     assert s.tabstop == 4
     assert s.expandtab
     assert s.scrolloff == 3
+    assert s.eob == "~"
     assert s.theme == .Dark
     assert s.normal_keymaps.is_empty()
     assert s.plugins.is_empty()
@@ -25,6 +26,7 @@ relativenumber = true
 tabstop = 2
 expandtab = false
 scrolloff = 5
+eob = " "
 theme = "light"
 
 [lsp.blood]
@@ -69,6 +71,7 @@ show_numbers = true
     assert s.tabstop == 2
     assert !s.expandtab
     assert s.scrolloff == 5
+    assert s.eob == " "
     assert s.theme == .Light
 
     let blood_lsp = s.lsp_servers.lookup("blood")
@@ -134,4 +137,21 @@ test "invalid config returns descriptive errors" {
 
     let bad_tab_key = try parse_settings("[tabline]\nunknown = true")
     assert bad_tab_key.is_err()
+
+    let bad_eob_multi = try parse_settings("[editor]\neob = \"~~\"")
+    assert bad_eob_multi.is_err()
+
+    let bad_eob_ctrl = try parse_settings("[editor]\neob = \"\\n\"")
+    assert bad_eob_ctrl.is_err()
+
+    let bad_eob_type = try parse_settings("[editor]\neob = 123")
+    assert bad_eob_type.is_err()
+}
+
+test "editor.eob accepts empty string space and unicode character" {
+    let empty = parse_settings("[editor]\neob = \"\"")?
+    assert empty.eob == ""
+
+    let dot = parse_settings("[editor]\neob = \"·\"")?
+    assert dot.eob == "·"
 }

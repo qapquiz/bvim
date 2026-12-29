@@ -641,12 +641,19 @@ priv fn render_pane(
         wln += 1
     }
 
+    let eob_str: str = if ed.options.eob != 0 && ed.options.eob != 32 {
+        std.text.from_scalar(ed.options.eob)
+    } else {
+        ""
+    }
     let screen_row: u64 = 0
     while screen_row < text_rows {
         let abs_y = rect.y + screen_row
         let line_idx = win_top + screen_row
         if line_idx >= total_lines {
-            let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, rect.w, "~", palette.tilde)
+            if !eob_str.is_empty() {
+                let _ = terminal.put_str_clipped(mut g, rect.x, abs_y, rect.w, eob_str, palette.tilde)
+            }
             screen_row += 1
             continue
         }

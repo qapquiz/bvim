@@ -54,6 +54,13 @@ pub fn ConfigRuntime.new(path: Option<str>) -> ConfigRuntime {
     }
 }
 
+priv fn eob_scalar(s: str) -> u32 {
+    for ch in s.chars() {
+        return ch
+    }
+    0
+}
+
 /// Apply parsed editor options to `ed`.
 pub fn apply_settings_to_editor(settings: bvim.config.Settings, mut ed: bvim.core.Editor) {
     ed.options.number = settings.number
@@ -61,6 +68,7 @@ pub fn apply_settings_to_editor(settings: bvim.config.Settings, mut ed: bvim.cor
     ed.options.tabstop = settings.tabstop
     ed.options.expandtab = settings.expandtab
     ed.options.scrolloff = settings.scrolloff
+    ed.options.eob = eob_scalar(settings.eob)
 }
 
 /// Load `config.toml` if present; on invalid TOML keep last-good settings and show a status error.
