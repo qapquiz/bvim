@@ -567,3 +567,27 @@ test "render_editor shows macro recording indicator in statusline and command ba
     assert !dump2.contains("[REC @a]")
     assert !dump2.contains("recording @a")
 }
+
+test "terminal decoding maps Kitty Ctrl-h/j/k/l and preserves Backspace and Enter" {
+    let cases: Vec<([u8], bvim.core.KeyEvent)> = [
+        (b"\x1b[104;5u", bvim.core.KeyEvent.ctrl_ch(104)),
+        (b"\x1b[106;5u", bvim.core.KeyEvent.ctrl_ch(106)),
+        (b"\x1b[107;5u", bvim.core.KeyEvent.ctrl_ch(107)),
+        (b"\x1b[108;5u", bvim.core.KeyEvent.ctrl_ch(108)),
+        (b"\x0b", bvim.core.KeyEvent.ctrl_ch(107)),
+        (b"\x0c", bvim.core.KeyEvent.ctrl_ch(108)),
+        (b"\x7f", bvim.core.KeyEvent.bs()),
+        (b"\r", bvim.core.KeyEvent.enter()),
+        (b"\x1b[127u", bvim.core.KeyEvent.bs()),
+        (b"\x1b[13u", bvim.core.KeyEvent.enter()),
+    ]
+    for c in cases {
+        let (raw, expected) = c
+        let d = terminal.decoder()
+        let ev = terminal.next_event(raw, mut d, true)
+        assert ev is .Key { .. }
+        if ev is .Key { code, mods, .. } {
+            assert translate_terminal_key(code, mods) == .Some(expected)
+        }
+    }
+}

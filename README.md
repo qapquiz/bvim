@@ -299,7 +299,7 @@ See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete 
 | **Operators & Objects** | `d`, `c`, `y`, `>`, `<`, `dd/cc/yy/>>/<<`, `D/C/Y/s/S/x/X/r/J`, `p/P`, `iw/aw`, `i"/a"`, `i'/a'`, `` i`/a` ``, `i(/a(`, `i[/a[`, `i{/a{`, `i</a<` |
 | **Undo, Repeat, Macros & Registers** | `u`, `<C-r>`, `.`, `q{a-zA-Z}` / `q` (record/append/stop), `[count]@{a-z}` / `@@` (replay), `"{reg}` |
 | **Marks & Jump List** | `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>` |
-| **Buffers & Splits** | `:e <file>`, `:enew`, `<Tab>` / `:bn` / `]b`, `<S-Tab>` / `:bp` / `[b`, `:b <n>`, `:bd[!]`, `:ls`, `:set tabline=auto\|always\|never`, clickable tabline, `:vsplit`/`:vsp`/`:vs [file]`, `:split`/`:sp [file]`, `<C-w>v/s/h/j/k/l/w/q/=` |
+| **Buffers & Splits** | `:e <file>`, `:enew`, `<Tab>` / `:bn` / `]b`, `<S-Tab>` / `:bp` / `[b`, `:b <n>`, `:bd[!]`, `:ls`, `:set tabline=auto\|always\|never`, clickable tabline, `:vsplit`/`:vsp`/`:vs [file]`, `:split`/`:sp [file]`, `<C-h/j/k/l>`, `<C-w>v/s/h/j/k/l/w/q/=` |
 | **Fuzzy Picker** | `<Space>ff` / `<C-p>` / `:Files`, `<Space>fb` / `:Buffers`, `<Space>fw` / `:Grep`, `<C-d>`/`<C-u>` or `PageDown`/`PageUp` (scroll preview), `<Alt-p>` (toggle preview), `<C-v>`/`<C-s>` (open in vsplit/split) |
 | **File Explorer (`mini.files`)** | `<Space>ee` (from cwd), `<Space>ef` / `-` / `:Ex` (from current file), `j/k` move, `l`/`Enter` open/drill, `h`/`-` parent, `v`/`s` split, `a` create, `r` rename, `d` delete, `H` hidden, `q`/`<Esc>` close |
 | **LSP** | `K` / `:Hover`, `gd` / `:Def`, `gr` / `:Refs` (find references), `<C-n>` / `<C-Space>` (Insert completion), `]d` / `[d` (next/prev diagnostic) |

@@ -424,3 +424,35 @@ test "macros record, append, replay with counts, nest, fallback to registers, an
     assert ed5.status_is_err
     assert ed5.status_msg.contains("Macro")
 }
+
+test "direct Ctrl-h/j/k/l navigate splits in Normal mode alongside Ctrl-w motions" {
+    let ed = Editor.from_str("left pane", .Some("left.blood"))
+    ed.set_viewport(20, 80)
+
+    // Layout: left.blood | (top_right.blood / bottom_right.blood)
+    let _ = ed.feed_keys(":vsplit<CR>")
+    ed.load_file_contents("top right", "top_right.blood")
+    let _ = ed.feed_keys(":split<CR>")
+    ed.load_file_contents("bottom right", "bottom_right.blood")
+    assert ed.display_name() == "bottom_right.blood"
+
+    // <C-h/j/k/l> navigation and edge no-ops
+    let _ = ed.feed_keys("<C-k><C-k>")
+    assert ed.display_name() == "top_right.blood"
+    let _ = ed.feed_keys("<C-h><C-h>")
+    assert ed.display_name() == "left.blood"
+    let _ = ed.feed_keys("<C-l>")
+    assert ed.display_name() == "top_right.blood"
+    let _ = ed.feed_keys("<C-j>")
+    assert ed.display_name() == "bottom_right.blood"
+
+    // <C-w>h/j/k/l still navigates identically
+    let _ = ed.feed_keys("<C-w>k")
+    assert ed.display_name() == "top_right.blood"
+    let _ = ed.feed_keys("<C-w>h")
+    assert ed.display_name() == "left.blood"
+    let _ = ed.feed_keys("<C-w>l")
+    assert ed.display_name() == "top_right.blood"
+    let _ = ed.feed_keys("<C-w>j")
+    assert ed.display_name() == "bottom_right.blood"
+}

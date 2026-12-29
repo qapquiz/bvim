@@ -1077,6 +1077,11 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                 ed.awaiting = .WinCmd
                 return .None
             }
+            if focus_neighbor_by_char(mut ed, ch) {
+                // <C-h/j/k/l>: focus neighboring split
+                clear_pending(mut ed)
+                return .None
+            }
             if ch == 111 {
                 // <C-o>: jump backward
                 clear_pending(mut ed)
@@ -2628,6 +2633,27 @@ priv fn sync_viewport_for_active_pane(mut ed: Editor) {
     sync_active_window(mut ed)
 }
 
+priv fn focus_neighbor_by_char(mut ed: Editor, ch: u32) -> bool {
+    let dir: NavDir = if ch == 104 {
+        .Left
+    } else if ch == 106 {
+        .Down
+    } else if ch == 107 {
+        .Up
+    } else if ch == 108 {
+        .Right
+    } else {
+        return false
+    }
+    let rects = ed.window_rects(ed.viewport_cols, ed.viewport_rows + 1)
+    if find_neighbor(rects, ed.active_win_id(), dir) is .Some(target_id) {
+        if ed.find_window_by_id(target_id) is .Some(target_idx) {
+            ed.focus_window_idx(target_idx)
+        }
+    }
+    true
+}
+
 priv fn handle_window_command(mut ed: Editor, key: KeyEvent) {
     let .Char { ch } = key.code else {
         return
@@ -2660,25 +2686,7 @@ priv fn handle_window_command(mut ed: Editor, key: KeyEvent) {
         }
         return
     }
-    let dir_opt: Option<NavDir> = if ch == 104 {
-        .Some(.Left)
-    } else if ch == 108 {
-        .Some(.Right)
-    } else if ch == 107 {
-        .Some(.Up)
-    } else if ch == 106 {
-        .Some(.Down)
-    } else {
-        .None
-    }
-    if dir_opt is .Some(dir) {
-        let rects = ed.window_rects(ed.viewport_cols, ed.viewport_rows + 1)
-        if find_neighbor(rects, ed.active_win_id(), dir) is .Some(target_id) {
-            if ed.find_window_by_id(target_id) is .Some(target_idx) {
-                ed.focus_window_idx(target_idx)
-            }
-        }
-    }
+    let _ = focus_neighbor_by_char(mut ed, ch)
 }
 
 priv fn cycle_buffer(mut ed: Editor, forward: bool, count: u64) {
