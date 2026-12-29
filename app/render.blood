@@ -833,8 +833,8 @@ priv fn render_vt_pane(
                 continue
             }
             let vst = term.style_at(r, c)
-            let fg = vt_color_to_term(vst.fg.to_color(), palette.text.fg)
-            let bg = vt_color_to_term(vst.bg.to_color(), palette.text.bg)
+            let fg = vt_color_to_term(vt.Color.from_packed(vst.fg), palette.text.fg)
+            let bg = vt_color_to_term(vt.Color.from_packed(vst.bg), palette.text.bg)
             let attr = terminal.ATTR_NONE
             if (vst.attrs & vt.ATTR_BOLD) != 0 { attr = terminal.attr_with(attr, terminal.ATTR_BOLD) }
             if (vst.attrs & vt.ATTR_ITALIC) != 0 { attr = terminal.attr_with(attr, terminal.ATTR_ITALIC) }

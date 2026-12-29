@@ -125,21 +125,23 @@ priv fn build_labels(items: Vec<Item>) -> Vec<str> {
 
 /// Walk `root` honoring `.gitignore` via `std.sys.Fs` (works with `MemFs` in tests).
 pub fn collect_files(root: str, limit: u64) -> Vec<Item> needs { std.sys.Fs } {
-    let opts = walk.Options.new([root.clone()])
+    let opts = walk.Options.from_strs([root.clone()])
     opts.sorted = false
-    let w = walk.Walk.new(opts)
+    let w = walk.Walk.new(move opts)
     let out: Vec<Item> = []
     while out.len() < limit {
         let .Some(entry) = w.next() else {
             break
         }
-        if entry.kind != .File || entry.rel.starts_with(".git/") || entry.rel.starts_with(".blood/") {
+        if entry.kind != .File
+            || entry.rel.starts_with_bytes(b".git/")
+            || entry.rel.starts_with_bytes(b".blood/") {
             continue
         }
-        let label = if entry.rel.is_empty() { entry.name.clone() } else { entry.rel.clone() }
+        let label = if entry.rel.is_empty() { entry.name.to_str_lossy() } else { entry.rel.to_str_lossy() }
         out.push(Item {
             label,
-            path: entry.path.clone(),
+            path: entry.path.to_str_lossy(),
             line: 0,
             buf_idx: .None,
         })

@@ -12,7 +12,7 @@ priv fn grid_text(g: terminal.Grid) -> str {
 test "headless screen present emits non-empty initial frame and zero bytes when unchanged" {
     let look = terminal.Look {
         theme: ui.tokens.Theme.Dark,
-        depth: terminal.ColorDepth.Truecolor,
+        depth: std.sys.ColorDepth.Truecolor,
     }
     let scr = terminal.Screen.new(look, 40, 8)
     let ed = bvim.core.Editor.new()
@@ -399,7 +399,7 @@ test "tabline centers active buffer and shows truncation indicators on overflow"
 test "terminal Tab and Shift-Tab (CSI Z) switch active buffer" {
     let look = terminal.Look {
         theme: ui.tokens.Theme.Dark,
-        depth: terminal.ColorDepth.Truecolor,
+        depth: std.sys.ColorDepth.Truecolor,
     }
     let scr = terminal.Screen.new(look, 60, 10)
     let ed = bvim.core.Editor.from_str("first", .Some("one.blood"))

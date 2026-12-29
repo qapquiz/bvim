@@ -92,9 +92,9 @@ priv fn walk_into_cache(
     my_gen: u64,
     res_ch: std.sync.Channel<WorkerEvent>,
 ) -> Option<Vec<Item>> needs { std.sys.Fs, std.os.Libc, walk.DarwinBulkSys } {
-    let opts = walk.RawOptions.from_strs([root.clone()])
+    let opts = walk.Options.from_strs([root.clone()])
     opts.sorted = false
-    let w = walk.RawWalk.new(opts)
+    let w = walk.Walk.new(move opts)
     let all: Vec<Item> = []
     let batch: Vec<Item> = []
     let steps: u64 = 0
@@ -104,7 +104,7 @@ priv fn walk_into_cache(
             return .None
         }
         steps += 1
-        let .Some(entry) = w.next() else {
+        let .Some(entry) = w.next_raw() else {
             break
         }
         if entry.kind != .File {
