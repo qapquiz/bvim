@@ -9,7 +9,7 @@ A fast, batteries-included, Neovim-inspired modal text editor written in **[Bloo
 ## Highlights
 
 - **Verified Text Engine (`bvim.text`, `caps: []`):** Two-level chunked B-tree rope over UTF-8 with cached byte, line, char, and UTF-16 summaries, a branching undo/redo tree, and anchored extmarks — property-tested against a string oracle using `std.Tape`.
-- **Vim Modal Core (`bvim.core`, `caps: []`):** Normal, Insert, Visual, Visual-Line, Command, and Search modes; composable counts, motions, operators, text objects, registers, dot-repeat (`.`), jump list (`<C-o>`/`<C-i>`), buffer-local marks (`m{a-z}`/`` `{a-z} ``/`'{a-z}`), regex search (`pkg/regex`), multi-buffer management, and binary split-window layouts.
+- **Vim Modal Core (`bvim.core`, `caps: []`):** Normal, Insert, Visual, Visual-Line, Command, and Search modes; composable counts, motions, operators, text objects, registers, dot-repeat (`.`), macros (`q{a-zA-Z}`, `@{a-z}`, `@@`), jump list (`<C-o>`/`<C-i>`), buffer-local marks (`m{a-z}`/`` `{a-z} ``/`'{a-z}`), regex search (`pkg/regex`), multi-buffer management, and binary split-window layouts.
 - **Built-In Fuzzy Picker (`bvim.picker`):** `fzf-lua`-style `.gitignore`-aware file finder (`pkg/walk` + `pkg/fuzzy`), buffer switcher, live regex grep, and LSP references overlay with a side-by-side syntax-highlighted preview pane (auto-centering & highlighting matched lines, live unsaved-buffer previews, preview scrolling, and split opening).
 - **Miller-Column File Explorer (`bvim.explorer`):** `mini.files`-inspired floating 3-column explorer (`[ Parent | Active | Live Preview ]`) with syntax-highlighted file previews, directory drill-down (`h`/`l`), split opening (`v`/`s`), and inline create/rename/delete (`a`/`r`/`d`).
 - **Buffer Tabline (`mini.tabline`-style):** Minimal top buffer bar with automatic parent-path disambiguation on colliding filenames, 6 distinct buffer highlight states (current/visible/hidden × clean/modified), smart active-tab centering with `<`/`>` overflow truncation, mouse click switching, and `[tabline]` configuration (`show = "auto"|"always"|"never"`, `show_numbers`).
@@ -296,7 +296,7 @@ See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete 
 | **Modes** | `i`, `a`, `I`, `A`, `o`, `O`, `v`, `V`, `:`, `/`, `?`, `<Esc>` |
 | **Motions** | `h/j/k/l`, arrows, `w/b/e`, `0/^/$`, `gg/G`, `f/F/t/T`, `;`/`,`, `{`/`}`, `%`, `<C-d>`/`<C-u>`, `PageUp`/`PageDown`, `zz`/`zt`/`zb` (all with counts) |
 | **Operators & Objects** | `d`, `c`, `y`, `>`, `<`, `dd/cc/yy/>>/<<`, `D/C/Y/s/S/x/X/r/J`, `p/P`, `iw/aw`, `i"/a"`, `i'/a'`, `` i`/a` ``, `i(/a(`, `i[/a[`, `i{/a{`, `i</a<` |
-| **Undo, Repeat & Registers** | `u`, `<C-r>`, `.`, `"{reg}` |
+| **Undo, Repeat, Macros & Registers** | `u`, `<C-r>`, `.`, `q{a-zA-Z}` / `q` (record/append/stop), `[count]@{a-z}` / `@@` (replay), `"{reg}` |
 | **Marks & Jump List** | `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>` |
 | **Buffers & Splits** | `:e <file>`, `:enew`, `<Tab>` / `:bn` / `]b`, `<S-Tab>` / `:bp` / `[b`, `:b <n>`, `:bd[!]`, `:ls`, `:set tabline=auto\|always\|never`, clickable tabline, `:vsplit`/`:vsp`/`:vs [file]`, `:split`/`:sp [file]`, `<C-w>v/s/h/j/k/l/w/q/=` |
 | **Fuzzy Picker** | `<Space>ff` / `<C-p>` / `:Files`, `<Space>fb` / `:Buffers`, `<Space>fw` / `:Grep`, `<C-d>`/`<C-u>` or `PageDown`/`PageUp` (scroll preview), `<Alt-p>` (toggle preview), `<C-v>`/`<C-s>` (open in vsplit/split) |

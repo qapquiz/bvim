@@ -502,3 +502,22 @@ test "background picker worker streams RawWalk, parallel grep, and honors cancel
         std.sync.Channel.release(move res_ch)
     }
 }
+
+test "render_editor shows macro recording indicator in statusline and command bar" {
+    let ed = bvim.core.Editor.from_str("hello\nworld", .Some("demo.blood"))
+    let palette = dark_palette()
+
+    let _ = ed.feed_keys("qa<Esc>")
+    let g1 = terminal.new_grid(80, 12)
+    render_editor(mut g1, ed, palette)
+    let dump1 = grid_text(g1)
+    assert dump1.contains("[REC @a]")
+    assert dump1.contains("recording @a")
+
+    let _ = ed.feed_keys("q")
+    let g2 = terminal.new_grid(80, 12)
+    render_editor(mut g2, ed, palette)
+    let dump2 = grid_text(g2)
+    assert !dump2.contains("[REC @a]")
+    assert !dump2.contains("recording @a")
+}

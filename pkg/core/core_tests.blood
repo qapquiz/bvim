@@ -375,3 +375,50 @@ test "viewport scroll positioning zz zt zb respects scrolloff counts visual and 
     let _ = ed.feed_keys("zt")
     assert ed.top_line == 50
 }
+
+test "macros record, append, replay with counts, nest, fallback to registers, and guard recursion" {
+    let ed = Editor.from_str("one\ntwo\nthree\nfour\nfive", .None)
+
+    // 1. Record macro into @a: prefix line with "- " and move down (`q` in Insert does NOT stop recording)
+    let _ = ed.feed_keys("qa")
+    assert ed.recording_macro_reg() == .Some(97)
+    let _ = ed.feed_keys("I- <Esc>jq")
+    assert ed.recording_macro_reg() is .None
+    assert ed.text() == "- one\ntwo\nthree\nfour\nfive"
+
+    // 2. Replay with count (`2@a`) and repeat last macro (`@@`)
+    let _ = ed.feed_keys("2@a")
+    assert ed.text() == "- one\n- two\n- three\nfour\nfive"
+    let _ = ed.feed_keys("@@")
+    assert ed.text() == "- one\n- two\n- three\n- four\nfive"
+
+    // 3. Append to @a using uppercase `qA` and verify `q` in `fq` / Insert is recorded
+    let ed2 = Editor.from_str("aqb\naqb", .None)
+    let _ = ed2.feed_keys("qafqrX<Esc>q")
+    assert ed2.recording_macro_reg() is .None
+    assert ed2.text() == "aXb\naqb"
+    let _ = ed2.feed_keys("qAAq!<Esc>j0q")
+    assert ed2.text() == "aXbq!\naqb"
+    let _ = ed2.feed_keys("@a")
+    assert ed2.text() == "aXbq!\naXbq!"
+
+    // 4. Nested macro: @b invokes @a without double-recording @a's expanded keys
+    let ed3 = Editor.from_str("a\nb\nc\nd\ne", .None)
+    let _ = ed3.feed_keys("qaI+<Esc>jq")
+    let _ = ed3.feed_keys("qb@a@aq")
+    assert ed3.macros.get_view(98) is .Some(ks) && ks.len() == 4
+    let _ = ed3.feed_keys("@b")
+    assert ed3.text() == "+a\n+b\n+c\n+d\n+e"
+
+    // 5. Yanked text in named register `"c` can be executed directly with `@c`
+    let ed4 = Editor.from_str("I* <Esc>\nhello\nworld", .None)
+    let _ = ed4.feed_keys("\"cy$$j@c")
+    assert ed4.text() == "I* <Esc>\n* hello\nworld"
+
+    // 6. Infinite self-recursive macro (`qq@qq`) terminates cleanly via recursion guard
+    let ed5 = Editor.from_str("abc", .None)
+    let _ = ed5.feed_keys("qq@qq")
+    let _ = ed5.feed_keys("@q")
+    assert ed5.status_is_err
+    assert ed5.status_msg.contains("Macro")
+}

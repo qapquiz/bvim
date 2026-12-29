@@ -52,7 +52,12 @@ priv enum Awaiting {
     LeaderExplore,
     BracketNext,
     BracketPrev,
+    MacroRecord,
+    MacroPlay,
 }
+
+priv const MAX_MACRO_DEPTH: u64 = 32
+priv const MAX_MACRO_STEPS: u64 = 50000
 
 @derive(std.Eq, std.Show, Copy)
 priv enum ScrollAlign {
@@ -143,6 +148,12 @@ pub struct Editor {
     priv recording_edit: Vec<KeyEvent>,
     priv is_recording_edit: bool,
     priv replaying_dot: bool,
+    priv macros: Map<u32, Vec<KeyEvent>>,
+    priv recording_macro: Option<u32>,
+    priv recording_macro_keys: Vec<KeyEvent>,
+    priv last_macro: Option<u32>,
+    priv macro_depth: u64,
+    priv macro_steps: u64,
 }
 
 pub fn Editor.new() -> Editor {
@@ -188,6 +199,12 @@ pub fn Editor.from_str(text: str, path: Option<str>) -> Editor {
         recording_edit: [],
         is_recording_edit: false,
         replaying_dot: false,
+        macros: Map.new<u32, Vec<KeyEvent>>(),
+        recording_macro: .None,
+        recording_macro_keys: [],
+        last_macro: .None,
+        macro_depth: 0,
+        macro_steps: 0,
     }
 }
 
@@ -621,6 +638,11 @@ pub fn Editor.register_text(ed: Editor, reg: u32) -> str {
     }
 }
 
+/// Active macro register (`'a'..'z'`) while recording with `q{reg}`, or `None`.
+pub fn Editor.recording_macro_reg(ed: Editor) -> Option<u32> {
+    ed.recording_macro
+}
+
 pub fn Editor.set_message(mut ed: Editor, msg: str, is_err: bool) {
     ed.status_msg = msg.clone()
     ed.status_is_err = is_err
@@ -673,6 +695,15 @@ pub fn Editor.feed_keys(mut ed: Editor, seq: str) -> IoRequest {
 
 /// Handle a single key event, returning any host I/O request triggered.
 pub fn Editor.handle_key(mut ed: Editor, key: KeyEvent) -> IoRequest {
+    let stop_macro_key: bool = ed.mode == .Normal
+        && ed.awaiting == .None
+        && ed.pending_op is .None
+        && !key.ctrl
+        && !key.alt
+        && key.code == (.Char { ch: 'q' })
+    if ed.recording_macro is .Some(_) && ed.macro_depth == 0 && !ed.replaying_dot && !stop_macro_key {
+        ed.recording_macro_keys.push(key)
+    }
     let req: IoRequest = match ed.mode {
         .Normal => handle_normal(mut ed, key),
         .Insert => handle_insert(mut ed, key),
@@ -734,6 +765,9 @@ priv fn store_register(mut ed: Editor, text: str, linewise: bool, is_yank: bool)
     }
     if ed.pending_reg is .Some(rname) {
         ed.registers.insert(rname, Register { text: text.clone(), linewise })
+        if rname >= 97 && rname <= 122 {
+            let _ = ed.macros.remove(rname)
+        }
     }
 }
 
@@ -984,6 +1018,43 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                 if ch == 'b' {
                     cycle_buffer(mut ed, false, 1)
                     return .None
+                }
+            }
+            return .None
+        },
+        .MacroRecord => {
+            clear_pending(mut ed)
+            if key.code is .Char { ch } && !key.ctrl && !key.alt {
+                let is_lower = ch >= 97 && ch <= 122
+                let is_upper = ch >= 65 && ch <= 90
+                if is_lower || is_upper {
+                    let target: u32 = if is_upper { ch + 32 } else { ch }
+                    ed.recording_macro_keys = if is_upper {
+                        match ed.macros.lookup(target) {
+                            .Some(prev) => move prev,
+                            .None => [],
+                        }
+                    } else {
+                        let _ = ed.macros.remove(target)
+                        []
+                    }
+                    ed.recording_macro = .Some(target)
+                    ed.set_message("", false)
+                }
+            }
+            return .None
+        },
+        .MacroPlay => {
+            let cnt = effective_count(ed)
+            clear_pending(mut ed)
+            if key.code is .Char { ch } && !key.ctrl && !key.alt {
+                if ch == '@' {
+                    if ed.last_macro is .Some(last_reg) {
+                        return replay_macro(mut ed, last_reg, cnt)
+                    }
+                    ed.set_message("No previously used macro register", true)
+                } else if ch >= 97 && ch <= 122 {
+                    return replay_macro(mut ed, ch, cnt)
                 }
             }
             return .None
@@ -1623,6 +1694,23 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
     if ch == 'z' {
         // z prefix (zz center, zt top, zb bottom)
         ed.awaiting = .ZPrefix
+        return .None
+    }
+    if ch == 'q' && ed.pending_op is .None {
+        // q{a-zA-Z}: start/append macro recording; q while recording: stop and store
+        clear_pending(mut ed)
+        if ed.recording_macro is .Some(reg) {
+            ed.macros.insert(reg, std.mem.replace(mut ed.recording_macro_keys, []))
+            ed.recording_macro = .None
+            ed.set_message("", false)
+        } else {
+            ed.awaiting = .MacroRecord
+        }
+        return .None
+    }
+    if ch == '@' && ed.pending_op is .None {
+        // [count]@{a-z} / [count]@@: replay recorded macro (preserve pending_count)
+        ed.awaiting = .MacroPlay
         return .None
     }
     if ch == 109 {
@@ -2620,6 +2708,49 @@ priv fn goto_jump_entry(mut ed: Editor, entry: JumpEntry) {
         update_desired_col(mut ed)
         ed.sync_viewport()
     }
+}
+
+priv fn replay_macro(mut ed: Editor, reg: u32, count: u64) -> IoRequest {
+    ed.last_macro = .Some(reg)
+    let seq: Vec<KeyEvent> = if ed.macros.lookup(reg) is .Some(ks) {
+        move ks
+    } else if ed.registers.get_view(reg) is .Some(r) && !r.text.is_empty() {
+        parse_key_seq(r.text)
+    } else {
+        return .None
+    }
+    if seq.is_empty() {
+        return .None
+    }
+    if ed.macro_depth >= MAX_MACRO_DEPTH {
+        ed.set_message("Macro recursion limit reached", true)
+        return .None
+    }
+    ed.macro_depth += 1
+    let last_req: IoRequest = .None
+    let aborted: bool = false
+    for _ in 0u64..count {
+        if aborted {
+            break
+        }
+        for rk in seq {
+            if ed.macro_steps >= MAX_MACRO_STEPS {
+                ed.set_message("Macro step limit reached", true)
+                aborted = true
+                break
+            }
+            ed.macro_steps += 1
+            let req = ed.handle_key(rk)
+            if !(req is .None) {
+                last_req = move req
+            }
+        }
+    }
+    ed.macro_depth -= 1
+    if ed.macro_depth == 0 {
+        ed.macro_steps = 0
+    }
+    last_req
 }
 
 priv fn line_first_non_blank_in_str(s: str) -> u64 {

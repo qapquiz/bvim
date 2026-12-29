@@ -206,6 +206,8 @@ pub fn render_editor_full(
         if !ed.status_msg.is_empty() {
             let msg_style = if ed.status_is_err { palette.error_msg } else { palette.info_msg }
             let _ = terminal.put_str_clipped(mut g, 0, cmd_row, cols, ed.status_msg, msg_style)
+        } else if ed.recording_macro_reg() is .Some(mreg) {
+            let _ = terminal.put_str_clipped(mut g, 0, cmd_row, cols, "recording @${bvim.core.scalar_to_str(mreg)}", palette.info_msg)
         } else {
             // Show active-line LSP diagnostic message when no transient status message is shown.
             let active_buf_id = ed.active_buf_id().id
@@ -751,7 +753,12 @@ priv fn render_pane(
             .None => "",
         }
         let lsp_tag = if is_active && !lsp_ui.server_label.is_empty() { " ${lsp_ui.server_label}" } else { "" }
-        let file_info = " ${ed.buffers[buf_idx].display_name()}$dirty_flag$branch_tag$lsp_tag"
+        let rec_tag: str = if is_active && ed.recording_macro_reg() is .Some(mreg) {
+            " [REC @${bvim.core.scalar_to_str(mreg)}]"
+        } else {
+            ""
+        }
+        let file_info = " ${ed.buffers[buf_idx].display_name()}$dirty_flag$branch_tag$lsp_tag$rec_tag"
         let rem_w = if rect.x + rect.w > x { rect.x + rect.w - x } else { 0 }
         let x_after_file = terminal.put_str_clipped(mut g, x, status_y, rem_w, file_info, bar_style)
 
