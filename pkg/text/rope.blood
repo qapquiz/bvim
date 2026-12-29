@@ -99,49 +99,31 @@ priv fn recompute_block_summary(chunks: Vec<Chunk>) -> Summary {
     acc
 }
 
-/// Find a valid UTF-8 scalar boundary at or just below `target` (never 0 if `s.len() > 0`).
-priv fn split_boundary(s: str, target: u64) -> u64 {
-    let n = s.len()
-    if target >= n {
-        return n
-    }
-    let pos = s.floor_char_boundary(target)
-    if pos == 0 && n > 0 {
-        let d = std.text.decode_char(s, 0)
-        return d.len
-    }
-    pos
-}
-
-/// Prefer splitting near a newline within [target/2, target] when available for better line locality.
-priv fn choose_split_point(s: str, target: u64) -> u64 {
-    let hi = split_boundary(s, target)
-    let lo = hi / 2
-    let i = hi
-    while i > lo {
-        i -= 1
-        if s.byte(i) == 10 {
-            return i + 1
-        }
-    }
-    hi
-}
-
 priv fn append_str_chunks(mut out: Vec<Chunk>, s: str) {
     let n = s.len()
     let off: u64 = 0
+    let target = (MAX_CHUNK_BYTES * 3) / 4
     while off < n {
-        let rem = n - off
-        if rem <= MAX_CHUNK_BYTES {
+        if n - off <= MAX_CHUNK_BYTES {
             let tail: view str = s[off..n]
             out.push(make_chunk(tail.to_owned()))
             break
         }
-        let sub: view str = s[off..n]
-        let cut = choose_split_point(sub.to_owned(), MAX_CHUNK_BYTES / 2 + MAX_CHUNK_BYTES / 4)
-        let piece: view str = s[off..(off + cut)]
+        // Prefer splitting after a newline in the upper half of the target window.
+        let hi = s.floor_char_boundary(off + target)
+        let lo = off + (hi - off) / 2
+        let end = hi
+        let i = hi
+        while i > lo {
+            i -= 1
+            if s.byte(i) == 10 {
+                end = i + 1
+                break
+            }
+        }
+        let piece: view str = s[off..end]
         out.push(make_chunk(piece.to_owned()))
-        off += cut
+        off = end
     }
 }
 
@@ -505,15 +487,15 @@ pub fn Rope.insert(mut r: Rope, byte_pos: u64, text: str) {
     if text.is_empty() {
         return
     }
-    let pos = r.floor_char_boundary(byte_pos)
-    let added_summary = Summary.from_str(text)
-
     if r.blocks.is_empty() {
         let chunks: Vec<Chunk> = []
         append_str_chunks(mut chunks, text)
         rebuild_blocks_from_chunks(mut r, move chunks)
         return
     }
+
+    let pos = r.floor_char_boundary(byte_pos)
+    let added_summary = Summary.from_str(text)
 
     // Locate target block and chunk.
     let b_idx: u64 = 0
