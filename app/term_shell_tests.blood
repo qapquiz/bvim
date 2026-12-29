@@ -231,6 +231,14 @@ test "render_editor respects configured eob marker including blank and unicode" 
     assert grid_row_text(g, 1) == "·"
 }
 
+test "ansi_palette uses terminal default canvas and 16-color ANSI styles" {
+    let p = palette_for_theme(.Ansi)
+    assert p.text.fg == terminal.Color.Default && p.text.bg == terminal.Color.Default
+    assert p.popup_bg.bg == terminal.Color.Default
+    assert p.syn_keyword.fg == terminal.ansi(5) && p.syn_keyword.bg == terminal.Color.Default
+    assert p.selection.attr == terminal.ATTR_REVERSE
+}
+
 test "render_vt_pane draws embedded terminal output and mode status bar" {
     let term = vt.Terminal.new(4, 50)
     term.feed_str("$ echo hi\r\nHELLO_TERM_UI\r\n")

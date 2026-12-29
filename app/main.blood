@@ -373,8 +373,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                                 palette = palette_for_theme(cfg_rt.settings.theme)
                                             }
                                         },
-                                        .SetTheme { light } => {
-                                            cfg_rt.settings.theme = if light { .Light } else { .Dark }
+                                        .SetTheme { mode } => {
+                                            cfg_rt.settings.theme = match mode {
+                                                1 => .Light,
+                                                2 => .Ansi,
+                                                _ => .Dark,
+                                            }
                                             palette = palette_for_theme(cfg_rt.settings.theme)
                                         },
                                         .SetTabline { mode } => {

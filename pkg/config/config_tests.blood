@@ -155,3 +155,8 @@ test "editor.eob accepts empty string space and unicode character" {
     let dot = parse_settings("[editor]\neob = \"·\"")?
     assert dot.eob == "·"
 }
+
+test "editor.theme accepts ansi" {
+    let s = parse_settings("[editor]\ntheme = \"ansi\"")?
+    assert s.theme == .Ansi
+}

@@ -415,6 +415,7 @@ priv fn draw_picker_preview(
                 let row_y = body_y + r
                 let is_hl = highlight_line == .Some(line_idx)
                 let row_bg = if is_hl { palette.selection.bg } else { palette.popup_bg.bg }
+                let row_attr_bits: u16 = if is_hl { palette.selection.attr.bits } else { 0 }
                 if is_hl {
                     let hl_area = ui.tokens.Area.new(x0.to_u16(), row_y.to_u16(), w.to_u16(), 1)
                     terminal.clear_rect(mut g, hl_area, palette.selection)
@@ -422,7 +423,7 @@ priv fn draw_picker_preview(
 
                 if g_w > 0 {
                     let g_fg = if is_hl { palette.gutter_active.fg } else { palette.gutter.fg }
-                    let g_attr = if is_hl { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }
+                    let g_attr = terminal.Attr { bits: (if is_hl { terminal.ATTR_BOLD.bits } else { 0 }) | row_attr_bits }
                     let g_style = terminal.style_full(g_fg, row_bg, g_attr)
                     let num_label = right_pad_num(line_idx + 1, num_w + 1)
                     let _ = terminal.put_str_clipped(mut g, x0, row_y, g_w, num_label, g_style)
@@ -448,7 +449,7 @@ priv fn draw_picker_preview(
                     let in_span = sp_idx < n_spans && i >= syn_spans[sp_idx].start
                     let tone: syntax.Tone = if in_span { syn_spans[sp_idx].tone } else { .Plain }
                     let base_st = style_for_syntax_tone(tone, palette)
-                    let st = terminal.style_full(base_st.fg, row_bg, base_st.attr)
+                    let st = terminal.style_full(base_st.fg, row_bg, terminal.Attr { bits: base_st.attr.bits | row_attr_bits })
 
                     if ln.byte(i) == 9 {
                         let spaces = 4 - (col_off % 4)

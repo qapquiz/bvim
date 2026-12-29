@@ -229,7 +229,9 @@ test "LSP keybindings emit hover definition completion and diagnostic requests" 
     assert ed.text() == "fn hello() {\n    println\n}"
 
     assert ed.feed_keys("<Esc>:reload<CR>") == .ReloadConfig
-    assert ed.feed_keys(":set theme=light<CR>") == .SetTheme { light: true }
+    assert ed.feed_keys(":set theme=dark<CR>") == .SetTheme { mode: 0 }
+    assert ed.feed_keys(":set theme=light<CR>") == .SetTheme { mode: 1 }
+    assert ed.feed_keys(":set theme=ansi<CR>") == .SetTheme { mode: 2 }
     assert ed.feed_keys(":set tabline=always<CR>") == .SetTabline { mode: 2 }
     assert ed.feed_keys(":set tabline=auto<CR>") == .SetTabline { mode: 1 }
     assert ed.feed_keys(":set tabline=never<CR>") == .SetTabline { mode: 0 }

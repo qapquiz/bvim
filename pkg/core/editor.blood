@@ -92,7 +92,7 @@ pub enum IoRequest {
     LspNextDiag,
     LspPrevDiag,
     ReloadConfig,
-    SetTheme { light: bool },
+    SetTheme { mode: u8 },
     SetTabline { mode: u8 },
     OpenTerminal { cmd: Option<str> },
     OpenExplorer { from_file: bool },
@@ -2203,11 +2203,14 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     if cmd == "reload" {
         return .ReloadConfig
     }
-    if cmd == "set theme=light" {
-        return .SetTheme { light: true }
-    }
     if cmd == "set theme=dark" {
-        return .SetTheme { light: false }
+        return .SetTheme { mode: 0 }
+    }
+    if cmd == "set theme=light" {
+        return .SetTheme { mode: 1 }
+    }
+    if cmd == "set theme=ansi" {
+        return .SetTheme { mode: 2 }
     }
     if cmd == "set tabline=never" {
         return .SetTabline { mode: 0 }

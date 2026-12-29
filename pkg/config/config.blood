@@ -5,6 +5,7 @@ namespace bvim.config
 pub enum ThemeChoice {
     Dark,
     Light,
+    Ansi,
 }
 
 /// Custom language server command configured under `[lsp.<lang>]`.
@@ -231,8 +232,10 @@ priv fn parse_editor_section(mut settings: Settings, val: toml.Value) fails { Er
                 settings.theme = .Dark
             } else if name == "light" {
                 settings.theme = .Light
+            } else if name == "ansi" {
+                settings.theme = .Ansi
             } else {
-                fail Error { message: "unknown editor.theme '$name' (expected 'dark' or 'light')" }
+                fail Error { message: "unknown editor.theme '$name' (expected 'dark', 'light', or 'ansi')" }
             }
         } else {
             fail Error { message: "unknown key editor.${entry.key}" }

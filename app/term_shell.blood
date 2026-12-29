@@ -155,10 +155,43 @@ pub fn light_palette() -> Palette {
     })
 }
 
+/// Terminal-native 16-color ANSI palette using `Color.Default` for the canvas
+/// so the editor inherits the user's terminal theme and background transparency.
+pub fn ansi_palette() -> Palette {
+    let def = terminal.Color.Default
+    let green = terminal.ansi(2)
+    let yellow = terminal.ansi(3)
+    let blue = terminal.ansi(4)
+    let magenta = terminal.ansi(5)
+    let peach = terminal.ansi(13)
+    let bold_rev = terminal.Attr { bits: terminal.ATTR_BOLD.bits | terminal.ATTR_REVERSE.bits }
+    let p = build_palette(ThemeColors {
+        bg: def, fg: def, muted: terminal.ansi(8),
+        bar_bg: def, tab_bar_bg: def, popup: def, pill_fg: def, search_fg: def,
+        blue, green, mauve: magenta, yellow, peach,
+        sky: terminal.ansi(6), teal: terminal.ansi(14), red: terminal.ansi(1),
+        sel_bg: def, search_bg: def,
+    })
+    p.selection = terminal.style_full(def, def, terminal.ATTR_REVERSE)
+    p.search = terminal.style_full(yellow, def, bold_rev)
+    p.status_bg = terminal.style_full(def, def, terminal.ATTR_REVERSE)
+    p.status_normal = terminal.style_full(blue, def, bold_rev)
+    p.status_insert = terminal.style_full(green, def, bold_rev)
+    p.status_visual = terminal.style_full(magenta, def, bold_rev)
+    p.status_command = terminal.style_full(yellow, def, bold_rev)
+    p.tab_current = terminal.style_full(blue, def, bold_rev)
+    p.tab_current_mod = terminal.style_full(peach, def, bold_rev)
+    p.tab_visible = terminal.style_full(def, def, terminal.ATTR_BOLD)
+    p.tab_visible_mod = terminal.style_full(peach, def, terminal.ATTR_BOLD)
+    p.tab_trunc = terminal.style_full(yellow, def, bold_rev)
+    p
+}
+
 pub fn palette_for_theme(theme: bvim.config.ThemeChoice) -> Palette {
     match theme {
         .Dark => dark_palette(),
         .Light => light_palette(),
+        .Ansi => ansi_palette(),
     }
 }
 
