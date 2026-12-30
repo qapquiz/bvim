@@ -1,0 +1,190 @@
+namespace bvim.complete
+
+test "expand_snippet handles tabstops defaults escapes and cursor placement" {
+    let (t1, c1) = expand_snippet(r"println($1)$0")
+    assert t1 == "println()"
+    assert c1 == 8
+
+    let (t2, c2) = expand_snippet(r"add(${1:left}, ${2:right})$0")
+    assert t2 == "add(left, right)"
+    assert c2 == 4
+
+    let (t3, c3) = expand_snippet(r"wrap($0)")
+    assert t3 == "wrap()"
+    assert c3 == 5
+
+    let (t4, c4) = expand_snippet(r"\$100 and \} \\")
+    assert t4 == r"$100 and } \"
+    assert c4 == t4.len()
+
+    let (t5, c5) = expand_snippet("plain_ident")
+    assert t5 == "plain_ident"
+    assert c5 == 11
+
+    let (t6, c6) = expand_snippet(r"mode(${1|fast,safe|})")
+    assert t6 == "mode(fast)"
+    assert c6 == 5
+}
+
+test "extract_ident_prefix and extract_path_prefix identify prefixes accurately" {
+    let (s1, p1) = extract_ident_prefix("    let foo_bar = 1", 15)
+    assert s1 == 8
+    assert p1 == "foo_bar"
+
+    let (s2, p2) = extract_ident_prefix("ed.", 3)
+    assert s2 == 3
+    assert p2 == ""
+
+    assert extract_path_prefix("open \"./pkg/co", 14) == .Some((6, "./pkg/co"))
+    assert extract_path_prefix("let p = ../src/a", 16) == .Some((8, "../src/a"))
+    assert extract_path_prefix("let x = /etc/ho", 15) == .Some((8, "/etc/ho"))
+    assert extract_path_prefix("plain_word", 10) is .None
+    assert extract_path_prefix("// comment / path", 10) is .None
+    assert extract_path_prefix("https://example.com/a", 21) is .None
+}
+
+test "collect_buffer_items deduplicates excludes current prefix and ignores 1-char tokens" {
+    let texts: Vec<str> = ["fn alpha_one(x: u64) { let alpha_two = alpha_one + a }", "let alpha_one = beta_val"]
+    let items = collect_buffer_items(texts, "alpha_one", 50)
+    assert items.len() == 5
+    let labels: Vec<str> = []
+    for it in items {
+        assert it.source == .Buffer
+        assert it.kind_tag == "buf"
+        assert it.label != "alpha_one"
+        assert it.label != "x"
+        assert it.label != "a"
+        labels.push(it.label.clone())
+    }
+    assert labels.contains("fn")
+    assert labels.contains("u64")
+    assert labels.contains("let")
+    assert labels.contains("alpha_two")
+    assert labels.contains("beta_val")
+}
+
+test "collect_path_items lists MemFs directories with trailing slash and files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/pkg/complete")?
+        std.sys.write_text("/ws/pkg/README.md", "hi")?
+        std.sys.write_text("/ws/pkg/.hidden", "secret")?
+
+        let items = collect_path_items("pkg/", "/ws", 50)
+        assert items.len() == 2
+        assert items[0].label == "complete/"
+        assert items[0].insert_text == "pkg/complete/"
+        assert items[0].kind_tag == "dir"
+        assert items[0].source == .Path
+        assert items[1].label == "README.md"
+        assert items[1].insert_text == "pkg/README.md"
+        assert items[1].kind_tag == "file"
+
+        let dot_items = collect_path_items("pkg/.", "/ws", 50)
+        assert dot_items.len() == 3
+    }
+}
+
+test "collect_cmdline_items handles Ex commands plugins paths buffers and set options" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws/src")?
+        std.sys.write_text("/ws/main.blood", "")?
+        std.sys.write_text("/ws/src/lib.blood", "")?
+
+        let builtins: Vec<str> = ["e", "w", "wq", "vsplit", "set", "b"]
+        let plugins: Vec<str> = ["WordCount", "SortLines"]
+        let bufs: Vec<str> = ["main.blood", "lib.blood"]
+
+        let (r0, c0) = collect_cmdline_items("Wo", builtins, plugins, bufs, "/ws")
+        assert r0 == 0
+        assert c0.len() == 8
+
+        let (r1, c1) = collect_cmdline_items("'<,'>So", builtins, plugins, bufs, "/ws")
+        assert r1 == 5
+        assert c1.len() == 8
+
+        let (r2, c2) = collect_cmdline_items("e src/", builtins, plugins, bufs, "/ws")
+        assert r2 == 2
+        assert c2.len() == 1
+        assert c2[0].insert_text == "src/lib.blood"
+
+        let (r3, c3) = collect_cmdline_items("b ", builtins, plugins, bufs, "/ws")
+        assert r3 == 2
+        assert c3.len() == 2
+        assert c3[0].insert_text == "1"
+        assert c3[0].label == "1: main.blood"
+
+        let (r4, c4) = collect_cmdline_items("set th", builtins, plugins, bufs, "/ws")
+        assert r4 == 4
+        assert c4.len() >= 10
+    }
+}
+
+test "Engine ranks Lsp over Path over Buffer deduplicates wraps and computes ghost suffix" {
+    let eng = Engine.new()
+    eng.set_query("pri", 4)
+    eng.set_lsp_items([
+        Item {
+            label: "println",
+            filter_text: "println",
+            insert_text: "println($1)",
+            kind_tag: "fn",
+            detail: "fn(str)",
+            documentation: "Print a line",
+            source: .Lsp,
+            is_snippet: true,
+        },
+        Item {
+            label: "private_val",
+            filter_text: "private_val",
+            insert_text: "private_val",
+            kind_tag: "var",
+            detail: "u64",
+            documentation: "",
+            source: .Lsp,
+        },
+    ])
+    eng.set_buf_items([
+        Item {
+            label: "println",
+            filter_text: "println",
+            insert_text: "println",
+            kind_tag: "buf",
+            detail: "",
+            documentation: "",
+            source: .Buffer,
+        },
+        Item {
+            label: "priority",
+            filter_text: "priority",
+            insert_text: "priority",
+            kind_tag: "buf",
+            detail: "",
+            documentation: "",
+            source: .Buffer,
+        },
+    ])
+    eng.rerank()
+
+    assert eng.open
+    // Deduplicated `println` keeps LSP source and ranks ahead of Buffer `priority`
+    assert eng.filtered.len() == 3
+    assert eng.filtered[0].label == "println"
+    assert eng.filtered[0].source == .Lsp
+    assert eng.filtered[2].label == "priority"
+    assert eng.filtered[2].source == .Buffer
+
+    // Ghost suffix expands snippet and strips typed query
+    assert eng.ghost_suffix() == "ntln()"
+
+    // Wrap navigation forward and backward
+    eng.move_up()
+    assert eng.selected == 2
+    assert eng.ghost_suffix() == "ority"
+    eng.move_down()
+    assert eng.selected == 0
+
+    // Close clears state and ghost text
+    eng.close()
+    assert !eng.open
+    assert eng.ghost_suffix() == ""
+}

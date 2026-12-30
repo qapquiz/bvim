@@ -45,6 +45,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let explorer: Option<bvim.explorer.State> = .None
         let gutters = Map.new<u64, bvim.git_gutter.Gutter>()
         let lsp_ui = LspUiState.new()
+        lsp_ui.ghost_text_enabled = cfg_rt.settings.complete.ghost_text
         let lsp_client: Option<bvim.lsp.Client> = .None
         let lsp_revs = Map.new<u64, u64>()
         let plugin_mgr = bvim.plugin.Manager.new()
@@ -68,6 +69,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let cached_walk_gen: u64 = 0
         let grep_debounce_due: u64 = 0
         let preview_debounce_due: u64 = 0
+        let complete_debounce_due: u64 = 0
         let last_rendered_rev: u64 = 0
         let last_plugin_buf_id: u64 = ed.active_buf_id().id
         let last_plugin_buf_rev: u64 = ed.buffers[ed.active_buf].buf.rev
@@ -192,10 +194,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                     .None => .None,
                 }
             }
+            if complete_debounce_due > 0 && now_tick >= complete_debounce_due {
+                complete_debounce_due = 0
+                if ed.mode == .Insert {
+                    lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
+                }
+            }
             if cfg_rt.path is .Some(_) && (last_cfg_poll == 0 || now_tick >= last_cfg_poll + 250_000_000) {
                 last_cfg_poll = now_tick
                 if cfg_rt.reload(mut ed, true) {
                     palette = palette_for_theme(cfg_rt.settings.theme)
+                    lsp_ui.ghost_text_enabled = cfg_rt.settings.complete.ghost_text
                     rev += 1
                     scr.dirty = true
                 }
@@ -269,6 +278,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             if preview_debounce_due > 0 && (poll_due == 0 || preview_debounce_due < poll_due) {
                 poll_due = preview_debounce_due
             }
+            if complete_debounce_due > 0 && (poll_due == 0 || complete_debounce_due < poll_due) {
+                poll_due = complete_debounce_due
+            }
             let deadline = scr.wait_deadline(poll_due)
             let n = host.read(deadline, mut read_buf.items.slice_mut(0, 4096))
             if n < 0 && n != terminal.HOST_READ_SHORT_BUF {
@@ -339,9 +351,52 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                 )
                             } else if lsp_ui.code_actions is .Some(_) {
                                 lsp_ui.code_actions = handle_code_action_key(mut ed, move lsp_ui.code_actions, ke, cwd)
-                            } else if lsp_ui.completion is .Some(_) {
-                                lsp_ui.completion = handle_completion_key(mut ed, move lsp_ui.completion, ke)
                             } else {
+                                if ed.mode == .Command && cfg_rt.settings.complete.cmdline {
+                                    if ke.code == .Tab && !ke.ctrl && !ke.alt {
+                                        if !lsp_ui.cmdline_complete.open {
+                                            refresh_cmdline_completion(ed, mut lsp_ui, plugin_mgr.command_names(), cwd)
+                                        } else if ke.shift {
+                                            lsp_ui.cmdline_complete.move_up()
+                                        } else {
+                                            lsp_ui.cmdline_complete.move_down()
+                                        }
+                                        let _ = apply_cmdline_completion(mut ed, lsp_ui)
+                                        continue
+                                    }
+                                    if lsp_ui.cmdline_complete.open {
+                                        if ke.code == .Down || (ke.ctrl && ke.code == .Char { ch: 110 }) {
+                                            lsp_ui.cmdline_complete.move_down()
+                                            let _ = apply_cmdline_completion(mut ed, lsp_ui)
+                                            continue
+                                        }
+                                        if ke.code == .Up || (ke.ctrl && ke.code == .Char { ch: 112 }) {
+                                            lsp_ui.cmdline_complete.move_up()
+                                            let _ = apply_cmdline_completion(mut ed, lsp_ui)
+                                            continue
+                                        }
+                                    }
+                                }
+                                if ed.mode == .Insert && lsp_ui.complete.open {
+                                    if ke.code == .Down || (ke.ctrl && ke.code == .Char { ch: 110 }) {
+                                        lsp_ui.complete.move_down()
+                                        continue
+                                    }
+                                    if ke.code == .Up || (ke.ctrl && ke.code == .Char { ch: 112 }) {
+                                        lsp_ui.complete.move_up()
+                                        continue
+                                    }
+                                    if ke.code == .Enter || ke.code == .Tab || (ke.ctrl && ke.code == .Char { ch: 121 }) {
+                                        let _ = accept_insert_completion(mut ed, mut lsp_ui)
+                                        complete_debounce_due = 0
+                                        continue
+                                    }
+                                    if ke.ctrl && ke.code == (.Char { ch: 101 }) {
+                                        lsp_ui.complete.close()
+                                        complete_debounce_due = 0
+                                        continue
+                                    }
+                                }
                                 let mapped: Option<Vec<bvim.core.KeyEvent>> = match lookup_custom_keymap(cfg_rt.settings, ed.mode, ke) {
                                     .Some(keys) => .Some(move keys),
                                     .None => lookup_plugin_keymap(plugin_mgr.keymaps(), ed.mode, ke),
@@ -351,7 +406,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                     .None => [ke],
                                 }
                                 for step_key in seq {
+                                    let was_insert = ed.mode == .Insert
+                                    let was_command = ed.mode == .Command
                                     let req = ed.handle_key(step_key)
+                                    let triggered_completion: bool = req is .LspCompletion
                                     match req {
                                         .OpenPicker { kind: pk } => {
                                             grep_debounce_due = 0
@@ -400,7 +458,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                             lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 3)
                                         },
                                         .LspCompletion => {
+                                            let _ = refresh_insert_completion(ed, mut lsp_ui, cfg_rt.settings.complete, cwd, true)
                                             lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
+                                            complete_debounce_due = 0
                                         },
                                         .LspNextDiag => {
                                             jump_diagnostic(mut ed, lsp_ui, true)
@@ -452,6 +512,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                             cfg_rt.last_raw = ""
                                             if cfg_rt.reload(mut ed, true) {
                                                 palette = palette_for_theme(cfg_rt.settings.theme)
+                                                lsp_ui.ghost_text_enabled = cfg_rt.settings.complete.ghost_text
                                             }
                                         },
                                         .SetTheme { mode } => {
@@ -557,6 +618,44 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                             }
                                         },
                                     }
+                                    if ed.mode != .Insert {
+                                        lsp_ui.complete.close()
+                                        lsp_ui.signature = .None
+                                        complete_debounce_due = 0
+                                    } else if was_insert && !triggered_completion {
+                                        if cfg_rt.settings.complete.signature_help {
+                                            if step_key.code is .Char { ch } && !step_key.ctrl && !step_key.alt {
+                                                if ch == 40 || ch == 44 {
+                                                    lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 4)
+                                                } else if ch == 41 {
+                                                    lsp_ui.signature = .None
+                                                }
+                                            }
+                                        }
+                                        if cfg_rt.settings.complete.auto_show {
+                                            if is_complete_typing_key(step_key) {
+                                                let (need_lsp, imm) = refresh_insert_completion(ed, mut lsp_ui, cfg_rt.settings.complete, cwd, false)
+                                                if need_lsp {
+                                                    if imm {
+                                                        lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
+                                                        complete_debounce_due = 0
+                                                    } else {
+                                                        complete_debounce_due = now + 60_000_000
+                                                    }
+                                                } else {
+                                                    complete_debounce_due = 0
+                                                }
+                                            } else {
+                                                lsp_ui.complete.close()
+                                                complete_debounce_due = 0
+                                            }
+                                        }
+                                    }
+                                    if ed.mode != .Command {
+                                        lsp_ui.cmdline_complete.close()
+                                    } else if was_command && lsp_ui.cmdline_complete.open && cfg_rt.settings.complete.cmdline {
+                                        refresh_cmdline_completion(ed, mut lsp_ui, plugin_mgr.command_names(), cwd)
+                                    }
                                     if ed.take_clipboard_write() is .Some(clip_text) {
                                         write_system_clipboard(mut host, clip_provider, in_tmux, clip_text)
                                     }
@@ -571,7 +670,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                         if span.len > 0 && span.off + span.len <= scr.rx.len() {
                             let raw_bytes = scr.rx.view_of()[span.off..(span.off + span.len)]
                             lsp_ui.hover = .None
-                            lsp_ui.completion = .None
+                            lsp_ui.complete.close()
+                            lsp_ui.cmdline_complete.close()
+                            lsp_ui.signature = .None
+                            complete_debounce_due = 0
                             if term_focused && term_pane is .Some(_) && picker is .None && explorer is .None {
                                 if term_insert {
                                     term_pane = send_term_paste(move term_pane, raw_bytes)
@@ -990,8 +1092,15 @@ priv fn pump_lsp(
                 }
             },
             .Completion { items } => {
-                if !items.is_empty() {
-                    lsp_ui.completion = .Some(CompletionMenu { items: move items, selected: 0 })
+                if ed.mode == .Insert {
+                    let citems = lsp_items_to_complete(items)
+                    lsp_ui.complete.set_lsp_items(move citems)
+                    lsp_ui.complete.rerank()
+                }
+            },
+            .SignatureHelp { help } => {
+                if ed.mode == .Insert {
+                    lsp_ui.signature = move help
                 }
             },
             .Rename { edit } => {
@@ -1067,6 +1176,8 @@ priv fn send_lsp_cursor_request(
                 client.request_definition(abs_p, pos)
             } else if kind == 3 {
                 client.request_references(abs_p, pos)
+            } else if kind == 4 {
+                client.request_signature_help(abs_p, pos)
             } else {
                 client.request_completion(abs_p, pos)
             }
@@ -1198,33 +1309,21 @@ priv fn write_all_dirty_buffers(
     saved
 }
 
-priv fn handle_completion_key(
-    mut ed: bvim.core.Editor,
-    move menu_opt: Option<CompletionMenu>,
-    key: bvim.core.KeyEvent,
-) -> Option<CompletionMenu> {
-    let .Some(menu) = menu_opt else {
-        return .None
+priv fn is_complete_typing_key(key: bvim.core.KeyEvent) -> bool {
+    if key.code == .Backspace {
+        return true
     }
-    if key.code == .Escape {
-        return .None
+    if key.code is .Char { ch } && !key.ctrl && !key.alt {
+        return (ch >= 65 && ch <= 90)
+            || (ch >= 97 && ch <= 122)
+            || (ch >= 48 && ch <= 57)
+            || ch == 95
+            || ch == 46
+            || ch == 58
+            || ch == 47
+            || ch == 45
     }
-    if key.code == .Down || (key.ctrl && key.code == .Char { ch: 110 }) {
-        menu.move_down()
-        return .Some(move menu)
-    }
-    if key.code == .Up || (key.ctrl && key.code == .Char { ch: 112 }) {
-        menu.move_up()
-        return .Some(move menu)
-    }
-    if key.code == .Enter || key.code == .Tab {
-        if menu.selected_item() is .Some(item) {
-            ed.apply_completion(item.insert_text)
-        }
-        return .None
-    }
-    let _ = ed.handle_key(key)
-    .None
+    false
 }
 
 priv fn sync_git_gutters(ed: bvim.core.Editor, mut gutters: Map<u64, bvim.git_gutter.Gutter>) needs { std.sys.Fs } {

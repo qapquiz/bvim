@@ -15,7 +15,8 @@ A fast, batteries-included, Neovim-inspired modal text editor written in **[Bloo
 - **Buffer Tabline (`mini.tabline`-style):** Minimal top buffer bar with automatic parent-path disambiguation on colliding filenames, 6 distinct buffer highlight states (current/visible/hidden × clean/modified), smart active-tab centering with `<`/`>` overflow truncation, mouse click switching, and `[tabline]` configuration (`show = "auto"|"always"|"never"`, `show_numbers`).
 - **Instant Syntax Highlighting (`bvim.highlight`, `caps: []`):** Zero-allocation line lexer (`pkg/syntax`) covering Blood, Rust, C/C++, Python, TypeScript/JavaScript, JSON, YAML/TOML, SQL, Shell, Diff, Swift, and Kotlin, with built-in Dark (Catppuccin Mocha) and Light (Catppuccin Latte) themes.
 - **Native Git Integration (`bvim.git_gutter`):** Read-only local Git branch detection and live per-line `+`/`~`/`_` gutter diff signs via `pkg/git` + `pkg/diff` — zero shell-outs.
-- **Async LSP Client (`bvim.lsp`):** Stdio Language Server Protocol client on `pkg/jsonrpc` + `std.sys.PipeChild` with automatic `blood lsp` startup (plus Rust, Python, TypeScript, and C/C++ defaults), live diagnostics (`E`/`W` gutter signs + SGR undercurl + active-line messages + diagnostics picker & float), floating Hover cards, go-to-definition, references, document/workspace symbols, multi-file Rename, interactive Code Actions menu, and Insert completion popups.
+- **Async LSP Client (`bvim.lsp`):** Stdio Language Server Protocol client on `pkg/jsonrpc` + `std.sys.PipeChild` with automatic `blood lsp` startup (plus Rust, Python, TypeScript, and C/C++ defaults), live diagnostics (`E`/`W` gutter signs + SGR undercurl + active-line messages + diagnostics picker & float), floating Hover cards, go-to-definition, references, document/workspace symbols, multi-file Rename, interactive Code Actions menu, rich completion (kinds, docs, snippets, `textEdit`), and Signature Help popups.
+- **Built-In Completion Engine (`bvim.complete`):** `blink.cmp`-style auto-triggered completion combining LSP (`LSP`), filesystem paths (`PATH`), and open-buffer words (`BUF`) with smart-case fuzzy ranking (`pkg/fuzzy`), inline ghost text, snippet tabstop expansion (`$1`/`$0`/`${1:default}`), side documentation cards, Insert-mode Signature Help on `(` / `,`, and `:` command-line Tab completion (Ex commands, plugins, file paths, buffers, and `:set` options).
 - **Declarative TOML Config (`bvim.config`, `caps: []`):** Schema-validated `config.toml` (`pkg/toml`) with live hot-reload and safe fallback to the last valid configuration on syntax/validation errors.
 - **Embedded `:terminal` (`bvim.term_pane`):** Interactive bottom split terminal powered by `pkg/pty` and pure-Blood `pkg/vt` VT500/xterm emulation with Terminal-Insert and Terminal-Normal modes.
 - **Code Formatter (`bvim.format`):** `conform.nvim`-style external stdin/stdout formatter runner (`<Space>fm`, `:Format`, `:fmt`, `:FormatToggle`) with per-filetype `[format.<lang>]` config, built-in presets (`rustfmt`, `ruff`, `prettier`, `gofmt`, `clang-format`, `shfmt`, `taplo`), zero-dependency built-in JSON pretty-printer, optional `format_on_save`, and atomic undoable edits.
@@ -96,6 +97,13 @@ args = ["format", "--stdin-filename", "$FILENAME", "-"]
 [tabline]
 show = "auto"         # "auto" (2+ buffers), "always", or "never"
 show_numbers = false  # prepend 1-based buffer index ("1: main.blood")
+
+[complete]
+auto_show = true       # auto-open completion menu while typing in Insert mode
+min_keyword_len = 1    # minimum identifier length (1..=8) before auto-showing
+ghost_text = true      # show dimmed inline ghost text preview of selected candidate
+signature_help = true  # show LSP signature help popup on '(' and ','
+cmdline = true         # enable Tab / Shift-Tab completion popup on ':' command line
 ```
 
 ## Formatting
@@ -313,7 +321,8 @@ See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete 
 | **Buffers & Splits** | `:e <file>`, `:enew`, `<Tab>` / `:bn` / `]b`, `<S-Tab>` / `:bp` / `[b`, `:b <n>`, `:bd[!]`, `:ls`, `:wa`/`:wall`, `:set tabline=auto\|always\|never`, clickable tabline, `:vsplit`/`:vsp`/`:vs [file]`, `:split`/`:sp [file]`, `<C-h/j/k/l>`, `<C-w>v/s/h/j/k/l/w/q/=/d` |
 | **Fuzzy Picker** | `<Space>ff` / `<C-p>` / `:Files`, `<Space>fb` / `:Buffers`, `<Space>fw` / `:Grep`, `<Space>fs` / `gO` / `:Symbols`, `<Space>fS` / `:WSymbols`, `<Space>fd` / `:Diagnostics`, `<C-d>`/`<C-u>` or `PageDown`/`PageUp` (scroll preview), `<Alt-p>` (toggle preview), `<C-v>`/`<C-s>` (open in vsplit/split) |
 | **File Explorer (`mini.files`)** | `<Space>ee` (from cwd), `<Space>ef` / `-` / `:Ex` (from current file), `j/k` move, `l`/`Enter` open/drill, `h`/`-` parent, `v`/`s` split, `a` create, `r` rename, `d` delete, `H` hidden, `q`/`<Esc>` close |
-| **LSP** | `K` / `:Hover`, `gd` / `:Def`, `gr` / `:Refs`, `<Space>rn` / `:Rename <name>`, `<Space>ca` / `:CodeAction`, `gO` / `<Space>fs` / `:Symbols`, `<Space>fS` / `:WSymbols`, `<Space>fd` / `:Diagnostics`, `<Space>d` / `<C-w>d` (line diagnostic float), `<C-n>` / `<C-Space>` (Insert completion), `]d` / `[d` (next/prev diagnostic) |
+| **Completion & Signature Help** | Auto-shown in Insert mode (`LSP` + `PATH` + `BUF` + inline ghost text + side doc card), `<C-n>` / `<C-Space>` (manual trigger), `<Down>`/`<C-n>` & `<Up>`/`<C-p>` (wrap navigate), `<Enter>`/`<Tab>`/`<C-y>` (accept & expand snippet), `<C-e>` (cancel menu), `(` / `,` (LSP signature help), `:` `<Tab>` / `<S-Tab>` (Ex command / plugin / path / buffer / `:set` completion) |
+| **LSP** | `K` / `:Hover`, `gd` / `:Def`, `gr` / `:Refs`, `<Space>rn` / `:Rename <name>`, `<Space>ca` / `:CodeAction`, `gO` / `<Space>fs` / `:Symbols`, `<Space>fS` / `:WSymbols`, `<Space>fd` / `:Diagnostics`, `<Space>d` / `<C-w>d` (line diagnostic float), `]d` / `[d` (next/prev diagnostic) |
 | **Formatter** | `<Space>fm` / `:Format` / `:fmt` (format active buffer), `:FormatToggle` (toggle format-on-save), `:w!` (save without formatting) |
 | **Search, Substitute & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:[range]s/pat/repl/[g][i][c][n]` (with live preview & `:'<,'>s`), `:w [file]`, `:wa`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set clipboard=unnamedplus\|off`, `:set theme=light\|dark\|ansi`, `:reload` |
 | **Embedded Terminal** | `:term [cmd]` / `:terminal [cmd]`, `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close), `<Esc>` (focus editor) |
@@ -336,6 +345,7 @@ bvim/
     ├── lsp/                 # bvim.lsp — pkg/jsonrpc + PipeChild stdio LSP client
     ├── term_pane/           # bvim.term_pane — pkg/pty + pkg/vt embedded terminal
     ├── format/              # bvim.format — external stdin/stdout formatter runner & presets
+    ├── complete/            # bvim.complete — blink.cmp-style multi-source completion engine
     └── plugin/              # bvim.plugin — JSON-RPC 2.0 plugin protocol, SDK & host manager
 ├── plugins/
 │   └── wordcount/           # Example Blood plugin (:WordCount, :SortLines)

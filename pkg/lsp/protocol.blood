@@ -40,6 +40,26 @@ pub struct CompletionItem {
     pub label: str,
     pub detail: str,
     pub insert_text: str,
+    pub kind: u64 = 0,
+    pub documentation: str = "",
+    pub filter_text: str = "",
+    pub sort_text: str = "",
+    pub insert_text_format: u64 = 1,
+    pub text_edit: Option<TextEdit> = .None,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SignatureInfo {
+    pub label: str,
+    pub documentation: str,
+    pub parameters: Vec<str>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SignatureHelp {
+    pub signatures: Vec<SignatureInfo>,
+    pub active_signature: u64,
+    pub active_parameter: u64,
 }
 
 @derive(std.Eq, std.Show)
@@ -109,6 +129,38 @@ pub fn symbol_kind_label(kind: u64) -> str {
     }
 }
 
+/// Short human-readable tag for an LSP `CompletionItemKind` integer (1..=25).
+pub fn completion_kind_label(kind: u64) -> str {
+    match kind {
+        1 => "text",
+        2 => "meth",
+        3 => "fn",
+        4 => "ctor",
+        5 => "field",
+        6 => "var",
+        7 => "class",
+        8 => "trait",
+        9 => "mod",
+        10 => "prop",
+        11 => "unit",
+        12 => "val",
+        13 => "enum",
+        14 => "kw",
+        15 => "snip",
+        16 => "color",
+        17 => "file",
+        18 => "ref",
+        19 => "dir",
+        20 => "mem",
+        21 => "const",
+        22 => "struct",
+        23 => "event",
+        24 => "op",
+        25 => "type",
+        _ => "sym",
+    }
+}
+
 /// Typed events emitted by `Session.handle_message`.
 @derive(std.Eq, std.Show)
 pub enum Event {
@@ -118,6 +170,7 @@ pub enum Event {
     Definition { locations: Vec<Location> },
     References { locations: Vec<Location> },
     Completion { items: Vec<CompletionItem> },
+    SignatureHelp { help: Option<SignatureHelp> },
     Rename { edit: WorkspaceEdit },
     CodeActions { actions: Vec<CodeAction> },
     DocumentSymbols { symbols: Vec<DocumentSymbol> },
@@ -355,6 +408,31 @@ pub fn parse_definition_result(raw_json: str) -> Vec<Location> {
     out
 }
 
+priv fn parse_markup_or_str(c: std.json.Cursor) -> str {
+    let kind_opt: Option<std.json.Kind> = try c.kind()
+    match kind_opt {
+        .Some(.Str) => (try c.as_str()).ok() ?? "",
+        .Some(.Object) => (try c.str_or("value", "")).ok() ?? "",
+        _ => "",
+    }
+}
+
+priv fn parse_text_edit_cursor(c: std.json.Cursor) -> Option<TextEdit> {
+    let rng_opt: Option<Range> = match (try c.opt_field("range")).ok() {
+        .Some(.Some(rc)) => parse_range(rc),
+        _ => match (try c.opt_field("replace")).ok() {
+            .Some(.Some(rc)) => parse_range(rc),
+            _ => match (try c.opt_field("insert")).ok() {
+                .Some(.Some(rc)) => parse_range(rc),
+                _ => .None,
+            },
+        },
+    }
+    let .Some(range) = rng_opt else { return .None }
+    let new_text: str = (try c.str_or("newText", "")).ok() ?? ""
+    .Some(TextEdit { range, new_text })
+}
+
 priv fn parse_completion_array(arr: std.json.Cursor, mut out: Vec<CompletionItem>) {
     let cur = arr
     loop {
@@ -367,8 +445,100 @@ priv fn parse_completion_array(arr: std.json.Cursor, mut out: Vec<CompletionItem
         let detail: str = (try ec.str_or("detail", "")).ok() ?? ""
         let ins: str = (try ec.str_or("insertText", "")).ok() ?? ""
         let insert_text = if ins.is_empty() { label.clone() } else { ins }
-        out.push(CompletionItem { label, detail, insert_text })
+        let kind: u64 = (try ec.u64_or("kind", 0)).ok() ?? 0
+        let documentation: str = match (try ec.opt_field("documentation")).ok() {
+            .Some(.Some(dc)) => parse_markup_or_str(dc),
+            _ => "",
+        }
+        let filter_text: str = (try ec.str_or("filterText", "")).ok() ?? ""
+        let sort_text: str = (try ec.str_or("sortText", "")).ok() ?? ""
+        let insert_text_format: u64 = (try ec.u64_or("insertTextFormat", 1)).ok() ?? 1
+        let text_edit: Option<TextEdit> = match (try ec.opt_field("textEdit")).ok() {
+            .Some(.Some(tec)) => parse_text_edit_cursor(tec),
+            _ => .None,
+        }
+        out.push(CompletionItem {
+            label,
+            detail,
+            insert_text,
+            kind,
+            documentation,
+            filter_text,
+            sort_text,
+            insert_text_format,
+            text_edit: move text_edit,
+        })
     }
+}
+
+/// Parse a `textDocument/signatureHelp` result (`SignatureHelp | null`).
+pub fn parse_signature_help_result(raw_json: str) -> Option<SignatureHelp> {
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let sigs_field: Option<Option<std.json.Cursor>> = try root.opt_field("signatures")
+    let .Some(.Some(arr)) = sigs_field else {
+        return .None
+    }
+    let signatures: Vec<SignatureInfo> = []
+    let cur = arr
+    loop {
+        let elem_opt: Option<Option<std.json.Cursor>> = try cur.next_elem()
+        let .Some(.Some(sc)) = elem_opt else { break }
+        let label: str = (try sc.str_or("label", "")).ok() ?? ""
+        if label.is_empty() {
+            continue
+        }
+        let documentation: str = match (try sc.opt_field("documentation")).ok() {
+            .Some(.Some(dc)) => parse_markup_or_str(dc),
+            _ => "",
+        }
+        let parameters: Vec<str> = []
+        if (try sc.opt_field("parameters")).ok() is .Some(.Some(parr)) {
+            let pcur = parr
+            loop {
+                let pe_opt: Option<Option<std.json.Cursor>> = try pcur.next_elem()
+                let .Some(.Some(pc)) = pe_opt else { break }
+                if (try pc.opt_field("label")).ok() is .Some(.Some(lc)) {
+                    let lk: Option<std.json.Kind> = try lc.kind()
+                    match lk {
+                        .Some(.Str) => {
+                            let pl = (try lc.as_str()).ok() ?? ""
+                            parameters.push(pl)
+                        },
+                        .Some(.Array) => {
+                            let ac = lc
+                            let s0: Option<u64> = match (try ac.next_elem()).ok() {
+                                .Some(.Some(c0)) => (try c0.as_u64()).ok(),
+                                _ => .None,
+                            }
+                            let s1: Option<u64> = match (try ac.next_elem()).ok() {
+                                .Some(.Some(c1)) => (try c1.as_u64()).ok(),
+                                _ => .None,
+                            }
+                            if s0 is .Some(lo) && s1 is .Some(hi) && lo <= hi && hi <= label.len() {
+                                let lo_b = label.floor_char_boundary(lo)
+                                let hi_b = label.floor_char_boundary(hi)
+                                let pv: view str = label[lo_b..hi_b]
+                                parameters.push(pv.to_owned())
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+            }
+        }
+        signatures.push(SignatureInfo { label, documentation, parameters: move parameters })
+    }
+    if signatures.is_empty() {
+        return .None
+    }
+    let active_signature: u64 = (try root.u64_or("activeSignature", 0)).ok() ?? 0
+    let active_parameter: u64 = (try root.u64_or("activeParameter", 0)).ok() ?? 0
+    .Some(SignatureHelp {
+        signatures: move signatures,
+        active_signature,
+        active_parameter,
+    })
 }
 
 /// Parse a `textDocument/completion` result (`CompletionItem[] | CompletionList | null`).

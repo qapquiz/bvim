@@ -1,0 +1,649 @@
+namespace bvim.complete
+
+/// Origin source of a completion candidate, ordered by default ranking priority.
+@derive(std.Eq, std.Show, Copy)
+pub enum Source {
+    Lsp,
+    Path,
+    Buffer,
+    Cmdline,
+}
+
+/// Short display tag for a completion source (`LSP`, `PATH`, `BUF`, `CMD`).
+pub fn Source.tag(s: Source) -> str {
+    match s {
+        .Lsp => "LSP",
+        .Path => "PATH",
+        .Buffer => "BUF",
+        .Cmdline => "CMD",
+    }
+}
+
+/// Unified completion candidate produced by LSP, filesystem path, buffer word, or cmdline sources.
+@derive(std.Eq, std.Show)
+pub struct Item {
+    pub label: str,
+    pub filter_text: str,
+    pub insert_text: str,
+    pub kind_tag: str,
+    pub detail: str,
+    pub documentation: str,
+    pub source: Source,
+    pub is_snippet: bool = false,
+    pub edit_start_line: Option<u64> = .None,
+    pub edit_start_col: u64 = 0,
+    pub edit_end_line: Option<u64> = .None,
+    pub edit_end_col: u64 = 0,
+}
+
+priv const MAX_FILTERED: u64 = 50
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || is_ascii_digit(b)
+}
+
+priv fn is_path_byte(b: u8) -> bool {
+    if b <= 32 || b == 127 {
+        return false
+    }
+    b != 34 && b != 39 && b != 96
+        && b != 40 && b != 41
+        && b != 91 && b != 93
+        && b != 123 && b != 125
+        && b != 60 && b != 62
+        && b != 44 && b != 59
+        && b != 61 && b != 124
+}
+
+priv fn record_stop(num: u64, pos: u64, mut pos1: Option<u64>, mut pos0: Option<u64>) {
+    if num == 1 && pos1 is .None {
+        pos1 = .Some(pos)
+    } else if num == 0 && pos0 is .None {
+        pos0 = .Some(pos)
+    }
+}
+
+priv fn expand_snippet_into(
+    raw: str,
+    start: u64,
+    end: u64,
+    stop_on_rbrace: bool,
+    mut out: std.bytes.Bytes,
+    mut pos1: Option<u64>,
+    mut pos0: Option<u64>,
+) -> u64 {
+    let i = start
+    while i < end {
+        let b = raw.byte(i)
+        if stop_on_rbrace && b == 125 {
+            return i + 1
+        }
+        if b == 92 && i + 1 < end {
+            let nxt = raw.byte(i + 1)
+            if nxt == 36 || nxt == 125 || nxt == 92 {
+                out.push_byte(nxt)
+                i += 2
+                continue
+            }
+        }
+        if b == 36 && i + 1 < end {
+            let nxt = raw.byte(i + 1)
+            if is_ascii_digit(nxt) {
+                let j = i + 1
+                let num: u64 = 0
+                while j < end && is_ascii_digit(raw.byte(j)) {
+                    num = num * 10 + (raw.byte(j) - 48).to_u64()
+                    j += 1
+                }
+                record_stop(num, out.len(), mut pos1, mut pos0)
+                i = j
+                continue
+            }
+            if nxt == 123 {
+                let j = i + 2
+                let num: u64 = 0
+                while j < end && is_ascii_digit(raw.byte(j)) {
+                    num = num * 10 + (raw.byte(j) - 48).to_u64()
+                    j += 1
+                }
+                if j > i + 2 && j < end {
+                    let sep = raw.byte(j)
+                    if sep == 125 || sep == 58 || sep == 124 {
+                        record_stop(num, out.len(), mut pos1, mut pos0)
+                        if sep == 125 {
+                            i = j + 1
+                        } else if sep == 58 {
+                            i = expand_snippet_into(raw, j + 1, end, true, mut out, mut pos1, mut pos0)
+                        } else {
+                            let k = j + 1
+                            let first_done: bool = false
+                            while k < end {
+                                let cb = raw.byte(k)
+                                if cb == 124 {
+                                    k += if k + 1 < end && raw.byte(k + 1) == 125 { 2 } else { 1 }
+                                    break
+                                }
+                                if cb == 44 {
+                                    first_done = true
+                                } else if !first_done {
+                                    out.push_byte(cb)
+                                }
+                                k += 1
+                            }
+                            i = k
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    i
+}
+
+/// Expand an LSP snippet string (`$0`, `$1`, `${1:default}`, `${2:arg}`, `\$`, `\}`) into
+/// plain text plus the primary cursor byte offset (`$1` if present, else `$0`, else end of text).
+pub fn expand_snippet(raw: str) -> (str, u64) {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos1: Option<u64> = .None
+    let pos0: Option<u64> = .None
+    let _ = expand_snippet_into(raw, 0, raw.len(), false, mut out, mut pos1, mut pos0)
+    let text = out.to_str() ?? ""
+    let cursor_off: u64 = pos1 ?? (pos0 ?? text.len())
+    (text, cursor_off)
+}
+
+/// Extract the ASCII identifier prefix immediately before `byte_col` in `line`.
+/// Returns `(start_byte_in_line, prefix)`.
+pub fn extract_ident_prefix(line: str, byte_col: u64) -> (u64, str) {
+    let col = std.num.min(byte_col, line.len())
+    let start = col
+    while start > 0 && is_ident_byte(line.byte(start - 1)) {
+        start -= 1
+    }
+    let v: view str = line[start..col]
+    (start, v.to_owned())
+}
+
+/// Extract a filesystem path token containing `/` immediately before `byte_col` in `line`
+/// (e.g. `./`, `../`, `pkg/`, `/etc/`). Returns `.None` for comments (`//`) or non-path tokens.
+pub fn extract_path_prefix(line: str, byte_col: u64) -> Option<(u64, str)> {
+    let col = std.num.min(byte_col, line.len())
+    let start = col
+    while start > 0 && is_path_byte(line.byte(start - 1)) {
+        start -= 1
+    }
+    if start == col {
+        return .None
+    }
+    let v: view str = line[start..col]
+    let tok = v.to_owned()
+    if !tok.contains("/") || tok.starts_with("//") || tok.contains("://") {
+        return .None
+    }
+    .Some((start, tok))
+}
+
+/// Collect unique identifier words (`[A-Za-z_][A-Za-z0-9_]*`, len >= 2) from `texts`,
+/// excluding exact matches to `current_prefix`, tagged `"buf"`.
+pub fn collect_buffer_items(texts: Vec<str>, current_prefix: str, limit: u64) -> Vec<Item> {
+    let out: Vec<Item> = []
+    let seen = Set.new<str>()
+    if !current_prefix.is_empty() {
+        let _ = seen.insert(current_prefix.clone())
+    }
+    for text in texts {
+        if out.len() >= limit {
+            break
+        }
+        let n = text.len()
+        let i: u64 = 0
+        while i < n && out.len() < limit {
+            if is_ident_start(text.byte(i)) {
+                let start = i
+                i += 1
+                while i < n && is_ident_byte(text.byte(i)) {
+                    i += 1
+                }
+                if i - start >= 2 {
+                    let wv: view str = text[start..i]
+                    let word = wv.to_owned()
+                    if seen.insert(word.clone()) {
+                        out.push(Item {
+                            label: word.clone(),
+                            filter_text: word.clone(),
+                            insert_text: word,
+                            kind_tag: "buf",
+                            detail: "",
+                            documentation: "",
+                            source: .Buffer,
+                        })
+                    }
+                }
+            } else {
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn list_dir_as_items(
+    fs_dir: str,
+    dir_prefix: str,
+    show_hidden: bool,
+    limit: u64,
+) -> Vec<Item> needs { std.sys.Fs } {
+    let out: Vec<Item> = []
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(fs_dir)
+    let .Some(raw) = entries_opt else {
+        return out
+    }
+    raw.sort_by { a, b =>
+        let ad = a.kind == .Dir
+        let bd = b.kind == .Dir
+        if ad != bd {
+            if ad { .Less } else { .Greater }
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    }
+    for de in raw {
+        if out.len() >= limit {
+            break
+        }
+        if !show_hidden && (de.name.starts_with(".") || de.hidden) {
+            continue
+        }
+        let is_dir = de.kind == .Dir
+        let display = if is_dir { "${de.name}/" } else { de.name.clone() }
+        let full = "$dir_prefix$display"
+        out.push(Item {
+            label: display,
+            filter_text: full.clone(),
+            insert_text: full,
+            kind_tag: if is_dir { "dir" } else { "file" },
+            detail: dir_prefix.clone(),
+            documentation: "",
+            source: .Path,
+        })
+    }
+    out
+}
+
+/// Collect filesystem path completion candidates matching `path_prefix` relative to `base_dir`.
+/// Appends `/` to directories and tags entries `"dir"` or `"file"`.
+pub fn collect_path_items(path_prefix: str, base_dir: str, limit: u64) -> Vec<Item> needs { std.sys.Fs } {
+    let last_slash: Option<u64> = .None
+    let i: u64 = 0
+    while i < path_prefix.len() {
+        if path_prefix.byte(i) == 47 {
+            last_slash = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(slash_idx) = last_slash else {
+        return []
+    }
+    let dir_v: view str = path_prefix[0..(slash_idx + 1)]
+    let name_v: view str = path_prefix[(slash_idx + 1)..path_prefix.len()]
+    let dir_part = dir_v.to_owned()
+    let name_part = name_v.to_owned()
+    let fs_dir: str = if dir_part.starts_with("/") {
+        let norm = std.path.normalize(dir_part)
+        if norm.is_empty() { "/" } else { norm }
+    } else {
+        std.path.normalize(std.path.join(base_dir, dir_part))
+    }
+    let show_hidden = name_part.starts_with(".")
+    list_dir_as_items(fs_dir, dir_part, show_hidden, limit)
+}
+
+/// Collect Ex command-line completion candidates for `cmdline` (`:` commands, file paths for
+/// `:e`/`:vsp`/`:vs`/`:sp`/`:w`, buffer numbers for `:b`, and options for `:set`).
+/// Returns `(replace_start_in_cmdline, items)`.
+pub fn collect_cmdline_items(
+    cmdline: str,
+    builtin_cmds: Vec<str>,
+    plugin_cmds: Vec<str>,
+    buffer_names: Vec<str>,
+    cwd: str,
+) -> (u64, Vec<Item>) needs { std.sys.Fs } {
+    let base_off: u64 = if cmdline.starts_with("'<,'>") { 5 } else { 0 }
+    while base_off < cmdline.len() && cmdline.byte(base_off) == 32 {
+        base_off += 1
+    }
+    let space_opt: Option<u64> = .None
+    let i = base_off
+    while i < cmdline.len() {
+        if cmdline.byte(i) == 32 {
+            space_opt = .Some(i)
+            break
+        }
+        i += 1
+    }
+
+    let .Some(sp_idx) = space_opt else {
+        let out: Vec<Item> = []
+        let seen = Set.new<str>()
+        for cmd in builtin_cmds {
+            if seen.insert(cmd.clone()) {
+                out.push(Item {
+                    label: cmd.clone(),
+                    filter_text: cmd.clone(),
+                    insert_text: cmd.clone(),
+                    kind_tag: "cmd",
+                    detail: "",
+                    documentation: "",
+                    source: .Cmdline,
+                })
+            }
+        }
+        for pcmd in plugin_cmds {
+            if seen.insert(pcmd.clone()) {
+                out.push(Item {
+                    label: pcmd.clone(),
+                    filter_text: pcmd.clone(),
+                    insert_text: pcmd.clone(),
+                    kind_tag: "plug",
+                    detail: "plugin",
+                    documentation: "",
+                    source: .Cmdline,
+                })
+            }
+        }
+        return (base_off, move out)
+    }
+
+    let cmd_v: view str = cmdline[base_off..sp_idx]
+    let cmd_word = cmd_v.to_owned()
+    let arg_start = sp_idx + 1
+    while arg_start < cmdline.len() && cmdline.byte(arg_start) == 32 {
+        arg_start += 1
+    }
+    let arg_v: view str = cmdline[arg_start..cmdline.len()]
+    let arg_text = arg_v.to_owned()
+
+    if cmd_word == "e" || cmd_word == "edit"
+        || cmd_word == "vsp" || cmd_word == "vs" || cmd_word == "vsplit"
+        || cmd_word == "sp" || cmd_word == "split"
+        || cmd_word == "w" || cmd_word == "write"
+    {
+        let items: Vec<Item> = if arg_text.contains("/") {
+            collect_path_items(arg_text, cwd, 200)
+        } else {
+            list_dir_as_items(cwd, "", arg_text.starts_with("."), 200)
+        }
+        return (arg_start, move items)
+    }
+
+    if cmd_word == "b" || cmd_word == "buf" || cmd_word == "buffer" {
+        let out: Vec<Item> = []
+        let bi: u64 = 0
+        while bi < buffer_names.len() {
+            let num_s = std.text.show(bi + 1)
+            let name = buffer_names[bi]
+            out.push(Item {
+                label: "$num_s: $name",
+                filter_text: "$num_s $name",
+                insert_text: num_s,
+                kind_tag: "buf",
+                detail: name.clone(),
+                documentation: "",
+                source: .Buffer,
+            })
+            bi += 1
+        }
+        return (arg_start, move out)
+    }
+
+    if cmd_word == "set" {
+        let opts: Vec<str> = [
+            "nu", "number", "nonu", "nonumber",
+            "rnu", "relativenumber", "nornu", "norelativenumber",
+            "theme=dark", "theme=light", "theme=ansi",
+            "tabline=auto", "tabline=always", "tabline=never",
+            "clipboard=unnamedplus", "clipboard=off", "cb=unnamedplus", "cb=off",
+        ]
+        let out: Vec<Item> = []
+        for opt in opts {
+            out.push(Item {
+                label: opt.clone(),
+                filter_text: opt.clone(),
+                insert_text: opt.clone(),
+                kind_tag: "opt",
+                detail: "",
+                documentation: "",
+                source: .Cmdline,
+            })
+        }
+        return (arg_start, move out)
+    }
+
+    (cmdline.len(), [])
+}
+
+priv fn source_bonus(src: Source) -> i64 {
+    match src {
+        .Lsp => 300,
+        .Path => 200,
+        .Cmdline => 200,
+        .Buffer => 100,
+    }
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn starts_with_ci(hay: str, needle: str) -> bool {
+    if needle.len() > hay.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < needle.len() {
+        if ascii_lower(hay.byte(i)) != ascii_lower(needle.byte(i)) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv struct ScoredItem {
+    item: Item,
+    score: i64,
+    orig_idx: u64,
+}
+
+/// Interactive multi-source completion engine with smart-case fuzzy matching,
+/// source-priority ranking (`Lsp > Path > Buffer`), wrapping navigation, and ghost text.
+pub struct Engine {
+    pub open: bool,
+    pub query: str,
+    pub replace_start_byte: u64,
+    pub lsp_items: Vec<Item>,
+    pub buf_items: Vec<Item>,
+    pub path_items: Vec<Item>,
+    pub filtered: Vec<Item>,
+    pub selected: u64,
+    priv matcher: fuzzy.Matcher,
+}
+
+pub fn Engine.new() -> Engine {
+    Engine {
+        open: false,
+        query: "",
+        replace_start_byte: 0,
+        lsp_items: [],
+        buf_items: [],
+        path_items: [],
+        filtered: [],
+        selected: 0,
+        matcher: fuzzy.Matcher.new(.Smart),
+    }
+}
+
+pub fn Engine.close(mut e: Engine) {
+    e.open = false
+    e.query = ""
+    e.replace_start_byte = 0
+    e.lsp_items.clear()
+    e.buf_items.clear()
+    e.path_items.clear()
+    e.filtered.clear()
+    e.selected = 0
+}
+
+pub fn Engine.set_query(mut e: Engine, query: str, replace_start_byte: u64) {
+    e.query = query.clone()
+    e.replace_start_byte = replace_start_byte
+}
+
+pub fn Engine.set_lsp_items(mut e: Engine, move items: Vec<Item>) {
+    e.lsp_items = move items
+}
+
+pub fn Engine.set_buf_items(mut e: Engine, move items: Vec<Item>) {
+    e.buf_items = move items
+}
+
+pub fn Engine.set_path_items(mut e: Engine, move items: Vec<Item>) {
+    e.path_items = move items
+}
+
+priv fn push_unique_candidates(items: Vec<Item>, mut seen: Set<str>, mut out: Vec<Item>) {
+    for it in items {
+        if seen.insert(it.label.clone()) {
+            out.push(it.clone())
+        }
+    }
+}
+
+/// Merge sources (`Lsp > Path > Buffer`), deduplicate by `label`, fuzzy-score with smart case,
+/// sort descending, and retain the top 50 candidates.
+pub fn Engine.rerank(mut e: Engine) {
+    let merged: Vec<Item> = []
+    let seen = Set.new<str>()
+    push_unique_candidates(e.lsp_items, mut seen, mut merged)
+    push_unique_candidates(e.path_items, mut seen, mut merged)
+    push_unique_candidates(e.buf_items, mut seen, mut merged)
+
+    let scored: Vec<ScoredItem> = Vec.with_capacity<ScoredItem>(merged.len())
+    let q = e.query
+    let q_bytes = std.bytes.of_str(q)
+    let q_view = q_bytes.view_of()
+
+    let idx: u64 = 0
+    for it in merged {
+        let hay_str = if it.filter_text.is_empty() { it.label } else { it.filter_text }
+        if q.is_empty() {
+            scored.push(ScoredItem {
+                item: it.clone(),
+                score: source_bonus(it.source),
+                orig_idx: idx,
+            })
+        } else {
+            let hay_bytes = std.bytes.of_str(hay_str)
+            if e.matcher.score_only(q_view, hay_bytes.view_of()) is .Some(fscore) {
+                let pfx_bonus: i64 = if hay_str.starts_with(q) {
+                    120
+                } else if starts_with_ci(hay_str, q) {
+                    60
+                } else {
+                    0
+                }
+                scored.push(ScoredItem {
+                    item: it.clone(),
+                    score: fscore + source_bonus(it.source) + pfx_bonus,
+                    orig_idx: idx,
+                })
+            }
+        }
+        idx += 1
+    }
+
+    scored.sort_by { a, b =>
+        if a.score != b.score {
+            if a.score > b.score { .Less } else { .Greater }
+        } else if a.item.label.len() != b.item.label.len() {
+            if a.item.label.len() < b.item.label.len() { .Less } else { .Greater }
+        } else if a.orig_idx < b.orig_idx {
+            .Less
+        } else if a.orig_idx > b.orig_idx {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let keep = std.num.min(scored.len(), MAX_FILTERED)
+    e.filtered.clear()
+    for i in 0u64..keep {
+        e.filtered.push(scored[i].item.clone())
+    }
+    if e.filtered.is_empty() {
+        e.selected = 0
+        e.open = false
+    } else {
+        if e.selected >= e.filtered.len() {
+            e.selected = 0
+        }
+        e.open = true
+    }
+}
+
+pub fn Engine.move_down(mut e: Engine) {
+    if !e.filtered.is_empty() {
+        e.selected = (e.selected + 1) % e.filtered.len()
+    }
+}
+
+pub fn Engine.move_up(mut e: Engine) {
+    if !e.filtered.is_empty() {
+        e.selected = if e.selected == 0 { e.filtered.len() - 1 } else { e.selected - 1 }
+    }
+}
+
+pub fn Engine.selected_item(e: Engine) -> Option<Item> {
+    if e.selected < e.filtered.len() {
+        .Some(e.filtered[e.selected].clone())
+    } else {
+        .None
+    }
+}
+
+/// Return the untyped single-line suffix of the selected item's expanded `insert_text`
+/// when the menu is open and the text starts with `e.query`.
+pub fn Engine.ghost_suffix(e: Engine) -> str {
+    if !e.open {
+        return ""
+    }
+    let .Some(item) = e.selected_item() else {
+        return ""
+    }
+    let plain: str = if item.is_snippet {
+        let (exp, _) = expand_snippet(item.insert_text)
+        exp
+    } else {
+        item.insert_text.clone()
+    }
+    if plain.contains("\n") || plain.contains("\r") {
+        return ""
+    }
+    if plain.len() > e.query.len() && plain.starts_with(e.query) {
+        let sv: view str = plain[e.query.len()..plain.len()]
+        return sv.to_owned()
+    }
+    ""
+}

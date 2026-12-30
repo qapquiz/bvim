@@ -830,3 +830,128 @@ test "plugin v2 context actions picker extmarks status badge clipboard and keyma
         assert lookup_plugin_keymap(kms, .Insert, bvim.core.KeyEvent.ctrl_ch(116)) is .None
     }
 }
+
+test "Blink completion menu side doc card inline ghost text and signature help render cleanly" {
+    let ed = bvim.core.Editor.from_str("\n\n\n\nlet x = pri", .Some("demo.blood"))
+    ed.set_viewport(14, 90)
+    let _ = ed.feed_keys("4jA")
+    assert ed.mode == .Insert
+
+    let lsp_ui = LspUiState.new()
+    lsp_ui.complete.set_query("pri", 12)
+    let lsp_items: Vec<bvim.lsp.CompletionItem> = [
+        bvim.lsp.CompletionItem {
+            label: "println",
+            detail: "fn(s: str)",
+            insert_text: r"println($1)$0",
+            kind: 3,
+            documentation: "Writes a formatted line\nto standard output.",
+            insert_text_format: 2,
+        },
+        bvim.lsp.CompletionItem {
+            label: "priority",
+            detail: "u64",
+            insert_text: "priority",
+            kind: 6,
+            documentation: "",
+            insert_text_format: 1,
+        },
+    ]
+    lsp_ui.complete.set_lsp_items(lsp_items_to_complete(lsp_items))
+    lsp_ui.complete.rerank()
+    assert lsp_ui.complete.open
+    assert lsp_ui.complete.ghost_suffix() == "ntln()"
+
+    lsp_ui.signature = .Some(bvim.lsp.SignatureHelp {
+        signatures: [
+            bvim.lsp.SignatureInfo {
+                label: "fn println(s: str) -> ()",
+                documentation: "Print a line",
+                parameters: ["s: str"],
+            },
+        ],
+        active_signature: 0,
+        active_parameter: 0,
+    })
+
+    let pal = dark_palette()
+    let g = terminal.new_grid(90, 16)
+    render_editor_full(mut g, ed, Map.new(), lsp_ui, 0, bvim.config.TablineSettings.default(), pal)
+
+    // Inline ghost text "ntln()" drawn dimmed right after "let x = pri" on row 4
+    let line_row = grid_row_text(g, 4)
+    assert line_row.contains("let x = println()")
+    // Gutter is 5 cols + "let x = pri" (11 cols) => col 16 is 'n' of ghost text in palette.gutter style
+    assert terminal.cell_style(g, 16, 4) == pal.gutter
+
+    let dump = grid_text(g)
+    // Blink completion menu columns: kind tag, label, detail, [LSP]
+    assert dump.contains("[fn]")
+    assert dump.contains("println")
+    assert dump.contains("[LSP]")
+    // Side documentation card renders selected item's docs
+    assert dump.contains("Writes a formatted line")
+    assert dump.contains("to standard output.")
+    // Signature help popup renders above cursor
+    assert dump.contains("Signature")
+    assert dump.contains("fn println(s: str) -> ()")
+    assert dump.contains("param: s: str")
+}
+
+test "cmdline completion renders above command line and accepts selection" {
+    provide { std.sys.MemFs } {
+        let ed = bvim.core.Editor.from_str("hello", .Some("/ws/main.blood"))
+        ed.set_viewport(10, 70)
+        let _ = ed.feed_keys(":Wo")
+        assert ed.mode == .Command
+
+        let lsp_ui = LspUiState.new()
+        let plug_cmds: Vec<str> = ["WordCount", "SortLines"]
+        refresh_cmdline_completion(ed, mut lsp_ui, plug_cmds, "/ws")
+        assert lsp_ui.cmdline_complete.open
+
+        let pal = dark_palette()
+        let g = terminal.new_grid(70, 12)
+        render_editor_full(mut g, ed, Map.new(), lsp_ui, 0, bvim.config.TablineSettings.default(), pal)
+        let dump = grid_text(g)
+        assert dump.contains("Cmdline")
+        assert dump.contains("[plug] WordCount")
+
+        assert apply_cmdline_completion(mut ed, lsp_ui)
+        assert ed.cmdline == "WordCount"
+    }
+}
+
+test "Editor.apply_complete_item places snippet cursor and groups with Insert undo" {
+    let ed = bvim.core.Editor.from_str("let v = ", .Some("a.blood"))
+    let _ = ed.feed_keys("Apri")
+    assert ed.mode == .Insert
+    assert ed.text() == "let v = pri"
+
+    let lsp_ui = LspUiState.new()
+    lsp_ui.complete.set_query("pri", 8)
+    lsp_ui.complete.set_lsp_items([
+        bvim.complete.Item {
+            label: "println",
+            filter_text: "println",
+            insert_text: r"println($1)$0",
+            kind_tag: "fn",
+            detail: "fn(str)",
+            documentation: "",
+            source: .Lsp,
+            is_snippet: true,
+        },
+    ])
+    lsp_ui.complete.rerank()
+    assert accept_insert_completion(mut ed, mut lsp_ui)
+    assert !lsp_ui.complete.open
+    assert ed.text() == "let v = println()"
+    // Cursor landed inside the parens at $1 (offset 8 + 8 = 16)
+    assert ed.cursor == 16
+
+    // Typing inside the snippet parens then <Esc> and `u` undoes the entire Insert session
+    let _ = ed.feed_keys("\"hi\"<Esc>")
+    assert ed.text() == "let v = println(\"hi\")"
+    let _ = ed.feed_keys("u")
+    assert ed.text() == "let v = "
+}

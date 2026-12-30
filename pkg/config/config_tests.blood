@@ -17,6 +17,11 @@ test "empty config produces default settings" {
     assert s.format.formatters.is_empty()
     assert s.tabline.show == .Auto
     assert !s.tabline.show_numbers
+    assert s.complete.auto_show
+    assert s.complete.min_keyword_len == 1
+    assert s.complete.ghost_text
+    assert s.complete.signature_help
+    assert s.complete.cmdline
 }
 
 test "full config.toml parses options theme custom lsp and keymaps" {
@@ -67,6 +72,13 @@ enabled = false
 [tabline]
 show = "always"
 show_numbers = true
+
+[complete]
+auto_show = false
+min_keyword_len = 3
+ghost_text = false
+signature_help = false
+cmdline = false
 """
     let s = parse_settings(raw)?
     assert s.number
@@ -103,6 +115,11 @@ show_numbers = true
 
     assert s.tabline.show == .Always
     assert s.tabline.show_numbers
+    assert !s.complete.auto_show
+    assert s.complete.min_keyword_len == 3
+    assert !s.complete.ghost_text
+    assert !s.complete.signature_help
+    assert !s.complete.cmdline
 }
 
 test "invalid config returns descriptive errors" {
@@ -156,6 +173,18 @@ test "invalid config returns descriptive errors" {
 
     let bad_eob_type = try parse_settings("[editor]\neob = 123")
     assert bad_eob_type.is_err()
+
+    let bad_comp_len0 = try parse_settings("[complete]\nmin_keyword_len = 0")
+    assert bad_comp_len0.is_err()
+
+    let bad_comp_len9 = try parse_settings("[complete]\nmin_keyword_len = 9")
+    assert bad_comp_len9.is_err()
+
+    let bad_comp_key = try parse_settings("[complete]\nunknown = true")
+    assert bad_comp_key.is_err()
+
+    let bad_comp_type = try parse_settings("[complete]\nghost_text = \"yes\"")
+    assert bad_comp_type.is_err()
 }
 
 test "editor.eob accepts empty string space and unicode character" {

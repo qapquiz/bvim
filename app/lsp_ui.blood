@@ -6,32 +6,6 @@ pub struct HoverPopup {
     pub text: str,
 }
 
-/// Insert-mode LSP completion popup state.
-pub struct CompletionMenu {
-    pub items: Vec<bvim.lsp.CompletionItem>,
-    pub selected: u64,
-}
-
-pub fn CompletionMenu.move_down(mut m: CompletionMenu) {
-    if !m.items.is_empty() && m.selected + 1 < m.items.len() {
-        m.selected += 1
-    }
-}
-
-pub fn CompletionMenu.move_up(mut m: CompletionMenu) {
-    if m.selected > 0 {
-        m.selected -= 1
-    }
-}
-
-pub fn CompletionMenu.selected_item(m: CompletionMenu) -> Option<bvim.lsp.CompletionItem> {
-    if m.selected < m.items.len() {
-        .Some(m.items[m.selected].clone())
-    } else {
-        .None
-    }
-}
-
 /// Interactive LSP code action selector popup anchored near the cursor.
 pub struct CodeActionMenu {
     pub items: Vec<bvim.lsp.CodeAction>,
@@ -58,10 +32,13 @@ pub fn CodeActionMenu.selected_item(m: CodeActionMenu) -> Option<bvim.lsp.CodeAc
     }
 }
 
-/// UI-side LSP & plugin overlay state (diagnostics, hover, completion, code actions, plugin badges/namespaces).
+/// UI-side LSP, completion, and plugin overlay state.
 pub struct LspUiState {
     pub hover: Option<HoverPopup>,
-    pub completion: Option<CompletionMenu>,
+    pub complete: bvim.complete.Engine,
+    pub cmdline_complete: bvim.complete.Engine,
+    pub signature: Option<bvim.lsp.SignatureHelp>,
+    pub ghost_text_enabled: bool,
     pub code_actions: Option<CodeActionMenu>,
     pub diagnostics: Map<u64, Vec<bvim.lsp.Diagnostic>>,
     pub server_label: str,
@@ -73,7 +50,10 @@ pub struct LspUiState {
 pub fn LspUiState.new() -> LspUiState {
     LspUiState {
         hover: .None,
-        completion: .None,
+        complete: bvim.complete.Engine.new(),
+        cmdline_complete: bvim.complete.Engine.new(),
+        signature: .None,
+        ghost_text_enabled: true,
         code_actions: .None,
         diagnostics: Map.new<u64, Vec<bvim.lsp.Diagnostic>>(),
         server_label: "",
@@ -81,6 +61,243 @@ pub fn LspUiState.new() -> LspUiState {
         plugin_extmark_ns: Map.new<str, u32>(),
         next_plugin_ns: 100,
     }
+}
+
+/// Convert LSP `CompletionItem`s into unified `bvim.complete.Item`s.
+pub fn lsp_items_to_complete(items: Vec<bvim.lsp.CompletionItem>) -> Vec<bvim.complete.Item> {
+    let out: Vec<bvim.complete.Item> = Vec.with_capacity<bvim.complete.Item>(items.len())
+    for item in items {
+        let kind_tag: str = if item.kind > 0 {
+            bvim.lsp.completion_kind_label(item.kind)
+        } else {
+            "lsp"
+        }
+        let filter_text: str = if item.filter_text.is_empty() {
+            item.label.clone()
+        } else {
+            item.filter_text.clone()
+        }
+        let is_snippet = item.insert_text_format == 2
+        let (ins_text, esl, esc, eel, eec): (str, Option<u64>, u64, Option<u64>, u64) = match item.text_edit {
+            .Some(te) => (
+                te.new_text.clone(),
+                .Some(te.range.start.line),
+                te.range.start.character,
+                .Some(te.range.end.line),
+                te.range.end.character,
+            ),
+            .None => (item.insert_text.clone(), .None, 0, .None, 0),
+        }
+        out.push(bvim.complete.Item {
+            label: item.label.clone(),
+            filter_text,
+            insert_text: ins_text,
+            kind_tag,
+            detail: item.detail.clone(),
+            documentation: item.documentation.clone(),
+            source: .Lsp,
+            is_snippet,
+            edit_start_line: esl,
+            edit_start_col: esc,
+            edit_end_line: eel,
+            edit_end_col: eec,
+        })
+    }
+    out
+}
+
+/// Built-in Ex command names offered by `:` Tab completion.
+pub fn builtin_ex_commands() -> Vec<str> {
+    [
+        "e",
+        "enew",
+        "w",
+        "w!",
+        "wa",
+        "wall",
+        "wq",
+        "x",
+        "q",
+        "q!",
+        "qa",
+        "qa!",
+        "bn",
+        "bnext",
+        "bp",
+        "bprev",
+        "bd",
+        "bd!",
+        "b",
+        "ls",
+        "buffers",
+        "vsplit",
+        "vsp",
+        "vs",
+        "split",
+        "sp",
+        "Files",
+        "Buffers",
+        "Grep",
+        "Hover",
+        "Def",
+        "Refs",
+        "Rename",
+        "CodeAction",
+        "Symbols",
+        "WSymbols",
+        "Diagnostics",
+        "Ex",
+        "Explorer",
+        "term",
+        "terminal",
+        "Format",
+        "FormatToggle",
+        "Plugins",
+        "noh",
+        "reload",
+        "set",
+    ]
+}
+
+/// Collect buffer texts (active buffer first) for buffer-word completion.
+pub fn collect_editor_texts(ed: bvim.core.Editor) -> Vec<str> {
+    let out: Vec<str> = [ed.buffers[ed.active_buf].buf.rope.to_str()]
+    let i: u64 = 0
+    while i < ed.buffers.len() && out.len() < 8 {
+        if i != ed.active_buf {
+            out.push(ed.buffers[i].buf.rope.to_str())
+        }
+        i += 1
+    }
+    out
+}
+
+/// Refresh Insert-mode completion from local buffer/path sources and update `ui.complete`.
+/// Returns `(should_request_lsp, immediate_lsp)`.
+pub fn refresh_insert_completion(
+    ed: bvim.core.Editor,
+    mut ui: LspUiState,
+    cfg: bvim.config.CompleteSettings,
+    cwd: str,
+    force_open: bool,
+) -> (bool, bool) needs { std.sys.Fs } {
+    let rope = ed.buffers[ed.active_buf].buf.rope
+    let line_idx = rope.byte_to_line(ed.cursor)
+    let line_start = rope.line_to_byte(line_idx)
+    let line_str = rope.line_str(line_idx)
+    let col_in_line = ed.cursor - line_start
+
+    if bvim.complete.extract_path_prefix(line_str, col_in_line) is .Some((pstart, pfx)) {
+        let base_dir: str = match ed.buffers[ed.active_buf].path {
+            .Some(p) => {
+                let par = (try std.path.parent(resolve_abs_path(cwd, p))).ok() ?? ""
+                if par.is_empty() { cwd.clone() } else { par }
+            },
+            .None => cwd.clone(),
+        }
+        let path_items = bvim.complete.collect_path_items(pfx, base_dir, 128)
+        ui.complete.set_query(pfx, line_start + pstart)
+        ui.complete.set_lsp_items([])
+        ui.complete.set_buf_items([])
+        ui.complete.set_path_items(move path_items)
+        ui.complete.rerank()
+        return (false, false)
+    }
+
+    let (istart, ident_pfx) = bvim.complete.extract_ident_prefix(line_str, col_in_line)
+    let rep_start = line_start + istart
+    let trigger_immediate: bool = false
+    if ident_pfx.is_empty() && col_in_line > 0 && col_in_line <= line_str.len() {
+        let prev_b = line_str.byte(col_in_line - 1)
+        if prev_b == 46 {
+            trigger_immediate = true
+        } else if prev_b == 58 && col_in_line >= 2 && line_str.byte(col_in_line - 2) == 58 {
+            trigger_immediate = true
+        }
+    }
+
+    if !force_open && !trigger_immediate && ident_pfx.len() < cfg.min_keyword_len {
+        ui.complete.close()
+        return (false, false)
+    }
+
+    if ui.complete.replace_start_byte != rep_start {
+        ui.complete.set_lsp_items([])
+    }
+    let buf_items: Vec<bvim.complete.Item> = if trigger_immediate && ident_pfx.is_empty() {
+        []
+    } else {
+        bvim.complete.collect_buffer_items(collect_editor_texts(ed), ident_pfx, 300)
+    }
+    ui.complete.set_query(ident_pfx, rep_start)
+    ui.complete.set_path_items([])
+    ui.complete.set_buf_items(move buf_items)
+    ui.complete.rerank()
+    (true, force_open || trigger_immediate)
+}
+
+/// Accept the currently selected Insert-mode completion item into `ed`.
+pub fn accept_insert_completion(mut ed: bvim.core.Editor, mut ui: LspUiState) -> bool {
+    let .Some(item) = ui.complete.selected_item() else {
+        ui.complete.close()
+        return false
+    }
+    let (plain, cur_off): (str, u64) = if item.is_snippet {
+        bvim.complete.expand_snippet(item.insert_text)
+    } else {
+        (item.insert_text.clone(), item.insert_text.len())
+    }
+    let (start_byte, end_byte): (u64, u64) = if item.edit_start_line is .Some(sl) && item.edit_end_line is .Some(el) {
+        let s = ed.buffers[ed.active_buf].buf.rope.line_utf16_to_byte(sl, item.edit_start_col)
+        let e0 = ed.buffers[ed.active_buf].buf.rope.line_utf16_to_byte(el, item.edit_end_col)
+        let cur_line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let e: u64 = if cur_line == el && ed.cursor > e0 { ed.cursor } else { e0 }
+        (s, e)
+    } else {
+        (ui.complete.replace_start_byte, ed.cursor)
+    }
+    ed.apply_complete_item(start_byte, end_byte, plain, cur_off)
+    ui.complete.close()
+    true
+}
+
+/// Refresh `:` command-line completion candidates from `ed.cmdline`.
+pub fn refresh_cmdline_completion(
+    ed: bvim.core.Editor,
+    mut ui: LspUiState,
+    plugin_cmds: Vec<str>,
+    cwd: str,
+) needs { std.sys.Fs } {
+    let buf_names: Vec<str> = []
+    let i: u64 = 0
+    while i < ed.buffers.len() {
+        buf_names.push(ed.buffers[i].display_name())
+        i += 1
+    }
+    let (rep_start, items) = bvim.complete.collect_cmdline_items(
+        ed.cmdline,
+        builtin_ex_commands(),
+        plugin_cmds,
+        buf_names,
+        cwd,
+    )
+    let q_v: view str = ed.cmdline[rep_start..ed.cmdline.len()]
+    ui.cmdline_complete.set_query(q_v.to_owned(), rep_start)
+    ui.cmdline_complete.set_lsp_items(move items)
+    ui.cmdline_complete.set_path_items([])
+    ui.cmdline_complete.set_buf_items([])
+    ui.cmdline_complete.rerank()
+}
+
+/// Fill `ed.cmdline` with the currently selected cmdline completion candidate.
+pub fn apply_cmdline_completion(mut ed: bvim.core.Editor, ui: LspUiState) -> bool {
+    let .Some(item) = ui.cmdline_complete.selected_item() else {
+        return false
+    }
+    let rep = std.num.min(ui.cmdline_complete.replace_start_byte, ed.cmdline.len())
+    let prefix_v: view str = ed.cmdline[0..rep]
+    ed.cmdline = "${prefix_v.to_owned()}${item.insert_text}"
+    true
 }
 
 /// Resolve or allocate an isolated `ExtmarkStore` namespace ID (>= 100) for `(plugin, ns)`.

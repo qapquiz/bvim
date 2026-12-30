@@ -191,12 +191,20 @@ pub fn render_editor_full(
         }
     }
 
-    // Floating LSP popups (anchored near active cursor)
+    // Floating LSP / completion popups (anchored near active cursor or command line)
     if lsp_ui.hover is .Some(hv) {
         render_hover_popup(mut g, hv, cursor_col, cursor_row, palette)
     }
-    if lsp_ui.completion is .Some(menu) {
-        render_completion_menu(mut g, menu, cursor_col, cursor_row, palette)
+    if ed.mode == .Insert {
+        if lsp_ui.signature is .Some(sig) {
+            render_signature_help(mut g, sig, cursor_col, cursor_row, palette)
+        }
+        if lsp_ui.complete.open && !lsp_ui.complete.filtered.is_empty() {
+            render_completion_menu(mut g, lsp_ui.complete, cursor_col, cursor_row, palette)
+        }
+    }
+    if ed.mode == .Command && lsp_ui.cmdline_complete.open && !lsp_ui.cmdline_complete.filtered.is_empty() {
+        render_cmdline_completion(mut g, lsp_ui.cmdline_complete, palette)
     }
     if lsp_ui.code_actions is .Some(cam) {
         render_code_action_menu(mut g, cam, cursor_col, cursor_row, palette)
@@ -633,12 +641,232 @@ priv fn render_list_popup(
     }
 }
 
-priv fn render_completion_menu(mut g: terminal.Grid, menu: CompletionMenu, cur_col: u64, cur_row: u64, palette: Palette) {
-    let rows_text: Vec<str> = []
-    for item in menu.items {
-        rows_text.push(if item.detail.is_empty() { " ${item.label}" } else { " ${item.label}  ${item.detail}" })
+priv fn kind_tag_style(kind_tag: str, row_bg: terminal.Color, is_sel: bool, palette: Palette) -> terminal.Style {
+    if is_sel {
+        return palette.selection
     }
-    render_list_popup(mut g, "", rows_text, menu.selected, 8, 44, 44, palette.syn_keyword, cur_col, cur_row, palette)
+    let fg: terminal.Color = if kind_tag == "fn" || kind_tag == "meth" || kind_tag == "ctor" {
+        palette.syn_function.fg
+    } else if kind_tag == "kw" || kind_tag == "op" {
+        palette.syn_keyword.fg
+    } else if kind_tag == "struct" || kind_tag == "type" || kind_tag == "enum" || kind_tag == "trait" || kind_tag == "class" {
+        palette.syn_type.fg
+    } else if kind_tag == "field" || kind_tag == "prop" || kind_tag == "var" || kind_tag == "mem" {
+        palette.syn_property.fg
+    } else if kind_tag == "dir" || kind_tag == "file" {
+        palette.syn_string.fg
+    } else if kind_tag == "snip" || kind_tag == "const" || kind_tag == "val" {
+        palette.syn_constant.fg
+    } else {
+        palette.gutter.fg
+    }
+    terminal.style_fg_bg(fg, row_bg)
+}
+
+priv fn first_line_str(s: str) -> str {
+    let ls = s.lines()
+    if ls.is_empty() { "" } else { ls[0].trim() }
+}
+
+priv fn render_completion_menu(
+    mut g: terminal.Grid,
+    eng: bvim.complete.Engine,
+    cur_col: u64,
+    cur_row: u64,
+    palette: Palette,
+) {
+    let cols = g.cols
+    let rows = g.rows
+    if cols < 20 || rows < 6 || eng.filtered.is_empty() {
+        return
+    }
+    let max_vis: u64 = if eng.filtered.len() > 8 { 8 } else { eng.filtered.len() }
+    let h = max_vis + 2
+    let max_w: u64 = if cols > 6 { cols - 4 } else { cols }
+    let w: u64 = 34
+    for item in eng.filtered {
+        let det = first_line_str(item.detail)
+        let src_tag = "[${item.source.tag()}]"
+        let row_len = 2 + item.kind_tag.len() + 3 + item.label.len() + (if det.is_empty() { 0 } else { 2 + det.len() }) + 2 + src_tag.len() + 2
+        if row_len > w {
+            w = row_len
+        }
+    }
+    if w > 56 {
+        w = 56
+    }
+    if w > max_w {
+        w = max_w
+    }
+    let x0: u64 = if cur_col + w <= cols { cur_col } else if cols > w { cols - w } else { 0 }
+    let y0: u64 = if cur_row + 1 + h < rows {
+        cur_row + 1
+    } else if cur_row >= h {
+        cur_row - h
+    } else {
+        0
+    }
+
+    let area = ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), w.to_u16(), h.to_u16())
+    terminal.clear_rect(mut g, area, palette.popup_bg)
+    draw_box_border(mut g, x0, y0, w, h, palette.syn_keyword)
+
+    let inner_w = w - 2
+    let scroll: u64 = if eng.selected >= max_vis { eng.selected + 1 - max_vis } else { 0 }
+    let row_i: u64 = 0
+    while row_i < max_vis && scroll + row_i < eng.filtered.len() {
+        let idx = scroll + row_i
+        let item = eng.filtered[idx]
+        let is_sel = idx == eng.selected
+        let base_st = if is_sel { palette.selection } else { palette.popup_bg }
+        let muted_st = if is_sel { palette.selection } else { terminal.style_fg_bg(palette.gutter.fg, palette.popup_bg.bg) }
+        let ry = y0 + 1 + row_i
+        let row_area = ui.tokens.Area.new((x0 + 1).to_u16(), ry.to_u16(), inner_w.to_u16(), 1)
+        terminal.clear_rect(mut g, row_area, base_st)
+
+        let src_tag = "[${item.source.tag()}]"
+        let src_w = src_tag.len() + 1
+        let content_w: u64 = if inner_w > src_w + 2 { inner_w - src_w - 1 } else { inner_w }
+
+        let cx = x0 + 1
+        let ktag = " [${item.kind_tag}] "
+        let kst = kind_tag_style(item.kind_tag, base_st.bg, is_sel, palette)
+        let cx_after_k = terminal.put_str_clipped(mut g, cx, ry, content_w, ktag, kst)
+        let used_k = if cx_after_k > cx { cx_after_k - cx } else { 0 }
+        let rem_lbl = if content_w > used_k { content_w - used_k } else { 0 }
+        let cx_after_lbl = terminal.put_str_clipped(mut g, cx_after_k, ry, rem_lbl, item.label, base_st)
+        let det = first_line_str(item.detail)
+        if !det.is_empty() {
+            let used_l = if cx_after_lbl > cx { cx_after_lbl - cx } else { content_w }
+            if content_w > used_l + 2 {
+                let _ = terminal.put_str_clipped(mut g, cx_after_lbl, ry, content_w - used_l, "  $det", muted_st)
+            }
+        }
+        if inner_w > src_w + 2 {
+            let sx = x0 + 1 + inner_w - src_w
+            let _ = terminal.put_str_clipped(mut g, sx, ry, src_tag.len(), src_tag, muted_st)
+        }
+        row_i += 1
+    }
+
+    // Side documentation card when the selected item has documentation or multi-line detail.
+    if eng.selected_item() is .Some(sel_item) {
+        let doc_text: str = if !sel_item.documentation.is_empty() {
+            sel_item.documentation.clone()
+        } else if sel_item.detail.contains("\n") {
+            sel_item.detail.clone()
+        } else {
+            ""
+        }
+        if !doc_text.is_empty() {
+            render_completion_doc_card(mut g, sel_item.label, doc_text, x0, y0, w, palette)
+        }
+    }
+}
+
+priv fn render_completion_doc_card(
+    mut g: terminal.Grid,
+    title: str,
+    doc_text: str,
+    menu_x: u64,
+    menu_y: u64,
+    menu_w: u64,
+    palette: Palette,
+) {
+    let cols = g.cols
+    let rows = g.rows
+    let right_x = menu_x + menu_w
+    let right_avail: u64 = if cols > right_x { cols - right_x } else { 0 }
+    let left_avail: u64 = menu_x
+
+    let (doc_x, avail_w): (u64, u64) = if right_avail >= 20 {
+        (right_x, right_avail)
+    } else if left_avail >= 20 {
+        let lw = if left_avail > 46 { 46 } else { left_avail }
+        (menu_x - lw, lw)
+    } else {
+        return
+    }
+
+    let lines = doc_text.lines()
+    if lines.is_empty() || rows <= menu_y + 3 {
+        return
+    }
+    let want_w: u64 = std.num.max(title.len() + 6, 24)
+    for ln in lines {
+        want_w = std.num.max(want_w, ln.len() + 4)
+    }
+    let doc_w = std.num.min(want_w, std.num.min(avail_w, 46))
+    let body_h = std.num.min(lines.len(), std.num.min(rows - menu_y - 3, 10))
+    let doc_h = body_h + 2
+
+    let area = ui.tokens.Area.new(doc_x.to_u16(), menu_y.to_u16(), doc_w.to_u16(), doc_h.to_u16())
+    terminal.clear_rect(mut g, area, palette.popup_bg)
+    draw_box_border(mut g, doc_x, menu_y, doc_w, doc_h, palette.syn_function)
+    let hdr = if title.is_empty() { " Docs " } else { " $title " }
+    let inner_w = doc_w - 4
+    let _ = terminal.put_str_clipped(mut g, doc_x + 2, menu_y, inner_w, hdr, palette.syn_function)
+    for i in 0u64..body_h {
+        let _ = terminal.put_str_clipped(mut g, doc_x + 2, menu_y + 1 + i, inner_w, lines[i], palette.popup_bg)
+    }
+}
+
+priv fn render_signature_help(
+    mut g: terminal.Grid,
+    sig: bvim.lsp.SignatureHelp,
+    cur_col: u64,
+    cur_row: u64,
+    palette: Palette,
+) {
+    let cols = g.cols
+    let rows = g.rows
+    if cols < 18 || rows < 5 || sig.signatures.is_empty() {
+        return
+    }
+    let sig_idx: u64 = if sig.active_signature < sig.signatures.len() { sig.active_signature } else { 0 }
+    let active = sig.signatures[sig_idx]
+    let param_line: str = if sig.active_parameter < active.parameters.len() && !active.parameters[sig.active_parameter].is_empty() {
+        "param: ${active.parameters[sig.active_parameter]}"
+    } else if !active.documentation.is_empty() {
+        first_line_str(active.documentation)
+    } else {
+        ""
+    }
+    let h: u64 = if param_line.is_empty() { 3 } else { 4 }
+    if cur_row < h && cur_row + 1 + h >= rows {
+        return
+    }
+    let max_len = std.num.max(active.label.len(), param_line.len())
+    let w = std.num.min(std.num.clamp(max_len + 4, 20, 68), cols - 4)
+    let x0: u64 = if cur_col + w <= cols { cur_col } else { cols - w }
+    let y0: u64 = if cur_row >= h { cur_row - h } else { cur_row + 1 }
+
+    let area = ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), w.to_u16(), h.to_u16())
+    terminal.clear_rect(mut g, area, palette.popup_bg)
+    draw_box_border(mut g, x0, y0, w, h, palette.syn_type)
+    let inner_w = w - 4
+    let _ = terminal.put_str_clipped(mut g, x0 + 2, y0, inner_w, " Signature ", palette.syn_type)
+    let _ = terminal.put_str_clipped(mut g, x0 + 2, y0 + 1, inner_w, active.label, palette.popup_bg)
+    if !param_line.is_empty() {
+        let pst = terminal.style_fg_bg(palette.syn_property.fg, palette.popup_bg.bg)
+        let _ = terminal.put_str_clipped(mut g, x0 + 2, y0 + 2, inner_w, param_line, pst)
+    }
+}
+
+priv fn render_cmdline_completion(mut g: terminal.Grid, eng: bvim.complete.Engine, palette: Palette) {
+    if g.rows < 6 || eng.filtered.is_empty() {
+        return
+    }
+    let rows_text: Vec<str> = []
+    for item in eng.filtered {
+        if item.detail.is_empty() {
+            rows_text.push(" [${item.kind_tag}] ${item.label}")
+        } else {
+            rows_text.push(" [${item.kind_tag}] ${item.label}  ${item.detail}")
+        }
+    }
+    let max_vis = std.num.min(8, g.rows - 3)
+    render_list_popup(mut g, " Cmdline ", rows_text, eng.selected, max_vis, 28, 60, palette.gutter_active, 1, g.rows - 1, palette)
 }
 
 priv fn render_code_action_menu(mut g: terminal.Grid, menu: CodeActionMenu, cur_col: u64, cur_row: u64, palette: Palette) {
@@ -759,7 +987,13 @@ priv fn render_pane(
         let i: u64 = 0
         let char_col: u64 = 0
         let col_offset: u64 = 0
+        let cur_visual_col: u64 = 0
+        let recorded_cur_col: bool = false
         while i < line_text.len() && col_offset < text_w {
+            if is_active && line_idx == cur_pos.line && char_col == cur_pos.char_col {
+                cur_visual_col = col_offset
+                recorded_cur_col = true
+            }
             let d = std.text.decode_char(line_text, i)
             let abs_byte = line_start + i
             let in_block = match block_opt {
@@ -805,6 +1039,15 @@ priv fn render_pane(
             }
             i += d.len
             char_col += 1
+        }
+        if is_active && line_idx == cur_pos.line && ed.mode == .Insert && lsp_ui.ghost_text_enabled {
+            let ghost = lsp_ui.complete.ghost_suffix()
+            if !ghost.is_empty() {
+                let gx_off: u64 = if recorded_cur_col { cur_visual_col } else { col_offset }
+                if gx_off < text_w {
+                    let _ = terminal.put_str_clipped(mut g, text_x + gx_off, abs_y, text_w - gx_off, ghost, palette.gutter)
+                }
+            }
         }
         screen_row += 1
     }

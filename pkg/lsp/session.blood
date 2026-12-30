@@ -7,6 +7,7 @@ priv enum PendingKind {
     Definition,
     References,
     Completion,
+    SignatureHelp,
     Rename,
     CodeAction,
     DocumentSymbols,
@@ -64,7 +65,7 @@ pub fn Session.build_initialize(mut s: Session, root_uri: str) -> str {
     let p = std.bytes.Bytes.with_capacity(256)
     p.push_str("{\"processId\":null,\"clientInfo\":{\"name\":\"bvim\",\"version\":\"0.1.0\"},\"rootUri\":")
     push_json_string(mut p, root_uri)
-    p.push_str(",\"capabilities\":{\"textDocument\":{\"hover\":{\"contentFormat\":[\"plaintext\",\"markdown\"]},\"completion\":{\"completionItem\":{\"snippetSupport\":false}},\"publishDiagnostics\":{},\"rename\":{\"prepareSupport\":false},\"codeAction\":{},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true}},\"workspace\":{\"symbol\":{}}}}")
+    p.push_str(",\"capabilities\":{\"textDocument\":{\"hover\":{\"contentFormat\":[\"plaintext\",\"markdown\"]},\"completion\":{\"completionItem\":{\"snippetSupport\":true,\"documentationFormat\":[\"plaintext\",\"markdown\"]}},\"signatureHelp\":{\"signatureInformation\":{\"documentationFormat\":[\"plaintext\",\"markdown\"]}},\"publishDiagnostics\":{},\"rename\":{\"prepareSupport\":false},\"codeAction\":{},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true}},\"workspace\":{\"symbol\":{}}}}")
     let params = p.to_str() ?? "{}"
     alloc_request(mut s, .Initialize, "initialize", .Some(params))
 }
@@ -162,6 +163,10 @@ pub fn Session.build_references(mut s: Session, uri: str, pos: Position) -> str 
 
 pub fn Session.build_completion(mut s: Session, uri: str, pos: Position) -> str {
     alloc_request(mut s, .Completion, "textDocument/completion", .Some(text_doc_pos_params(uri, pos)))
+}
+
+pub fn Session.build_signature_help(mut s: Session, uri: str, pos: Position) -> str {
+    alloc_request(mut s, .SignatureHelp, "textDocument/signatureHelp", .Some(text_doc_pos_params(uri, pos)))
 }
 
 pub fn Session.build_rename(mut s: Session, uri: str, pos: Position, new_name: str) -> str {
@@ -293,6 +298,10 @@ pub fn Session.handle_message(mut s: Session, json_text: str) -> Vec<Event> {
                         .Completion => {
                             let items = parse_completion_result(raw)
                             events.push(.Completion { items: move items })
+                        },
+                        .SignatureHelp => {
+                            let help = parse_signature_help_result(raw)
+                            events.push(.SignatureHelp { help: move help })
                         },
                         .Rename => {
                             let edit = parse_workspace_edit_result(raw)

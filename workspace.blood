@@ -13,6 +13,7 @@ Workspace {
         "pkg/explorer"
         "pkg/plugin"
         "pkg/format"
+        "pkg/complete"
         "plugins/wordcount"
     ]
 }

@@ -85,6 +85,26 @@ pub fn TablineSettings.default() -> TablineSettings {
     }
 }
 
+/// Built-in Blink-style completion engine configuration under `[complete]`.
+@derive(std.Eq, std.Show, Copy)
+pub struct CompleteSettings {
+    pub auto_show: bool,
+    pub min_keyword_len: u64,
+    pub ghost_text: bool,
+    pub signature_help: bool,
+    pub cmdline: bool,
+}
+
+pub fn CompleteSettings.default() -> CompleteSettings {
+    CompleteSettings {
+        auto_show: true,
+        min_keyword_len: 1,
+        ghost_text: true,
+        signature_help: true,
+        cmdline: true,
+    }
+}
+
 /// Validated configuration error with human-readable message.
 @derive(std.Eq, std.Show)
 pub struct Error {
@@ -108,6 +128,7 @@ pub struct Settings {
     pub plugins: Vec<PluginConfig>,
     pub format: FormatSettings,
     pub tabline: TablineSettings,
+    pub complete: CompleteSettings,
 }
 
 pub fn Settings.default() -> Settings {
@@ -126,6 +147,7 @@ pub fn Settings.default() -> Settings {
         plugins: [],
         format: FormatSettings.default(),
         tabline: TablineSettings.default(),
+        complete: CompleteSettings.default(),
     }
 }
 
@@ -160,6 +182,8 @@ pub fn parse_settings(text: str) -> Settings fails { Error } {
             parse_format_section(mut settings, entry.value)?
         } else if entry.key == "tabline" {
             parse_tabline_section(mut settings, entry.value)?
+        } else if entry.key == "complete" {
+            parse_complete_section(mut settings, entry.value)?
         } else {
             fail Error { message: "unknown top-level section [${entry.key}]" }
         }
@@ -427,6 +451,31 @@ priv fn parse_tabline_section(mut settings: Settings, val: toml.Value) fails { E
             settings.tabline.show_numbers = expect_bool("tabline.show_numbers", entry.value)?
         } else {
             fail Error { message: "unknown key tabline.${entry.key}" }
+        }
+    }
+}
+
+priv fn parse_complete_section(mut settings: Settings, val: toml.Value) fails { Error } {
+    let toml.Value.Table { entries } = val else {
+        fail Error { message: "[complete] must be a table" }
+    }
+    for entry in entries {
+        if entry.key == "auto_show" {
+            settings.complete.auto_show = expect_bool("complete.auto_show", entry.value)?
+        } else if entry.key == "min_keyword_len" {
+            let n = expect_u64("complete.min_keyword_len", entry.value)?
+            if n < 1 || n > 8 {
+                fail Error { message: "complete.min_keyword_len must be between 1 and 8" }
+            }
+            settings.complete.min_keyword_len = n
+        } else if entry.key == "ghost_text" {
+            settings.complete.ghost_text = expect_bool("complete.ghost_text", entry.value)?
+        } else if entry.key == "signature_help" {
+            settings.complete.signature_help = expect_bool("complete.signature_help", entry.value)?
+        } else if entry.key == "cmdline" {
+            settings.complete.cmdline = expect_bool("complete.cmdline", entry.value)?
+        } else {
+            fail Error { message: "unknown key complete.${entry.key}" }
         }
     }
 }

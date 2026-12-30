@@ -208,3 +208,66 @@ test "stdio client completes initialize handshake against live blood lsp" {
         assert got_init
     }
 }
+
+test "rich completion items and signature help parsing" {
+    assert completion_kind_label(1) == "text"
+    assert completion_kind_label(2) == "meth"
+    assert completion_kind_label(3) == "fn"
+    assert completion_kind_label(14) == "kw"
+    assert completion_kind_label(15) == "snip"
+    assert completion_kind_label(22) == "struct"
+    assert completion_kind_label(25) == "type"
+
+    let s = Session.new()
+    let init_req = s.build_initialize("file:///repo")
+    assert init_req.contains("\"snippetSupport\":true")
+    assert init_req.contains("\"documentationFormat\":[\"plaintext\",\"markdown\"]")
+    assert init_req.contains("\"signatureHelp\"")
+
+    // Rich completion items: MarkupContent doc, plain string doc, filterText, sortText, snippet, textEdit -> id=2
+    let _ = s.build_completion("file:///repo/a.blood", Position { line: 1, character: 4 })
+    let comp_resp = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isIncomplete\":false,\"items\":[{\"label\":\"println\",\"kind\":3,\"detail\":\"fn(s: str)\",\"documentation\":{\"kind\":\"markdown\",\"value\":\"Print line to stdout\"},\"filterText\":\"print\",\"sortText\":\"001\",\"insertText\":\"println($1)$0\",\"insertTextFormat\":2,\"textEdit\":{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":4}},\"newText\":\"println($1)\"}},{\"label\":\"plain_var\",\"kind\":6,\"documentation\":\"A plain doc\"}]}}"
+    let ev_c = s.handle_message(comp_resp)
+    assert ev_c.len() == 1
+    if ev_c[0] is .Completion { items } {
+        assert items.len() == 2
+        assert items[0].label == "println"
+        assert items[0].kind == 3
+        assert items[0].documentation == "Print line to stdout"
+        assert items[0].filter_text == "print"
+        assert items[0].sort_text == "001"
+        assert items[0].insert_text_format == 2
+        assert items[0].text_edit is .Some(te) && te.new_text == "println($1)" && te.range.start.character == 0 && te.range.end.character == 4
+        assert items[1].kind == 6
+        assert items[1].documentation == "A plain doc"
+        assert items[1].insert_text_format == 1
+        assert items[1].text_edit is .None
+    } else {
+        assert false
+    }
+
+    // Signature help with parameters (both string and [start, end] offsets) -> id=3
+    let sig_req = s.build_signature_help("file:///repo/a.blood", Position { line: 1, character: 12 })
+    assert sig_req.contains("textDocument/signatureHelp")
+    let sig_resp = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"signatures\":[{\"label\":\"fn add(a: u64, b: u64) -> u64\",\"documentation\":{\"kind\":\"plaintext\",\"value\":\"Add two numbers\"},\"parameters\":[{\"label\":\"a: u64\"},{\"label\":[15,21]}]}],\"activeSignature\":0,\"activeParameter\":1}}"
+    let ev_s = s.handle_message(sig_resp)
+    assert ev_s.len() == 1
+    if ev_s[0] is .SignatureHelp { help } {
+        assert help is .Some(_)
+        if help is .Some(sh) {
+            assert sh.signatures.len() == 1
+            assert sh.active_signature == 0
+            assert sh.active_parameter == 1
+            assert sh.signatures[0].label == "fn add(a: u64, b: u64) -> u64"
+            assert sh.signatures[0].documentation == "Add two numbers"
+            assert sh.signatures[0].parameters.len() == 2
+            assert sh.signatures[0].parameters[0] == "a: u64"
+            assert sh.signatures[0].parameters[1] == "b: u64"
+        }
+    } else {
+        assert false
+    }
+
+    assert parse_signature_help_result("null") is .None
+    assert parse_signature_help_result("{\"signatures\":[]}") is .None
+}

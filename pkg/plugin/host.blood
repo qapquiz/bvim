@@ -265,6 +265,22 @@ pub fn Manager.keymaps(m: Manager) -> Vec<KeymapSpec> {
     out
 }
 
+/// Return all `:Command` names registered by ready, alive plugins.
+pub fn Manager.command_names(m: Manager) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = m.procs.len_linear()
+    let i: u64 = 0
+    while i < n {
+        if m.procs[i].alive && m.procs[i].initialized {
+            for cmd in m.procs[i].manifest.commands {
+                out.push(cmd.name.clone())
+            }
+        }
+        i += 1
+    }
+    out
+}
+
 /// Dispatch `:Name args` to the first plugin that registered `Name`. Returns `true` if handled.
 pub fn Manager.dispatch_command(mut m: Manager, name: str, args: str, ctx: Context) -> bool needs { std.sys.Process } {
     let n = m.procs.len_linear()
