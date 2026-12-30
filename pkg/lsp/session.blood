@@ -7,6 +7,10 @@ priv enum PendingKind {
     Definition,
     References,
     Completion,
+    Rename,
+    CodeAction,
+    DocumentSymbols,
+    WorkspaceSymbols,
     Shutdown,
 }
 
@@ -60,7 +64,7 @@ pub fn Session.build_initialize(mut s: Session, root_uri: str) -> str {
     let p = std.bytes.Bytes.with_capacity(256)
     p.push_str("{\"processId\":null,\"clientInfo\":{\"name\":\"bvim\",\"version\":\"0.1.0\"},\"rootUri\":")
     push_json_string(mut p, root_uri)
-    p.push_str(",\"capabilities\":{\"textDocument\":{\"hover\":{\"contentFormat\":[\"plaintext\",\"markdown\"]},\"completion\":{\"completionItem\":{\"snippetSupport\":false}},\"publishDiagnostics\":{}}}}")
+    p.push_str(",\"capabilities\":{\"textDocument\":{\"hover\":{\"contentFormat\":[\"plaintext\",\"markdown\"]},\"completion\":{\"completionItem\":{\"snippetSupport\":false}},\"publishDiagnostics\":{},\"rename\":{\"prepareSupport\":false},\"codeAction\":{},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true}},\"workspace\":{\"symbol\":{}}}}")
     let params = p.to_str() ?? "{}"
     alloc_request(mut s, .Initialize, "initialize", .Some(params))
 }
@@ -160,6 +164,82 @@ pub fn Session.build_completion(mut s: Session, uri: str, pos: Position) -> str 
     alloc_request(mut s, .Completion, "textDocument/completion", .Some(text_doc_pos_params(uri, pos)))
 }
 
+pub fn Session.build_rename(mut s: Session, uri: str, pos: Position, new_name: str) -> str {
+    let p = std.bytes.Bytes.with_capacity(uri.len() + new_name.len() + 128)
+    p.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut p, uri)
+    p.push_str("},\"position\":{\"line\":")
+    p.push_u64(pos.line)
+    p.push_str(",\"character\":")
+    p.push_u64(pos.character)
+    p.push_str("},\"newName\":")
+    push_json_string(mut p, new_name)
+    p.push_str("}")
+    alloc_request(mut s, .Rename, "textDocument/rename", .Some(p.to_str() ?? "{}"))
+}
+
+pub fn Session.build_code_action(mut s: Session, uri: str, range: Range, diagnostics: Vec<Diagnostic>) -> str {
+    let p = std.bytes.Bytes.with_capacity(uri.len() + 256)
+    p.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut p, uri)
+    p.push_str("},\"range\":{\"start\":{\"line\":")
+    p.push_u64(range.start.line)
+    p.push_str(",\"character\":")
+    p.push_u64(range.start.character)
+    p.push_str("},\"end\":{\"line\":")
+    p.push_u64(range.end.line)
+    p.push_str(",\"character\":")
+    p.push_u64(range.end.character)
+    p.push_str("}},\"context\":{\"diagnostics\":[")
+    let first: bool = true
+    for d in diagnostics {
+        if d.range.end.line < range.start.line || d.range.start.line > range.end.line {
+            continue
+        }
+        if !first {
+            p.push_str(",")
+        }
+        first = false
+        let sev: u64 = match d.severity {
+            .Error => 1,
+            .Warning => 2,
+            .Info => 3,
+            .Hint => 4,
+        }
+        p.push_str("{\"range\":{\"start\":{\"line\":")
+        p.push_u64(d.range.start.line)
+        p.push_str(",\"character\":")
+        p.push_u64(d.range.start.character)
+        p.push_str("},\"end\":{\"line\":")
+        p.push_u64(d.range.end.line)
+        p.push_str(",\"character\":")
+        p.push_u64(d.range.end.character)
+        p.push_str("}},\"severity\":")
+        p.push_u64(sev)
+        p.push_str(",\"message\":")
+        push_json_string(mut p, d.message)
+        p.push_str("}")
+    }
+    p.push_str("]}}")
+    alloc_request(mut s, .CodeAction, "textDocument/codeAction", .Some(p.to_str() ?? "{}"))
+}
+
+pub fn Session.build_document_symbols(mut s: Session, uri: str) -> str {
+    let p = std.bytes.Bytes.with_capacity(uri.len() + 64)
+    p.push_str("{\"textDocument\":{\"uri\":")
+    push_json_string(mut p, uri)
+    p.push_str("}}")
+    alloc_request(mut s, .DocumentSymbols, "textDocument/documentSymbol", .Some(p.to_str() ?? "{}"))
+}
+
+pub fn Session.build_workspace_symbols(mut s: Session, query: str) -> str {
+    let p = std.bytes.Bytes.with_capacity(query.len() + 32)
+    p.push_str("{\"query\":")
+    push_json_string(mut p, query)
+    p.push_str("}")
+    alloc_request(mut s, .WorkspaceSymbols, "workspace/symbol", .Some(p.to_str() ?? "{}"))
+}
+
 pub fn Session.build_shutdown(mut s: Session) -> str {
     alloc_request(mut s, .Shutdown, "shutdown", .None)
 }
@@ -213,6 +293,22 @@ pub fn Session.handle_message(mut s: Session, json_text: str) -> Vec<Event> {
                         .Completion => {
                             let items = parse_completion_result(raw)
                             events.push(.Completion { items: move items })
+                        },
+                        .Rename => {
+                            let edit = parse_workspace_edit_result(raw)
+                            events.push(.Rename { edit: move edit })
+                        },
+                        .CodeAction => {
+                            let actions = parse_code_actions_result(raw)
+                            events.push(.CodeActions { actions: move actions })
+                        },
+                        .DocumentSymbols => {
+                            let symbols = parse_document_symbols_result(raw)
+                            events.push(.DocumentSymbols { symbols: move symbols })
+                        },
+                        .WorkspaceSymbols => {
+                            let symbols = parse_workspace_symbols_result(raw)
+                            events.push(.WorkspaceSymbols { symbols: move symbols })
                         },
                         .Shutdown => {},
                     }

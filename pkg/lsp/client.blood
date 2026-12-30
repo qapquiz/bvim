@@ -174,6 +174,29 @@ pub fn Client.request_completion(mut c: Client, abs_path: str, pos: Position) ne
     let _ = c.send_raw(msg)
 }
 
+pub fn Client.request_rename(mut c: Client, abs_path: str, pos: Position, new_name: str) needs { std.sys.Process } {
+    let uri = path_to_uri(abs_path)
+    let msg = c.session.build_rename(uri, pos, new_name)
+    let _ = c.send_raw(msg)
+}
+
+pub fn Client.request_code_action(mut c: Client, abs_path: str, range: Range, diagnostics: Vec<Diagnostic>) needs { std.sys.Process } {
+    let uri = path_to_uri(abs_path)
+    let msg = c.session.build_code_action(uri, range, diagnostics)
+    let _ = c.send_raw(msg)
+}
+
+pub fn Client.request_document_symbols(mut c: Client, abs_path: str) needs { std.sys.Process } {
+    let uri = path_to_uri(abs_path)
+    let msg = c.session.build_document_symbols(uri)
+    let _ = c.send_raw(msg)
+}
+
+pub fn Client.request_workspace_symbols(mut c: Client, query: str) needs { std.sys.Process } {
+    let msg = c.session.build_workspace_symbols(query)
+    let _ = c.send_raw(msg)
+}
+
 /// Gracefully shut down and reap the child language server process.
 pub fn Client.shutdown(move c: Client) needs { std.sys.Process } {
     if c.alive {

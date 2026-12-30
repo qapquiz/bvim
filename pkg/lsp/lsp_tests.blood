@@ -106,6 +106,75 @@ test "session handles initialize diagnostics hover definition and completion" {
     }
 }
 
+test "session handles rename code actions document symbols and workspace symbols" {
+    let s = Session.new()
+
+    // 1. Rename (`changes` + `documentChanges`) -> id=1
+    let ren_req = s.build_rename("file:///repo/a.blood", Position { line: 1, character: 4 }, "bar")
+    assert ren_req.contains("textDocument/rename")
+    assert ren_req.contains("\"newName\":\"bar\"")
+    let ren_resp = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"changes\":{\"file:///repo/a.blood\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":7}},\"newText\":\"bar\"}]},\"documentChanges\":[{\"textDocument\":{\"uri\":\"file:///repo/b.blood\",\"version\":1},\"edits\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":3}},\"newText\":\"bar\"}]}]}}"
+    let ev1 = s.handle_message(ren_resp)
+    assert ev1.len() == 1
+    if ev1[0] is .Rename { edit } {
+        assert edit.files.len() == 2
+        assert edit.files[0].uri == "file:///repo/a.blood"
+        assert edit.files[0].edits[0].new_text == "bar"
+        assert edit.files[1].uri == "file:///repo/b.blood"
+    } else {
+        assert false
+    }
+
+    // 2. Code actions (preferred sorted first) -> id=2
+    let rng = Range { start: Position { line: 2, character: 0 }, end: Position { line: 2, character: 5 } }
+    let diag = Diagnostic { range: rng, severity: .Error, message: "unused var" }
+    let ca_req = s.build_code_action("file:///repo/a.blood", rng, [diag])
+    assert ca_req.contains("textDocument/codeAction")
+    assert ca_req.contains("unused var")
+    let ca_resp = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{\"title\":\"Suppress warning\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{\"file:///repo/a.blood\":[{\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,\"character\":0}},\"newText\":\"_\"}]}}},{\"title\":\"Remove unused\",\"kind\":\"quickfix\",\"isPreferred\":true,\"edit\":{\"changes\":{\"file:///repo/a.blood\":[{\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,\"character\":5}},\"newText\":\"\"}]}}}]}"
+    let ev2 = s.handle_message(ca_resp)
+    assert ev2.len() == 1
+    if ev2[0] is .CodeActions { actions } {
+        assert actions.len() == 2
+        assert actions[0].title == "Remove unused"
+        assert actions[0].is_preferred
+        assert actions[0].edit is .Some(_)
+    } else {
+        assert false
+    }
+
+    // 3. Nested DocumentSymbol flattening -> id=3
+    let ds_req = s.build_document_symbols("file:///repo/a.blood")
+    assert ds_req.contains("textDocument/documentSymbol")
+    let ds_resp = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[{\"name\":\"Editor\",\"kind\":23,\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":10,\"character\":1}},\"selectionRange\":{\"start\":{\"line\":0,\"character\":11},\"end\":{\"line\":0,\"character\":17}},\"children\":[{\"name\":\"new\",\"kind\":6,\"range\":{\"start\":{\"line\":2,\"character\":4},\"end\":{\"line\":4,\"character\":5}},\"selectionRange\":{\"start\":{\"line\":2,\"character\":7},\"end\":{\"line\":2,\"character\":10}}}]}]}"
+    let ev3 = s.handle_message(ds_resp)
+    assert ev3.len() == 1
+    if ev3[0] is .DocumentSymbols { symbols } {
+        assert symbols.len() == 2
+        assert symbols[0].name == "Editor"
+        assert symbols[1].name == "new"
+        assert symbols[1].detail == "Editor"
+        assert symbol_kind_label(symbols[1].kind) == "method"
+    } else {
+        assert false
+    }
+
+    // 4. Workspace symbols -> id=4
+    let ws_req = s.build_workspace_symbols("foo")
+    assert ws_req.contains("workspace/symbol")
+    let ws_resp = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[{\"name\":\"foo_bar\",\"kind\":12,\"containerName\":\"demo\",\"location\":{\"uri\":\"file:///repo/a.blood\",\"range\":{\"start\":{\"line\":5,\"character\":3},\"end\":{\"line\":5,\"character\":10}}}}]}"
+    let ev4 = s.handle_message(ws_resp)
+    assert ev4.len() == 1
+    if ev4[0] is .WorkspaceSymbols { symbols } {
+        assert symbols.len() == 1
+        assert symbols[0].name == "foo_bar"
+        assert symbols[0].container == "demo"
+        assert symbols[0].location.range.start.line == 5
+    } else {
+        assert false
+    }
+}
+
 test "stdio client completes initialize handshake against live blood lsp" {
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("bvim-lsp-")?

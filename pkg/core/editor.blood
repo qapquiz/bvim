@@ -56,6 +56,8 @@ priv enum Awaiting {
     Leader,
     LeaderFind,
     LeaderExplore,
+    LeaderRename,
+    LeaderCode,
     BracketNext,
     BracketPrev,
     MacroRecord,
@@ -104,6 +106,13 @@ pub enum IoRequest {
     LspCompletion,
     LspNextDiag,
     LspPrevDiag,
+    LspRename { new_name: str },
+    LspCodeAction { start_line: u64, start_col: u64, end_line: u64, end_col: u64 },
+    LspDocumentSymbols,
+    LspWorkspaceSymbols { query: str },
+    OpenDiagnosticsPicker,
+    LspDiagnosticFloat,
+    WriteAll,
     ReloadConfig,
     SetTheme { mode: u8 },
     SetTabline { mode: u8 },
@@ -1148,6 +1157,11 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                     clear_pending(mut ed)
                     return .LspReferences
                 }
+                if ch == 79 && ed.pending_op is .None {
+                    // gO: LSP document symbols
+                    clear_pending(mut ed)
+                    return .LspDocumentSymbols
+                }
             }
             clear_pending(mut ed)
             return .None
@@ -1191,6 +1205,10 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         .WinCmd => {
             ed.awaiting = .None
             clear_pending(mut ed)
+            if key.code is .Char { ch } && !key.ctrl && !key.alt && ch == 100 {
+                // <C-w>d: show diagnostic float for current line
+                return .LspDiagnosticFloat
+            }
             handle_window_command(mut ed, key)
             return .None
         },
@@ -1210,7 +1228,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                     return .None
                 }
                 if ch == 102 {
-                    // <Space>f: find picker prefix (<Space>ff, <Space>fb, <Space>fw)
+                    // <Space>f: find picker prefix (<Space>ff, <Space>fb, <Space>fw, <Space>fs, <Space>fS, <Space>fd, <Space>fm)
                     ed.awaiting = .LeaderFind
                     return .None
                 }
@@ -1218,6 +1236,46 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                     // <Space>e: explorer prefix (<Space>ee cwd, <Space>ef current file)
                     ed.awaiting = .LeaderExplore
                     return .None
+                }
+                if ch == 114 {
+                    // <Space>r: rename prefix (<Space>rn)
+                    ed.awaiting = .LeaderRename
+                    return .None
+                }
+                if ch == 99 {
+                    // <Space>c: code prefix (<Space>ca)
+                    ed.awaiting = .LeaderCode
+                    return .None
+                }
+                if ch == 100 {
+                    // <Space>d: show full diagnostic float for current line
+                    return .LspDiagnosticFloat
+                }
+            }
+            return .None
+        },
+        .LeaderRename => {
+            ed.awaiting = .None
+            clear_pending(mut ed)
+            if key.code is .Char { ch } && !key.ctrl && !key.alt && ch == 110 {
+                // <Space>rn: pre-fill `:Rename <word_under_cursor>`
+                let word = word_under_cursor(ed.buffers[ed.active_buf].buf.rope, ed.cursor)
+                ed.mode = .Command
+                ed.cmdline = if word.is_empty() { "Rename " } else { "Rename $word" }
+            }
+            return .None
+        },
+        .LeaderCode => {
+            ed.awaiting = .None
+            clear_pending(mut ed)
+            if key.code is .Char { ch } && !key.ctrl && !key.alt && ch == 97 {
+                // <Space>ca: LSP code actions at cursor
+                let pos = ed.cursor_position()
+                return .LspCodeAction {
+                    start_line: pos.line,
+                    start_col: pos.utf16_col,
+                    end_line: pos.line,
+                    end_col: pos.utf16_col,
                 }
             }
             return .None
@@ -1252,6 +1310,18 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                 if ch == 119 {
                     // <Space>fw: live grep (find words)
                     return .OpenPicker { kind: 2 }
+                }
+                if ch == 115 {
+                    // <Space>fs: document symbols
+                    return .LspDocumentSymbols
+                }
+                if ch == 83 {
+                    // <Space>fS: workspace symbols
+                    return .LspWorkspaceSymbols { query: "" }
+                }
+                if ch == 100 {
+                    // <Space>fd: diagnostics picker
+                    return .OpenDiagnosticsPicker
                 }
                 if ch == 'z' {
         // z prefix (zz center, zt top, zb bottom)
@@ -2334,14 +2404,42 @@ priv fn handle_visual(mut ed: Editor, key: KeyEvent) -> IoRequest {
     }
     if ed.awaiting == .Leader {
         ed.awaiting = .None
-        if key.code is .Char { ch } && !key.ctrl && !key.alt && ch == 47 {
-            // <Space>/ in Visual / VisualLine / VisualBlock: toggle comment on selected lines
-            if visual_selected_lines(ed) is .Some((l0, l1)) {
-                ed.mode = .Normal
-                ed.block_extend_eol = false
-                toggle_comment_lines(mut ed, l0, l1)
-                clear_pending(mut ed)
+        if key.code is .Char { ch } && !key.ctrl && !key.alt {
+            if ch == 47 {
+                // <Space>/ in Visual / VisualLine / VisualBlock: toggle comment on selected lines
+                if visual_selected_lines(ed) is .Some((l0, l1)) {
+                    ed.mode = .Normal
+                    ed.block_extend_eol = false
+                    toggle_comment_lines(mut ed, l0, l1)
+                    clear_pending(mut ed)
+                }
+                return .None
             }
+            if ch == 99 {
+                ed.awaiting = .LeaderCode
+                return .None
+            }
+        }
+        return .None
+    }
+    if ed.awaiting == .LeaderCode {
+        ed.awaiting = .None
+        if key.code is .Char { ch } && !key.ctrl && !key.alt && ch == 97 {
+            // <Space>ca in Visual: LSP code actions over selected range
+            let (sl, sc, el, ec): (u64, u64, u64, u64) = if ed.visual_range() is .Some(rng) {
+                let p0 = ed.buffers[ed.active_buf].buf.rope.byte_to_position(rng.start)
+                let p1 = ed.buffers[ed.active_buf].buf.rope.byte_to_position(rng.end)
+                (p0.line, p0.utf16_col, p1.line, p1.utf16_col)
+            } else if ed.visual_block_rect() is .Some(br) {
+                (br.start_line, br.start_col, br.end_line, br.end_col)
+            } else {
+                let p = ed.cursor_position()
+                (p.line, p.utf16_col, p.line, p.utf16_col)
+            }
+            ed.mode = .Normal
+            ed.block_extend_eol = false
+            clear_pending(mut ed)
+            return .LspCodeAction { start_line: sl, start_col: sc, end_line: el, end_col: ec }
         }
         return .None
     }
@@ -2865,6 +2963,9 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
             },
         }
     }
+    if cmd == "wa" || cmd == "wall" {
+        return .WriteAll
+    }
     if cmd.starts_with("w ") {
         let rest_v: view str = cmd[2..cmd.len()]
         let p = rest_v.to_owned().trim()
@@ -2930,6 +3031,41 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "Ref" || cmd == "Refs" || cmd == "References" || cmd == "refs" {
         return .LspReferences
+    }
+    if cmd.starts_with("Rename ") || cmd.starts_with("rename ") {
+        let rest_v: view str = cmd[7..cmd.len()]
+        let new_name = rest_v.to_owned().trim()
+        if new_name.is_empty() {
+            ed.set_message("Usage: :Rename <new_name>", true)
+            return .None
+        }
+        return .LspRename { new_name }
+    }
+    if cmd == "Rename" || cmd == "rename" {
+        ed.set_message("Usage: :Rename <new_name>", true)
+        return .None
+    }
+    if cmd == "CodeAction" || cmd == "codeaction" || cmd == "ca" {
+        let pos = ed.cursor_position()
+        return .LspCodeAction {
+            start_line: pos.line,
+            start_col: pos.utf16_col,
+            end_line: pos.line,
+            end_col: pos.utf16_col,
+        }
+    }
+    if cmd == "Symbols" || cmd == "symbols" || cmd == "DocumentSymbols" {
+        return .LspDocumentSymbols
+    }
+    if cmd == "WSymbols" || cmd == "wsymbols" || cmd == "WorkspaceSymbols" {
+        return .LspWorkspaceSymbols { query: "" }
+    }
+    if cmd.starts_with("WSymbols ") || cmd.starts_with("wsymbols ") {
+        let rest_v: view str = cmd[9..cmd.len()]
+        return .LspWorkspaceSymbols { query: rest_v.to_owned().trim() }
+    }
+    if cmd == "Diagnostics" || cmd == "diagnostics" || cmd == "Diag" || cmd == "diag" {
+        return .OpenDiagnosticsPicker
     }
     if cmd == "reload" {
         return .ReloadConfig

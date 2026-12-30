@@ -665,3 +665,100 @@ test "render_editor highlights visual-block rectangle and V-BLOCK mode pill" {
     assert terminal.cell_style(g, 7, 1) == pal.selection
     assert terminal.cell_style(g, 6, 2) != pal.selection
 }
+
+test "apply_workspace_edit updates open and on-disk buffers atomically and renders code action menu" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/a.blood", "fn foo() {}\nlet x = foo()\n")?
+        std.sys.write_text("/repo/b.blood", "let y = foo()\n")?
+
+        let ed = bvim.core.Editor.from_str("fn foo() {}\nlet x = foo()\n", .Some("/repo/a.blood"))
+        ed.set_viewport(12, 60)
+
+        let we = bvim.lsp.WorkspaceEdit {
+            files: [
+                bvim.lsp.FileEdits {
+                    uri: "file:///repo/a.blood",
+                    edits: [
+                        bvim.lsp.TextEdit {
+                            range: bvim.lsp.Range {
+                                start: bvim.lsp.Position { line: 0, character: 3 },
+                                end: bvim.lsp.Position { line: 0, character: 6 },
+                            },
+                            new_text: "bar_fn",
+                        },
+                        bvim.lsp.TextEdit {
+                            range: bvim.lsp.Range {
+                                start: bvim.lsp.Position { line: 1, character: 8 },
+                                end: bvim.lsp.Position { line: 1, character: 11 },
+                            },
+                            new_text: "bar_fn",
+                        },
+                    ],
+                },
+                bvim.lsp.FileEdits {
+                    uri: "file:///repo/b.blood",
+                    edits: [
+                        bvim.lsp.TextEdit {
+                            range: bvim.lsp.Range {
+                                start: bvim.lsp.Position { line: 0, character: 8 },
+                                end: bvim.lsp.Position { line: 0, character: 11 },
+                            },
+                            new_text: "bar_fn",
+                        },
+                    ],
+                },
+            ],
+        }
+
+        let (files_n, edits_n) = apply_workspace_edit(mut ed, we, "/repo")
+        assert files_n == 2
+        assert edits_n == 3
+        assert ed.text() == "fn bar_fn() {}\nlet x = bar_fn()\n"
+        assert ed.buffer_count() == 2
+        assert ed.buffers[1].buf.rope.to_str() == "let y = bar_fn()\n"
+        assert ed.buffers[1].buf.is_dirty()
+
+        // Single undo reverts all edits in the active buffer together
+        let _ = ed.feed_keys("u")
+        assert ed.text() == "fn foo() {}\nlet x = foo()\n"
+
+        // Diagnostics picker + diagnostic float + Code Action menu rendering
+        let lsp_ui = LspUiState.new()
+        let diag = bvim.lsp.Diagnostic {
+            range: bvim.lsp.Range {
+                start: bvim.lsp.Position { line: 0, character: 3 },
+                end: bvim.lsp.Position { line: 0, character: 6 },
+            },
+            severity: .Error,
+            message: "expected semicolon",
+        }
+        lsp_ui.diagnostics.insert(ed.active_buf_id().id, [diag])
+        let d_items = build_diagnostics_picker_items(ed, lsp_ui, "/repo")
+        assert d_items.len() == 1
+        assert d_items[0].label.contains("[E]")
+        assert d_items[0].label.contains("expected semicolon")
+        assert show_line_diagnostic_float(ed, mut lsp_ui)
+        assert lsp_ui.hover is .Some(_)
+
+        lsp_ui.hover = .None
+        lsp_ui.code_actions = .Some(CodeActionMenu {
+            items: [
+                bvim.lsp.CodeAction { title: "Import std.fmt", kind: "quickfix", is_preferred: true, edit: .None },
+                bvim.lsp.CodeAction { title: "Rename symbol", kind: "refactor", is_preferred: false, edit: .None },
+            ],
+            selected: 0,
+        })
+        let g = terminal.new_grid(60, 14)
+        render_editor_full(mut g, ed, Map.new(), lsp_ui, 0, bvim.config.TablineSettings.default(), dark_palette())
+        let full = ""
+        let r: u64 = 0
+        while r < 14 {
+            full.push(grid_row_text(g, r))
+            r += 1
+        }
+        assert full.contains("Code Actions")
+        assert full.contains("1. * Import std.fmt")
+        assert full.contains("2. Rename symbol")
+    }
+}

@@ -303,6 +303,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                     mut term_insert,
                                     mut term_ctrl_bslash,
                                 )
+                            } else if lsp_ui.code_actions is .Some(_) {
+                                lsp_ui.code_actions = handle_code_action_key(mut ed, move lsp_ui.code_actions, ke, cwd)
                             } else if lsp_ui.completion is .Some(_) {
                                 lsp_ui.completion = handle_completion_key(mut ed, move lsp_ui.completion, ke)
                             } else {
@@ -368,6 +370,46 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                         },
                                         .LspPrevDiag => {
                                             jump_diagnostic(mut ed, lsp_ui, false)
+                                        },
+                                        .LspRename { new_name } => {
+                                            lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .Rename { new_name: new_name.clone() }, lsp_ui)
+                                        },
+                                        .LspCodeAction { start_line, start_col, end_line, end_col } => {
+                                            let rng = bvim.lsp.Range {
+                                                start: bvim.lsp.Position { line: start_line, character: start_col },
+                                                end: bvim.lsp.Position { line: end_line, character: end_col },
+                                            }
+                                            lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .CodeAction { range: rng }, lsp_ui)
+                                        },
+                                        .LspDocumentSymbols => {
+                                            lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .DocumentSymbols, lsp_ui)
+                                        },
+                                        .LspWorkspaceSymbols { query } => {
+                                            lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .WorkspaceSymbols { query: query.clone() }, lsp_ui)
+                                        },
+                                        .OpenDiagnosticsPicker => {
+                                            let items = build_diagnostics_picker_items(ed, lsp_ui, cwd)
+                                            if items.is_empty() {
+                                                ed.set_message("No diagnostics", false)
+                                            } else {
+                                                let st = bvim.picker.State.open_list(.Diagnostics, move items)
+                                                sync_picker_preview(ed, mut st)
+                                                picker = .Some(move st)
+                                            }
+                                        },
+                                        .LspDiagnosticFloat => {
+                                            if !show_line_diagnostic_float(ed, mut lsp_ui) {
+                                                ed.set_message("No diagnostics on current line", false)
+                                            }
+                                        },
+                                        .WriteAll => {
+                                            let saved_cnt = write_all_dirty_buffers(mut ed, mut lsp_client, mut plugin_mgr, cwd)
+                                            if saved_cnt == 0 {
+                                                ed.set_message("No modified named buffers to save", false)
+                                            } else {
+                                                let w = if saved_cnt == 1 { "file" } else { "files" }
+                                                ed.set_message("Saved $saved_cnt $w", false)
+                                            }
                                         },
                                         .ReloadConfig => {
                                             cfg_rt.last_raw = ""
@@ -929,6 +971,43 @@ priv fn pump_lsp(
                     lsp_ui.completion = .Some(CompletionMenu { items: move items, selected: 0 })
                 }
             },
+            .Rename { edit } => {
+                let (files_n, edits_n) = apply_workspace_edit(mut ed, edit, cwd)
+                if edits_n == 0 {
+                    ed.set_message("Rename produced no edits", false)
+                } else {
+                    let fword = if files_n == 1 { "file" } else { "files" }
+                    let suffix = if files_n > 1 { " (:wa to save all)" } else { "" }
+                    ed.set_message("Renamed ($edits_n edits across $files_n $fword)$suffix", false)
+                }
+            },
+            .CodeActions { actions } => {
+                if actions.is_empty() {
+                    ed.set_message("No code actions available", false)
+                } else {
+                    lsp_ui.code_actions = .Some(CodeActionMenu { items: move actions, selected: 0 })
+                }
+            },
+            .DocumentSymbols { symbols } => {
+                if symbols.is_empty() {
+                    ed.set_message("No document symbols", false)
+                } else {
+                    let items = build_doc_symbol_items(ed, symbols, cwd)
+                    let st = bvim.picker.State.open_list(.DocumentSymbols, move items)
+                    sync_picker_preview(ed, mut st)
+                    picker = .Some(move st)
+                }
+            },
+            .WorkspaceSymbols { symbols } => {
+                let items = build_workspace_symbol_items(symbols, cwd)
+                if items.is_empty() {
+                    ed.set_message("No workspace symbols", false)
+                } else {
+                    let st = bvim.picker.State.open_list(.WorkspaceSymbols, move items)
+                    sync_picker_preview(ed, mut st)
+                    picker = .Some(move st)
+                }
+            },
             .Error { text } => {
                 ed.set_message("LSP: $text", true)
             },
@@ -981,6 +1060,119 @@ priv fn notify_lsp_saved(move client_opt: Option<bvim.lsp.Client>, abs_path: str
         client.save_document(abs_path)
     }
     .Some(move client)
+}
+
+priv enum ExtraLspReq {
+    Rename { new_name: str },
+    CodeAction { range: bvim.lsp.Range },
+    DocumentSymbols,
+    WorkspaceSymbols { query: str },
+}
+
+priv fn send_lsp_extra_request(
+    mut ed: bvim.core.Editor,
+    move client_opt: Option<bvim.lsp.Client>,
+    cwd: str,
+    req: ExtraLspReq,
+    lsp_ui: LspUiState,
+) -> Option<bvim.lsp.Client> needs { std.sys.Process } {
+    let .Some(client) = client_opt else {
+        ed.set_message("No active LSP server", true)
+        return .None
+    }
+    if client.session.initialized {
+        match req {
+            .WorkspaceSymbols { query } => client.request_workspace_symbols(query),
+            other => {
+                if ed.buffers[ed.active_buf].path is .Some(p) {
+                    let abs_p = resolve_abs_path(cwd, p)
+                    let cur = ed.cursor_position()
+                    match other {
+                        .Rename { new_name } => client.request_rename(abs_p, bvim.lsp.Position { line: cur.line, character: cur.utf16_col }, new_name),
+                        .CodeAction { range } => client.request_code_action(abs_p, range, lsp_ui.diagnostics_for_buf(ed.active_buf_id().id)),
+                        .DocumentSymbols => client.request_document_symbols(abs_p),
+                        .WorkspaceSymbols { .. } => {},
+                    }
+                }
+            },
+        }
+    }
+    .Some(move client)
+}
+
+priv fn handle_code_action_key(
+    mut ed: bvim.core.Editor,
+    move menu_opt: Option<CodeActionMenu>,
+    key: bvim.core.KeyEvent,
+    cwd: str,
+) -> Option<CodeActionMenu> needs { std.sys.Fs } {
+    let .Some(menu) = menu_opt else {
+        return .None
+    }
+    if key.code == .Escape || (key.code == .Char { ch: 113 } && !key.ctrl && !key.alt) {
+        return .None
+    }
+    if key.code == .Down || (key.code == .Char { ch: 106 } && !key.ctrl) || (key.ctrl && key.code == .Char { ch: 110 }) {
+        menu.move_down()
+        return .Some(move menu)
+    }
+    if key.code == .Up || (key.code == .Char { ch: 107 } && !key.ctrl) || (key.ctrl && key.code == .Char { ch: 112 }) {
+        menu.move_up()
+        return .Some(move menu)
+    }
+    let chosen: Option<bvim.lsp.CodeAction> = if key.code == .Enter {
+        menu.selected_item()
+    } else if key.code is .Char { ch } && !key.ctrl && !key.alt && ch >= 49 && ch <= 57 {
+        menu.items.get_cloned((ch - 49).to_u64())
+    } else {
+        return .Some(move menu)
+    }
+    if chosen is .Some(act) {
+        match act.edit {
+            .Some(we) => {
+                let (files_n, edits_n) = apply_workspace_edit(mut ed, we, cwd)
+                if edits_n > 0 {
+                    let fword = if files_n == 1 { "file" } else { "files" }
+                    ed.set_message("Applied '${act.title}' ($edits_n edits, $files_n $fword)", false)
+                } else {
+                    ed.set_message("Code action '${act.title}' produced no edits", false)
+                }
+            },
+            .None => ed.set_message("Code action '${act.title}' has no workspace edit", true),
+        }
+    }
+    .None
+}
+
+priv fn write_all_dirty_buffers(
+    mut ed: bvim.core.Editor,
+    mut lsp_client: Option<bvim.lsp.Client>,
+    mut plugin_mgr: bvim.plugin.Manager,
+    cwd: str,
+) -> u64 needs { std.sys.Fs, std.sys.Process } {
+    let saved: u64 = 0
+    let orig_idx = ed.active_buf
+    let i: u64 = 0
+    while i < ed.buffers.len() {
+        if ed.buffers[i].buf.is_dirty() {
+            if ed.buffers[i].path is .Some(p) {
+                let path = p.clone()
+                let content = ed.buffers[i].buf.rope.to_str()
+                if (try std.sys.write_text(path, content)).is_ok() {
+                    ed.buffers[i].buf.mark_saved()
+                    saved += 1
+                    lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
+                    ed.switch_buffer_idx(i)
+                    plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed))
+                }
+            }
+        }
+        i += 1
+    }
+    if orig_idx < ed.buffers.len() {
+        ed.switch_buffer_idx(orig_idx)
+    }
+    saved
 }
 
 priv fn handle_completion_key(
@@ -1211,15 +1403,19 @@ priv fn sync_picker_preview(ed: bvim.core.Editor, mut st: bvim.picker.State) nee
                 .None => name.clone(),
             }
             let cur_byte = if bidx == ed.active_buf { ed.cursor } else { ed.buffers[bidx].saved_cursor }
-            let cur_line = ed.buffers[bidx].buf.rope.byte_to_line(cur_byte)
-            let key = "buf:${ed.buffers[bidx].id.id}:${ed.buffers[bidx].buf.rev}:${cur_line}"
-            let title = "$name:${cur_line + 1}"
+            let hl_line = if st.kind == .DocumentSymbols || st.kind == .Diagnostics || item.line > 0 {
+                item.line
+            } else {
+                ed.buffers[bidx].buf.rope.byte_to_line(cur_byte)
+            }
+            let key = "buf:${ed.buffers[bidx].id.id}:${ed.buffers[bidx].buf.rev}:${hl_line}"
+            let title = "$name:${hl_line + 1}"
             st.set_preview_doc(bvim.picker.PreviewDoc {
                 cache_key: key,
                 title,
                 path,
                 text: ed.buffers[bidx].buf.rope.to_str(),
-                highlight_line: .Some(cur_line),
+                highlight_line: .Some(hl_line),
             })
             return
         }
@@ -1234,9 +1430,14 @@ priv fn open_picker_selection(mut ed: bvim.core.Editor, st: bvim.picker.State, s
         }
         if item.buf_idx is .Some(bidx) {
             ed.switch_buffer_idx(bidx)
+            if st.kind == .DocumentSymbols || st.kind == .Diagnostics {
+                ed.goto_position(item.line, item.col)
+            }
         } else {
             open_file_into(mut ed, item.path)
-            if item.line > 0 || st.kind == .References || st.kind == .Grep {
+            if item.col > 0 || st.kind == .WorkspaceSymbols || st.kind == .Diagnostics {
+                ed.goto_position(item.line, item.col)
+            } else if item.line > 0 || st.kind == .References || st.kind == .Grep {
                 ed.goto_line(item.line)
             }
         }

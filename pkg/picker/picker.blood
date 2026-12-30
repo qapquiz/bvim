@@ -6,6 +6,9 @@ pub enum Kind {
     Buffers,
     Grep,
     References,
+    DocumentSymbols,
+    WorkspaceSymbols,
+    Diagnostics,
 }
 
 pub fn Kind.title(k: Kind) -> str {
@@ -14,6 +17,9 @@ pub fn Kind.title(k: Kind) -> str {
         .Buffers => "Buffers",
         .Grep => "Live Grep",
         .References => "References",
+        .DocumentSymbols => "Document Symbols",
+        .WorkspaceSymbols => "Workspace Symbols",
+        .Diagnostics => "Diagnostics",
     }
 }
 
@@ -22,6 +28,7 @@ pub struct Item {
     pub label: str,
     pub path: str,
     pub line: u64,
+    pub col: u64 = 0,
     pub buf_idx: Option<u64>,
 }
 
@@ -394,8 +401,12 @@ pub fn State.open_buffers(move items: Vec<Item>) -> State {
     State.new(.Buffers, ".", move items, false, 0)
 }
 
+pub fn State.open_list(kind: Kind, move items: Vec<Item>) -> State {
+    State.new(kind, ".", move items, false, 0)
+}
+
 pub fn State.open_references(move items: Vec<Item>) -> State {
-    State.new(.References, ".", move items, false, 0)
+    State.open_list(.References, move items)
 }
 
 pub fn State.open_grep(root: str) -> State needs { std.sys.Fs } {
@@ -427,7 +438,7 @@ pub fn State.rerank(mut st: State) {
     if st.kind == .Grep {
         return
     }
-    let lim: u64 = if st.kind == .References { 200 } else { DEFAULT_RESULTS_LIMIT }
+    let lim: u64 = if st.kind == .References || st.kind == .DocumentSymbols || st.kind == .WorkspaceSymbols || st.kind == .Diagnostics { 200 } else { DEFAULT_RESULTS_LIMIT }
     st.filtered = rank_with_cached(mut st.matcher, st.query, st.items, st.labels, lim)
     clamp_selection(mut st)
     st.preview_scroll = 0
@@ -596,7 +607,12 @@ pub fn State.load_preview_from_fs(mut st: State) needs { std.sys.Fs } {
         st.clear_preview()
         return
     }
-    let hl: Option<u64> = if st.kind == .Grep || st.kind == .References || item.line > 0 {
+    let hl: Option<u64> = if st.kind == .Grep
+        || st.kind == .References
+        || st.kind == .DocumentSymbols
+        || st.kind == .WorkspaceSymbols
+        || st.kind == .Diagnostics
+        || item.line > 0 {
         .Some(item.line)
     } else {
         .None

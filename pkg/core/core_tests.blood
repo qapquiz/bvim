@@ -541,3 +541,31 @@ test "system clipboard registers unnamedplus and black-hole register" {
     assert ed3.register_text(34) == "one\n"
     assert ed3.text() == "two\n"
 }
+
+test "LSP rename code action symbols diagnostics and wa keybindings" {
+    let ed = Editor.from_str("fn alpha() {\n    let beta = 1\n}", .Some("demo.blood"))
+    // <Space>rn pre-fills :Rename with word under cursor
+    let _ = ed.feed_keys("w<Space>rn")
+    assert ed.mode == .Command
+    assert ed.cmdline == "Rename alpha"
+    let ren_req = ed.feed_keys("<BS><BS><BS><BS><BS>omega<CR>")
+    assert ren_req == .LspRename { new_name: "omega" }
+
+    // <Space>ca in Normal and Visual modes
+    let ca_req = ed.feed_keys("<Space>ca")
+    assert ca_req == .LspCodeAction { start_line: 0, start_col: 3, end_line: 0, end_col: 3 }
+    let vca_req = ed.feed_keys("v3l<Space>ca")
+    assert ed.mode == .Normal
+    assert vca_req == .LspCodeAction { start_line: 0, start_col: 3, end_line: 0, end_col: 7 }
+
+    // Symbols, Diagnostics, Diagnostic float, and :wa
+    assert ed.feed_keys("gO") == .LspDocumentSymbols
+    assert ed.feed_keys("<Space>fs") == .LspDocumentSymbols
+    assert ed.feed_keys("<Space>fS") == .LspWorkspaceSymbols { query: "" }
+    assert ed.feed_keys(":WSymbols foo<CR>") == .LspWorkspaceSymbols { query: "foo" }
+    assert ed.feed_keys("<Space>fd") == .OpenDiagnosticsPicker
+    assert ed.feed_keys(":Diagnostics<CR>") == .OpenDiagnosticsPicker
+    assert ed.feed_keys("<Space>d") == .LspDiagnosticFloat
+    assert ed.feed_keys("<C-w>d") == .LspDiagnosticFloat
+    assert ed.feed_keys(":wa<CR>") == .WriteAll
+}

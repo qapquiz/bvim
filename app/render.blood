@@ -188,6 +188,9 @@ pub fn render_editor_full(
     if lsp_ui.completion is .Some(menu) {
         render_completion_menu(mut g, menu, cursor_col, cursor_row, palette)
     }
+    if lsp_ui.code_actions is .Some(cam) {
+        render_code_action_menu(mut g, cam, cursor_col, cursor_row, palette)
+    }
 
     // Command / message line at `rows - 1`
     let cmd_row = rows - 1
@@ -558,15 +561,39 @@ priv fn render_hover_popup(mut g: terminal.Grid, hover: HoverPopup, cur_col: u64
     }
 }
 
-priv fn render_completion_menu(mut g: terminal.Grid, menu: CompletionMenu, cur_col: u64, cur_row: u64, palette: Palette) {
+priv fn render_list_popup(
+    mut g: terminal.Grid,
+    title: str,
+    rows_text: Vec<str>,
+    selected: u64,
+    max_vis_cap: u64,
+    min_w: u64,
+    max_w_cap: u64,
+    border_style: terminal.Style,
+    cur_col: u64,
+    cur_row: u64,
+    palette: Palette,
+) {
     let cols = g.cols
     let rows = g.rows
-    if cols < 16 || rows < 6 || menu.items.is_empty() {
+    if cols < 16 || rows < 6 || rows_text.is_empty() {
         return
     }
-    let max_vis: u64 = if menu.items.len() > 8 { 8 } else { menu.items.len() }
+    let max_vis: u64 = if rows_text.len() > max_vis_cap { max_vis_cap } else { rows_text.len() }
     let h = max_vis + 2
-    let w: u64 = if cols > 48 { 44 } else { cols - 4 }
+    let max_w: u64 = if cols > 6 { cols - 4 } else { cols }
+    let w = min_w
+    for line in rows_text {
+        if line.len() + 3 > w {
+            w = line.len() + 3
+        }
+    }
+    if w > max_w_cap {
+        w = max_w_cap
+    }
+    if w > max_w {
+        w = max_w
+    }
     let x0: u64 = if cur_col + w < cols { cur_col } else if cols > w { cols - w } else { 0 }
     let y0: u64 = if cur_row + 1 + h < rows {
         cur_row + 1
@@ -577,29 +604,42 @@ priv fn render_completion_menu(mut g: terminal.Grid, menu: CompletionMenu, cur_c
     }
     let area = ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), w.to_u16(), h.to_u16())
     terminal.clear_rect(mut g, area, palette.popup_bg)
-    draw_box_border(mut g, x0, y0, w, h, palette.syn_keyword)
+    draw_box_border(mut g, x0, y0, w, h, border_style)
+    if !title.is_empty() && w > 4 {
+        let _ = terminal.put_str_clipped(mut g, x0 + 2, y0, w - 4, title, border_style)
+    }
 
-    let scroll: u64 = if menu.selected >= max_vis { menu.selected + 1 - max_vis } else { 0 }
+    let scroll: u64 = if selected >= max_vis { selected + 1 - max_vis } else { 0 }
     let row_i: u64 = 0
-    while row_i < max_vis {
+    while row_i < max_vis && scroll + row_i < rows_text.len() {
         let idx = scroll + row_i
-        if idx >= menu.items.len() {
-            break
-        }
-        let item = menu.items[idx]
-        let is_sel = idx == menu.selected
-        let st = if is_sel { palette.selection } else { palette.popup_bg }
+        let st = if idx == selected { palette.selection } else { palette.popup_bg }
         let ry = y0 + 1 + row_i
         let row_area = ui.tokens.Area.new((x0 + 1).to_u16(), ry.to_u16(), (w - 2).to_u16(), 1)
         terminal.clear_rect(mut g, row_area, st)
-        let text = if item.detail.is_empty() {
-            " ${item.label}"
-        } else {
-            " ${item.label}  ${item.detail}"
-        }
-        let _ = terminal.put_str_clipped(mut g, x0 + 1, ry, w - 2, text, st)
+        let _ = terminal.put_str_clipped(mut g, x0 + 1, ry, w - 2, rows_text[idx], st)
         row_i += 1
     }
+}
+
+priv fn render_completion_menu(mut g: terminal.Grid, menu: CompletionMenu, cur_col: u64, cur_row: u64, palette: Palette) {
+    let rows_text: Vec<str> = []
+    for item in menu.items {
+        rows_text.push(if item.detail.is_empty() { " ${item.label}" } else { " ${item.label}  ${item.detail}" })
+    }
+    render_list_popup(mut g, "", rows_text, menu.selected, 8, 44, 44, palette.syn_keyword, cur_col, cur_row, palette)
+}
+
+priv fn render_code_action_menu(mut g: terminal.Grid, menu: CodeActionMenu, cur_col: u64, cur_row: u64, palette: Palette) {
+    let rows_text: Vec<str> = []
+    let i: u64 = 0
+    while i < menu.items.len() {
+        let item = menu.items[i]
+        let star = if item.is_preferred { "* " } else { "" }
+        rows_text.push(" ${i + 1}. $star${item.title}")
+        i += 1
+    }
+    render_list_popup(mut g, " Code Actions ", rows_text, menu.selected, 9, 24, 64, palette.syn_function, cur_col, cur_row, palette)
 }
 
 priv fn render_pane(

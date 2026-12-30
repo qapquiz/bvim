@@ -42,6 +42,73 @@ pub struct CompletionItem {
     pub insert_text: str,
 }
 
+@derive(std.Eq, std.Show)
+pub struct TextEdit {
+    pub range: Range,
+    pub new_text: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct FileEdits {
+    pub uri: str,
+    pub edits: Vec<TextEdit>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkspaceEdit {
+    pub files: Vec<FileEdits>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct CodeAction {
+    pub title: str,
+    pub kind: str,
+    pub is_preferred: bool,
+    pub edit: Option<WorkspaceEdit>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct DocumentSymbol {
+    pub name: str,
+    pub detail: str,
+    pub kind: u64,
+    pub range: Range,
+    pub selection_range: Range,
+}
+
+@derive(std.Eq, std.Show)
+pub struct WorkspaceSymbol {
+    pub name: str,
+    pub container: str,
+    pub kind: u64,
+    pub location: Location,
+}
+
+/// Short human-readable tag for an LSP `SymbolKind` integer.
+pub fn symbol_kind_label(kind: u64) -> str {
+    match kind {
+        1 => "file",
+        2 => "mod",
+        3 => "ns",
+        4 => "pkg",
+        5 => "class",
+        6 => "method",
+        7 => "prop",
+        8 => "field",
+        9 => "ctor",
+        10 => "enum",
+        11 => "trait",
+        12 => "fn",
+        13 => "var",
+        14 => "const",
+        22 => "variant",
+        23 => "struct",
+        25 => "op",
+        26 => "type",
+        _ => "sym",
+    }
+}
+
 /// Typed events emitted by `Session.handle_message`.
 @derive(std.Eq, std.Show)
 pub enum Event {
@@ -51,6 +118,10 @@ pub enum Event {
     Definition { locations: Vec<Location> },
     References { locations: Vec<Location> },
     Completion { items: Vec<CompletionItem> },
+    Rename { edit: WorkspaceEdit },
+    CodeActions { actions: Vec<CodeAction> },
+    DocumentSymbols { symbols: Vec<DocumentSymbol> },
+    WorkspaceSymbols { symbols: Vec<WorkspaceSymbol> },
     ServerMessage { text: str },
     Error { text: str },
     ReplyJson { payload: str },
@@ -317,6 +388,230 @@ pub fn parse_completion_result(raw_json: str) -> Vec<CompletionItem> {
             }
         },
         _ => {},
+    }
+    out
+}
+
+priv fn parse_text_edits_array(arr: std.json.Cursor) -> Vec<TextEdit> {
+    let out: Vec<TextEdit> = []
+    let cur = arr
+    loop {
+        let elem_opt: Option<Option<std.json.Cursor>> = try cur.next_elem()
+        let .Some(.Some(ec)) = elem_opt else { break }
+        let rng_opt: Option<Option<std.json.Cursor>> = try ec.opt_field("range")
+        let .Some(.Some(rc)) = rng_opt else { continue }
+        let .Some(range) = parse_range(rc) else { continue }
+        let new_text: str = (try ec.str_or("newText", "")).ok() ?? ""
+        out.push(TextEdit { range, new_text })
+    }
+    out
+}
+
+priv fn push_file_edits(mut files: Vec<FileEdits>, uri: str, move edits: Vec<TextEdit>) {
+    if edits.is_empty() {
+        return
+    }
+    let i: u64 = 0
+    while i < files.len() {
+        if files[i].uri == uri {
+            for e in edits {
+                files[i].edits.push(e.clone())
+            }
+            return
+        }
+        i += 1
+    }
+    files.push(FileEdits { uri: uri.clone(), edits: move edits })
+}
+
+/// Parse an LSP `WorkspaceEdit` JSON cursor (`changes` and/or `documentChanges`).
+pub fn parse_workspace_edit_cursor(c: std.json.Cursor) -> WorkspaceEdit {
+    let files: Vec<FileEdits> = []
+    let changes_opt: Option<Option<std.json.Cursor>> = try c.opt_field("changes")
+    if changes_opt is .Some(.Some(obj)) {
+        let oc = obj
+        loop {
+            let f_opt: Option<Option<std.json.Field>> = try oc.next_field()
+            let .Some(.Some(fld)) = f_opt else { break }
+            let uri = std.text.from_utf8_lossy(fld.key_raw)
+            let edits = parse_text_edits_array(fld.value)
+            push_file_edits(mut files, uri, move edits)
+        }
+    }
+    let doc_changes_opt: Option<Option<std.json.Cursor>> = try c.opt_field("documentChanges")
+    if doc_changes_opt is .Some(.Some(arr)) {
+        let cur = arr
+        loop {
+            let elem_opt: Option<Option<std.json.Cursor>> = try cur.next_elem()
+            let .Some(.Some(ec)) = elem_opt else { break }
+            let td_opt: Option<Option<std.json.Cursor>> = try ec.opt_field("textDocument")
+            let .Some(.Some(tdc)) = td_opt else { continue }
+            let uri: str = (try tdc.str_or("uri", "")).ok() ?? ""
+            if uri.is_empty() {
+                continue
+            }
+            let edits_opt: Option<Option<std.json.Cursor>> = try ec.opt_field("edits")
+            if edits_opt is .Some(.Some(earr)) {
+                let edits = parse_text_edits_array(earr)
+                push_file_edits(mut files, uri, move edits)
+            }
+        }
+    }
+    WorkspaceEdit { files: move files }
+}
+
+/// Parse a `textDocument/rename` result (`WorkspaceEdit | null`).
+pub fn parse_workspace_edit_result(raw_json: str) -> WorkspaceEdit {
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind_opt: Option<std.json.Kind> = try root.kind()
+    match kind_opt {
+        .Some(.Object) => parse_workspace_edit_cursor(root),
+        _ => WorkspaceEdit { files: [] },
+    }
+}
+
+/// Parse a `textDocument/codeAction` result (`(Command | CodeAction)[] | null`).
+pub fn parse_code_actions_result(raw_json: str) -> Vec<CodeAction> {
+    let preferred: Vec<CodeAction> = []
+    let others: Vec<CodeAction> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind_opt: Option<std.json.Kind> = try root.kind()
+    if kind_opt != .Some(.Array) {
+        return preferred
+    }
+    let cur = root
+    loop {
+        let elem_opt: Option<Option<std.json.Cursor>> = try cur.next_elem()
+        let .Some(.Some(ec)) = elem_opt else { break }
+        let title: str = (try ec.str_or("title", "")).ok() ?? ""
+        if title.is_empty() {
+            continue
+        }
+        let kind: str = (try ec.str_or("kind", "")).ok() ?? ""
+        let is_preferred: bool = (try ec.bool_or("isPreferred", false)).ok() ?? false
+        let edit: Option<WorkspaceEdit> = .None
+        let edit_opt: Option<Option<std.json.Cursor>> = try ec.opt_field("edit")
+        if edit_opt is .Some(.Some(wc)) {
+            let we = parse_workspace_edit_cursor(wc)
+            if !we.files.is_empty() {
+                edit = .Some(move we)
+            }
+        }
+        let act = CodeAction { title, kind, is_preferred, edit: move edit }
+        if is_preferred {
+            preferred.push(move act)
+        } else {
+            others.push(move act)
+        }
+    }
+    for act in others {
+        preferred.push(act.clone())
+    }
+    preferred
+}
+
+priv fn collect_doc_symbols(arr: std.json.Cursor, parent_name: str, mut out: Vec<DocumentSymbol>) {
+    let cur = arr
+    loop {
+        let elem_opt: Option<Option<std.json.Cursor>> = try cur.next_elem()
+        let .Some(.Some(ec)) = elem_opt else { break }
+        let name: str = (try ec.str_or("name", "")).ok() ?? ""
+        if name.is_empty() {
+            continue
+        }
+        let kind: u64 = (try ec.u64_or("kind", 0)).ok() ?? 0
+        let detail_raw: str = (try ec.str_or("detail", "")).ok() ?? ""
+        let container_raw: str = (try ec.str_or("containerName", "")).ok() ?? ""
+        let detail = if !parent_name.is_empty() {
+            parent_name.clone()
+        } else if !container_raw.is_empty() {
+            container_raw
+        } else {
+            detail_raw
+        }
+        // Hierarchical `DocumentSymbol` has `range` + `selectionRange`; flat `SymbolInformation` has `location.range`.
+        let range_opt: Option<Range> = .None
+        let sel_opt: Option<Range> = .None
+        let r_field: Option<Option<std.json.Cursor>> = try ec.opt_field("range")
+        if r_field is .Some(.Some(rc)) {
+            range_opt = parse_range(rc)
+        }
+        let sr_field: Option<Option<std.json.Cursor>> = try ec.opt_field("selectionRange")
+        if sr_field is .Some(.Some(src)) {
+            sel_opt = parse_range(src)
+        }
+        if range_opt is .None {
+            let loc_field: Option<Option<std.json.Cursor>> = try ec.opt_field("location")
+            if loc_field is .Some(.Some(lc)) {
+                if parse_location_cursor(lc) is .Some(loc) {
+                    range_opt = .Some(loc.range)
+                    sel_opt = .Some(loc.range)
+                }
+            }
+        }
+        if range_opt is .Some(range) {
+            let selection_range = sel_opt ?? range
+            let full_parent = if parent_name.is_empty() { name.clone() } else { "$parent_name::$name" }
+            out.push(DocumentSymbol { name, detail, kind, range, selection_range })
+            let ch_field: Option<Option<std.json.Cursor>> = try ec.opt_field("children")
+            if ch_field is .Some(.Some(ch_arr)) {
+                collect_doc_symbols(ch_arr, full_parent, mut out)
+            }
+        }
+    }
+}
+
+/// Parse a `textDocument/documentSymbol` result (`DocumentSymbol[] | SymbolInformation[] | null`).
+pub fn parse_document_symbols_result(raw_json: str) -> Vec<DocumentSymbol> {
+    let out: Vec<DocumentSymbol> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind_opt: Option<std.json.Kind> = try root.kind()
+    if kind_opt == .Some(.Array) {
+        collect_doc_symbols(root, "", mut out)
+    }
+    out
+}
+
+/// Parse a `workspace/symbol` result (`SymbolInformation[] | WorkspaceSymbol[] | null`).
+pub fn parse_workspace_symbols_result(raw_json: str) -> Vec<WorkspaceSymbol> {
+    let out: Vec<WorkspaceSymbol> = []
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let kind_opt: Option<std.json.Kind> = try root.kind()
+    if kind_opt != .Some(.Array) {
+        return out
+    }
+    let cur = root
+    loop {
+        let elem_opt: Option<Option<std.json.Cursor>> = try cur.next_elem()
+        let .Some(.Some(ec)) = elem_opt else { break }
+        let name: str = (try ec.str_or("name", "")).ok() ?? ""
+        if name.is_empty() {
+            continue
+        }
+        let kind: u64 = (try ec.u64_or("kind", 0)).ok() ?? 0
+        let container: str = (try ec.str_or("containerName", "")).ok() ?? ""
+        let loc_field: Option<Option<std.json.Cursor>> = try ec.opt_field("location")
+        if loc_field is .Some(.Some(lc)) {
+            if parse_location_cursor(lc) is .Some(location) {
+                out.push(WorkspaceSymbol { name, container, kind, location })
+            } else {
+                // WorkspaceSymbol allows `location: { uri }` without `range`
+                let uri: str = (try lc.str_or("uri", "")).ok() ?? ""
+                if !uri.is_empty() {
+                    let zero = Position { line: 0, character: 0 }
+                    out.push(WorkspaceSymbol {
+                        name,
+                        container,
+                        kind,
+                        location: Location { uri, range: Range { start: zero, end: zero } },
+                    })
+                }
+            }
+        }
     }
     out
 }

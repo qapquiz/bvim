@@ -32,10 +32,37 @@ pub fn CompletionMenu.selected_item(m: CompletionMenu) -> Option<bvim.lsp.Comple
     }
 }
 
-/// UI-side LSP state (diagnostics per buffer, hover popup, completion menu, status label).
+/// Interactive LSP code action selector popup anchored near the cursor.
+pub struct CodeActionMenu {
+    pub items: Vec<bvim.lsp.CodeAction>,
+    pub selected: u64,
+}
+
+pub fn CodeActionMenu.move_down(mut m: CodeActionMenu) {
+    if !m.items.is_empty() && m.selected + 1 < m.items.len() {
+        m.selected += 1
+    }
+}
+
+pub fn CodeActionMenu.move_up(mut m: CodeActionMenu) {
+    if m.selected > 0 {
+        m.selected -= 1
+    }
+}
+
+pub fn CodeActionMenu.selected_item(m: CodeActionMenu) -> Option<bvim.lsp.CodeAction> {
+    if m.selected < m.items.len() {
+        .Some(m.items[m.selected].clone())
+    } else {
+        .None
+    }
+}
+
+/// UI-side LSP state (diagnostics per buffer, hover popup, completion menu, code actions, status label).
 pub struct LspUiState {
     pub hover: Option<HoverPopup>,
     pub completion: Option<CompletionMenu>,
+    pub code_actions: Option<CodeActionMenu>,
     pub diagnostics: Map<u64, Vec<bvim.lsp.Diagnostic>>,
     pub server_label: str,
 }
@@ -44,6 +71,7 @@ pub fn LspUiState.new() -> LspUiState {
     LspUiState {
         hover: .None,
         completion: .None,
+        code_actions: .None,
         diagnostics: Map.new<u64, Vec<bvim.lsp.Diagnostic>>(),
         server_label: "",
     }
@@ -144,4 +172,230 @@ pub fn jump_diagnostic(mut ed: bvim.core.Editor, ui: LspUiState, forward: bool) 
         ed.goto_position(d.range.start.line, d.range.start.character)
         ed.set_message(d.message, d.severity == .Error)
     }
+}
+
+/// Open a floating popup showing all LSP diagnostics on the active cursor line.
+pub fn show_line_diagnostic_float(ed: bvim.core.Editor, mut ui: LspUiState) -> bool {
+    let diags = ui.diagnostics_for_buf(ed.active_buf_id().id)
+    let cur_line = ed.cursor_position().line
+    let lines: Vec<str> = []
+    for d in diags {
+        if cur_line >= d.range.start.line && cur_line <= d.range.end.line {
+            let sev = match d.severity {
+                .Error => "[E]",
+                .Warning => "[W]",
+                .Info => "[I]",
+                .Hint => "[H]",
+            }
+            lines.push("$sev ${d.message}")
+        }
+    }
+    if lines.is_empty() {
+        return false
+    }
+    ui.hover = .Some(HoverPopup {
+        title: "Diagnostics (Ln ${cur_line + 1})",
+        text: std.text.join(lines, "\n"),
+    })
+    true
+}
+
+priv struct ResolvedByteEdit {
+    start: u64,
+    end: u64,
+    new_text: str,
+}
+
+/// Apply LSP `TextEdit`s to `ed.buffers[buf_idx]` in reverse byte order inside a single undo group.
+pub fn apply_text_edits_to_buffer(mut ed: bvim.core.Editor, buf_idx: u64, edits: Vec<bvim.lsp.TextEdit>) -> u64 {
+    if buf_idx >= ed.buffers.len() || edits.is_empty() {
+        return 0
+    }
+    let resolved: Vec<ResolvedByteEdit> = []
+    for te in edits {
+        let s = ed.buffers[buf_idx].buf.rope.line_utf16_to_byte(te.range.start.line, te.range.start.character)
+        let e = ed.buffers[buf_idx].buf.rope.line_utf16_to_byte(te.range.end.line, te.range.end.character)
+        let lo = if s <= e { s } else { e }
+        let hi = if s <= e { e } else { s }
+        resolved.push(ResolvedByteEdit { start: lo, end: hi, new_text: te.new_text.clone() })
+    }
+    resolved.sort_by { a, b =>
+        if a.start != b.start {
+            if a.start > b.start { .Less } else { .Greater }
+        } else if a.end != b.end {
+            if a.end > b.end { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+
+    let cur_before: u64 = if buf_idx == ed.active_buf { ed.cursor } else { ed.buffers[buf_idx].saved_cursor }
+    ed.buffers[buf_idx].buf.begin_group(cur_before)
+    let applied: u64 = 0
+    for r in resolved {
+        let _ = ed.buffers[buf_idx].buf.replace_range(r.start, r.end, r.new_text, cur_before, r.start + r.new_text.len())
+        applied += 1
+    }
+    let clamped = ed.buffers[buf_idx].buf.rope.floor_char_boundary(
+        if cur_before > ed.buffers[buf_idx].buf.rope.byte_len() {
+            ed.buffers[buf_idx].buf.rope.byte_len()
+        } else {
+            cur_before
+        },
+    )
+    ed.buffers[buf_idx].buf.commit_group(clamped)
+    if buf_idx == ed.active_buf {
+        ed.cursor = clamped
+        ed.sync_viewport()
+    } else {
+        ed.buffers[buf_idx].saved_cursor = clamped
+    }
+    applied
+}
+
+/// Apply an LSP `WorkspaceEdit` across open and on-disk buffers (opening edited closed files
+/// as dirty buffers so every change is inspectable and undoable).
+/// Returns `(files_modified, edits_applied)`.
+pub fn apply_workspace_edit(
+    mut ed: bvim.core.Editor,
+    edit: bvim.lsp.WorkspaceEdit,
+    cwd: str,
+) -> (u64, u64) needs { std.sys.Fs } {
+    if edit.files.is_empty() {
+        return (0, 0)
+    }
+    let orig_buf_id = ed.active_buf_id()
+    let files_touched: u64 = 0
+    let total_edits: u64 = 0
+
+    for fe in edit.files {
+        let .Some(target_path) = bvim.lsp.uri_to_path(fe.uri) else {
+            continue
+        }
+        let norm_target = std.path.normalize(target_path)
+        let matched_idx: Option<u64> = .None
+        let bi: u64 = 0
+        while bi < ed.buffers.len() {
+            if ed.buffers[bi].path is .Some(bp) {
+                if resolve_abs_path(cwd, bp) == norm_target {
+                    matched_idx = .Some(bi)
+                    break
+                }
+            }
+            bi += 1
+        }
+        let buf_idx: u64 = match matched_idx {
+            .Some(idx) => idx,
+            .None => {
+                open_file_into(mut ed, norm_target)
+                ed.active_buf
+            },
+        }
+        let cnt = apply_text_edits_to_buffer(mut ed, buf_idx, fe.edits)
+        if cnt > 0 {
+            files_touched += 1
+            total_edits += cnt
+        }
+    }
+
+    if ed.find_buffer_by_id(orig_buf_id) is .Some(orig_idx) {
+        if orig_idx != ed.active_buf {
+            ed.switch_buffer_idx(orig_idx)
+        }
+    }
+    (files_touched, total_edits)
+}
+
+/// Build picker items for all cached LSP diagnostics across open buffers.
+pub fn build_diagnostics_picker_items(
+    ed: bvim.core.Editor,
+    ui: LspUiState,
+    cwd: str,
+) -> Vec<bvim.picker.Item> {
+    let out: Vec<bvim.picker.Item> = []
+    let i: u64 = 0
+    while i < ed.buffers.len() {
+        let bid = ed.buffers[i].id.id
+        let diags = ui.diagnostics_for_buf(bid)
+        if !diags.is_empty() {
+            let path_str: str = match ed.buffers[i].path {
+                .Some(p) => resolve_abs_path(cwd, p),
+                .None => ed.buffers[i].display_name(),
+            }
+            let rel = std.path.relative(cwd, path_str)
+            let display_p = if rel.is_empty() { ed.buffers[i].display_name() } else { rel }
+            for d in diags {
+                let sev = match d.severity {
+                    .Error => "E",
+                    .Warning => "W",
+                    .Info => "I",
+                    .Hint => "H",
+                }
+                let first_line = d.message.lines().get_cloned(0) ?? d.message.clone()
+                let label = "[$sev] $display_p:${d.range.start.line + 1}:${d.range.start.character + 1}: $first_line"
+                out.push(bvim.picker.Item {
+                    label,
+                    path: path_str.clone(),
+                    line: d.range.start.line,
+                    col: d.range.start.character,
+                    buf_idx: .Some(i),
+                })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Build picker items for LSP document symbols in the active buffer.
+pub fn build_doc_symbol_items(
+    ed: bvim.core.Editor,
+    symbols: Vec<bvim.lsp.DocumentSymbol>,
+    cwd: str,
+) -> Vec<bvim.picker.Item> {
+    let out: Vec<bvim.picker.Item> = []
+    let bidx = ed.active_buf
+    let path_str: str = match ed.buffers[bidx].path {
+        .Some(p) => resolve_abs_path(cwd, p),
+        .None => ed.buffers[bidx].display_name(),
+    }
+    for sym in symbols {
+        let ktag = bvim.lsp.symbol_kind_label(sym.kind)
+        let ctx = if sym.detail.is_empty() { "" } else { "  (${sym.detail})" }
+        let label = "[$ktag] ${sym.name}$ctx  :${sym.selection_range.start.line + 1}"
+        out.push(bvim.picker.Item {
+            label,
+            path: path_str.clone(),
+            line: sym.selection_range.start.line,
+            col: sym.selection_range.start.character,
+            buf_idx: .Some(bidx),
+        })
+    }
+    out
+}
+
+/// Build picker items for LSP workspace symbols across the repository.
+pub fn build_workspace_symbol_items(
+    symbols: Vec<bvim.lsp.WorkspaceSymbol>,
+    cwd: str,
+) -> Vec<bvim.picker.Item> {
+    let out: Vec<bvim.picker.Item> = []
+    for sym in symbols {
+        let .Some(target_path) = bvim.lsp.uri_to_path(sym.location.uri) else {
+            continue
+        }
+        let rel = std.path.relative(cwd, target_path)
+        let display_p = if rel.is_empty() { target_path.clone() } else { rel }
+        let ktag = bvim.lsp.symbol_kind_label(sym.kind)
+        let ctx = if sym.container.is_empty() { "" } else { " (${sym.container})" }
+        let label = "[$ktag] ${sym.name}$ctx  $display_p:${sym.location.range.start.line + 1}"
+        out.push(bvim.picker.Item {
+            label,
+            path: target_path,
+            line: sym.location.range.start.line,
+            col: sym.location.range.start.character,
+            buf_idx: .None,
+        })
+    }
+    out
 }
