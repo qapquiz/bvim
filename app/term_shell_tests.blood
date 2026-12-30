@@ -591,3 +591,29 @@ test "terminal decoding maps Kitty Ctrl-h/j/k/l and preserves Backspace and Ente
         }
     }
 }
+
+test "bracketed multiline paste with CR and CRLF renders as separate indented lines" {
+    let look = terminal.Look {
+        theme: ui.tokens.Theme.Dark,
+        depth: std.sys.ColorDepth.Truecolor,
+    }
+    let scr = terminal.Screen.new(look, 60, 10)
+    let ed = bvim.core.Editor.from_str("", .Some("paste.blood"))
+    ed.set_viewport(8, 60)
+    let _ = ed.feed_keys("i")
+
+    scr.keys_from_start()
+    let ev = scr.read_event_at(b"\x1b[200~first\r  second\r\n    third\x1b[201~", 1)
+    assert ev is .Paste { .. }
+    if ev is .Paste { span } {
+        let raw = scr.rx.view_of()[span.off..(span.off + span.len)]
+        ed.paste_text(std.text.from_utf8_lossy(raw))
+    }
+
+    assert ed.text() == "first\n  second\n    third"
+    let g = terminal.new_grid(60, 10)
+    render_editor(mut g, ed, dark_palette())
+    assert grid_row_text(g, 0).contains("first")
+    assert grid_row_text(g, 1).contains("  second")
+    assert grid_row_text(g, 2).contains("    third")
+}

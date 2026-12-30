@@ -489,20 +489,45 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                         }
                     },
                     .Paste { span } => {
-                        if picker is .None && span.len > 0 && span.off + span.len <= scr.rx.len() {
+                        if span.len > 0 && span.off + span.len <= scr.rx.len() {
                             let raw_bytes = scr.rx.view_of()[span.off..(span.off + span.len)]
-                            if term_focused && term_insert {
-                                term_pane = send_term_paste(move term_pane, raw_bytes)
-                                rev += 1
-                                scr.dirty = true
-                            } else if ed.mode == .Insert {
-                                if (try std.text.from_utf8_slice(raw_bytes)).ok() is .Some(pasted) {
-                                    let next = ed.cursor + pasted.len()
-                                    let _ = ed.buffers[ed.active_buf].buf.replace_range(ed.cursor, ed.cursor, pasted, ed.cursor, next)
-                                    ed.cursor = next
+                            lsp_ui.hover = .None
+                            lsp_ui.completion = .None
+                            if term_focused && term_pane is .Some(_) && picker is .None && explorer is .None {
+                                if term_insert {
+                                    term_pane = send_term_paste(move term_pane, raw_bytes)
                                     rev += 1
                                     scr.dirty = true
                                 }
+                            } else {
+                                let pasted = std.text.from_utf8_lossy(raw_bytes)
+                                if picker is .Some(_) {
+                                    let clean = bvim.core.sanitize_single_line_paste(pasted)
+                                    if !clean.is_empty() {
+                                        picker = match move picker {
+                                            .Some(pst) => { pst.set_query_only("${pst.query}$clean"); .Some(move pst) },
+                                            .None => .None,
+                                        }
+                                        picker_query_dirty = true
+                                    }
+                                } else if explorer is .Some(_) {
+                                    let clean = bvim.core.sanitize_single_line_paste(pasted)
+                                    if !clean.is_empty() {
+                                        explorer = match move explorer {
+                                            .Some(est) => {
+                                                if est.prompt is .Create || est.prompt is .Rename { .. } {
+                                                    est.prompt_input.push(clean)
+                                                }
+                                                .Some(move est)
+                                            },
+                                            .None => .None,
+                                        }
+                                    }
+                                } else {
+                                    ed.paste_text(pasted)
+                                }
+                                rev += 1
+                                scr.dirty = true
                             }
                         }
                     },

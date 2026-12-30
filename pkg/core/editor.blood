@@ -530,6 +530,59 @@ pub fn Editor.apply_completion(mut ed: Editor, insert_text: str) {
     sync_active_window(mut ed)
 }
 
+/// Collapse pasted newlines (`\r\n`, `\r`, `\n`) into spaces for single-line prompts,
+/// trimming trailing line breaks.
+pub fn sanitize_single_line_paste(raw: str) -> str {
+    let s = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 10 {
+        end -= 1
+    }
+    let v: view str = s[0..end]
+    v.to_owned().replace("\n", " ")
+}
+
+/// Paste external text (from terminal bracketed paste) cleanly in the active editor mode
+/// without triggering auto-indent, normalizing `\r\n`/`\r` line endings, and syncing viewport/window.
+pub fn Editor.paste_text(mut ed: Editor, raw: str) {
+    if raw.is_empty() {
+        return
+    }
+    if ed.mode == .Command || ed.mode == .SearchForward || ed.mode == .SearchBackward {
+        ed.cmdline.push(sanitize_single_line_paste(raw))
+        return
+    }
+
+    let text = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let before = ed.cursor
+    let (s, e) = match ed.visual_range() {
+        .Some(rng) => {
+            let end_adj: u64 = if rng.linewise && rng.end > rng.start && !text.ends_with("\n")
+                && ed.buffers[ed.active_buf].buf.rope.slice_to_str(rng.end - 1, rng.end) == "\n" {
+                rng.end - 1
+            } else {
+                rng.end
+            }
+            (rng.start, end_adj)
+        },
+        .None => (before, before),
+    }
+    let after = s + text.len()
+    let _ = ed.buffers[ed.active_buf].buf.replace_range(s, e, text, before, after)
+    if ed.mode == .Insert {
+        ed.cursor = after
+    } else {
+        ed.mode = .Normal
+        clear_pending(mut ed)
+        ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, after)
+        ed.buffers[ed.active_buf].buf.commit_group(ed.cursor)
+    }
+    update_desired_col(mut ed)
+    refresh_search_marks(mut ed)
+    ed.sync_viewport()
+    sync_active_window(mut ed)
+}
+
 /// Insert `text` at the current cursor byte offset as a single undoable edit.
 pub fn Editor.insert_text_at_cursor(mut ed: Editor, text: str) {
     if text.is_empty() {

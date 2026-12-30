@@ -461,3 +461,47 @@ test "direct Ctrl-h/j/k/l navigate splits in Normal mode alongside Ctrl-w motion
     let _ = ed.feed_keys("<C-w>j")
     assert ed.display_name() == "bottom_right.blood"
 }
+
+test "paste_text normalizes line endings avoids auto-indent syncs viewport and works across modes" {
+    // 1. Insert mode: CR, CRLF, LF normalize to LF without auto-indent staircase, scroll viewport, and undo as one group
+    let ed = Editor.from_str("    head\n", .Some("demo.blood"))
+    ed.set_viewport(4, 40)
+    let _ = ed.feed_keys("A")
+    ed.paste_text("a\r  b\r\n    c\n      d\re\rf")
+    assert ed.text() == "    heada\n  b\n    c\n      d\ne\nf\n"
+    assert ed.cursor_position().line == 5
+    assert ed.top_line > 0
+    assert ed.windows[ed.active_win].cursor == ed.cursor
+    assert ed.windows[ed.active_win].top_line == ed.top_line
+    let _ = ed.feed_keys("<Esc>u")
+    assert ed.text() == "    head\n"
+
+    // 2. Normal mode: atomic undoable multiline paste
+    let ed2 = Editor.from_str("end", .None)
+    ed2.paste_text("one\rtwo\r\n")
+    assert ed2.text() == "one\ntwo\nend"
+    assert ed2.mode == .Normal
+    let _ = ed2.feed_keys("u")
+    assert ed2.text() == "end"
+
+    // 3. Visual and VisualLine modes: replace selection and return to Normal
+    let ed3 = Editor.from_str("hello world", .None)
+    let _ = ed3.feed_keys("v4l")
+    ed3.paste_text("hi\rthere")
+    assert ed3.mode == .Normal
+    assert ed3.text() == "hi\nthere world"
+    let _ = ed3.feed_keys("u")
+    assert ed3.text() == "hello world"
+
+    let ed4 = Editor.from_str("old\nkeep", .None)
+    let _ = ed4.feed_keys("V")
+    ed4.paste_text("new1\r\nnew2")
+    assert ed4.text() == "new1\nnew2\nkeep"
+
+    // 4. Command and Search modes: collapse internal newlines to spaces and trim trailing newlines
+    let ed5 = Editor.from_str("alpha beta", .None)
+    let _ = ed5.feed_keys("/")
+    ed5.paste_text("alpha\r\nbeta\r\n")
+    assert ed5.mode == .SearchForward
+    assert ed5.cmdline == "alpha beta"
+}
