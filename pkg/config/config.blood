@@ -36,6 +36,7 @@ pub struct PluginConfig {
     pub command: str,
     pub args: Vec<str>,
     pub enabled: bool,
+    pub config: Map<str, str> = Map.new<str, str>(),
 }
 
 /// External formatter configured under `[format.<lang>]`.
@@ -328,6 +329,7 @@ priv fn parse_plugins_section(mut settings: Settings, val: toml.Value) fails { E
         let command: str = ""
         let args: Vec<str> = []
         let enabled: bool = true
+        let config = Map.new<str, str>()
         for f in fields {
             if f.key == "name" {
                 name = expect_str("plugins[$idx].name", f.value)?
@@ -337,6 +339,19 @@ priv fn parse_plugins_section(mut settings: Settings, val: toml.Value) fails { E
                 args = expect_str_array("plugins[$idx].args", f.value)?
             } else if f.key == "enabled" {
                 enabled = expect_bool("plugins[$idx].enabled", f.value)?
+            } else if f.key == "config" {
+                let toml.Value.Table { entries: cfg_entries } = f.value else {
+                    fail Error { message: "plugins[$idx].config must be a table" }
+                }
+                for ce in cfg_entries {
+                    let vstr: str = match ce.value {
+                        .Str { v } => v.clone(),
+                        .Bool { v } => if v { "true" } else { "false" },
+                        .Int { v } => std.text.show(v),
+                        _ => fail Error { message: "plugins[$idx].config.${ce.key} must be a string, boolean, or integer" },
+                    }
+                    config.insert(ce.key.clone(), vstr)
+                }
             } else {
                 fail Error { message: "unknown key plugins[$idx].${f.key}" }
             }
@@ -347,7 +362,7 @@ priv fn parse_plugins_section(mut settings: Settings, val: toml.Value) fails { E
         if command.trim().is_empty() {
             fail Error { message: "plugins[$idx].command is required" }
         }
-        settings.plugins.push(PluginConfig { name, command, args: move args, enabled })
+        settings.plugins.push(PluginConfig { name, command, args: move args, enabled, config: move config })
         idx += 1
     }
 }

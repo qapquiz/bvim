@@ -14,18 +14,26 @@ pub struct Process {
     priv init_id: i64,
 }
 
+/// An `Action` tagged with the emitting plugin's name for namespace/badge isolation.
+@derive(std.Eq, std.Show)
+pub struct TaggedAction {
+    pub plugin: str,
+    pub action: Action,
+}
+
 /// Spawn a plugin executable over stdio and send `plugin/init`.
 pub fn Process.spawn(
     config_name: str,
     program: str,
     args: Vec<str>,
     cwd: str,
+    config: Map<str, str>,
 ) -> Process needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.cwd = cwd.clone()
     let child = std.sys.spawn_stdin(cmd)?
-    let init_req = build_init_request(1, cwd)
+    let init_req = build_init_request(1, cwd, config)
     let p = Process {
         config_name: config_name.clone(),
         manifest: Manifest { name: config_name.clone(), version: "0.0.0", commands: [], events: [] },
@@ -199,8 +207,9 @@ pub fn Manager.spawn_plugin(
     program: str,
     args: Vec<str>,
     cwd: str,
+    config: Map<str, str>,
 ) -> Result<(), str> needs { std.sys.Process } {
-    let spawned = try Process.spawn(name, program, args, cwd)
+    let spawned = try Process.spawn(name, program, args, cwd, config)
     match move spawned {
         .Ok(p) => {
             m.procs.push_linear(move p)
@@ -210,14 +219,47 @@ pub fn Manager.spawn_plugin(
     }
 }
 
-/// Poll all running plugins (non-blocking when `timeout_ns == 0`) and collect all actions.
-pub fn Manager.poll_all(mut m: Manager, timeout_ns: u64) -> Vec<Action> needs { std.sys.Process } {
-    let out: Vec<Action> = []
+/// Poll all running plugins (non-blocking when `timeout_ns == 0`) and collect tagged actions.
+pub fn Manager.poll_all(mut m: Manager, timeout_ns: u64) -> Vec<TaggedAction> needs { std.sys.Process } {
+    let out: Vec<TaggedAction> = []
     let n = m.procs.len_linear()
     let i: u64 = 0
     while i < n {
         let acts = m.procs[i].poll_actions(timeout_ns)
-        out.append_move(move acts)
+        let pname = m.procs[i].manifest.name.clone()
+        acts.reverse()
+        while (try acts.pop()).ok() is .Some(action) {
+            out.push(TaggedAction { plugin: pname.clone(), action: move action })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Return `true` if any live, initialized plugin subscribes to `kind`.
+pub fn Manager.has_event_subscribers(m: Manager, kind: str) -> bool {
+    let n = m.procs.len_linear()
+    let i: u64 = 0
+    while i < n {
+        if m.procs[i].subscribes_event(kind) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Return all declarative keymaps exported by ready, alive plugins.
+pub fn Manager.keymaps(m: Manager) -> Vec<KeymapSpec> {
+    let out: Vec<KeymapSpec> = []
+    let n = m.procs.len_linear()
+    let i: u64 = 0
+    while i < n {
+        if m.procs[i].alive && m.procs[i].initialized {
+            for km in m.procs[i].manifest.keymaps {
+                out.push(km.clone())
+            }
+        }
         i += 1
     }
     out
@@ -267,6 +309,16 @@ pub fn Manager.summary_text(m: Manager) -> str {
                 out.push_str(":${p.manifest.commands[k].name}")
                 k += 1
             }
+        }
+        if !p.manifest.keymaps.is_empty() {
+            out.push_str("  [")
+            let km_i: u64 = 0
+            while km_i < p.manifest.keymaps.len() {
+                if km_i > 0 { out.push_str(", ") }
+                out.push_str(p.manifest.keymaps[km_i].lhs)
+                km_i += 1
+            }
+            out.push_str("]")
         }
         i += 1
     }

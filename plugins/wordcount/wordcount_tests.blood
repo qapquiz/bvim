@@ -1,11 +1,12 @@
 namespace bvim_wordcount
 
-test "manifest declares WordCount and SortLines" {
+test "manifest declares WordCount SortLines and FindTodos" {
     let m = manifest()
     assert m.name == "wordcount"
-    assert m.commands.len() == 2
+    assert m.commands.len() == 3
     assert m.commands[0].name == "WordCount"
     assert m.commands[1].name == "SortLines"
+    assert m.commands[2].name == "FindTodos"
 }
 
 test "WordCount reports lines words chars and bytes including UTF-8" {
@@ -55,4 +56,43 @@ test "SortLines sorts lexicographically and preserves trailing newline" {
     }
     let actions2 = handle_command("SortLines", "", ctx2)
     assert actions2[0] == .ReplaceBuffer { text: "alpha\nzeta" }
+
+    // Visual selection sorts only the selected range via ReplaceRange
+    let sel_ctx = bvim.plugin.Context {
+        buf_id: 1,
+        path: .None,
+        line: 1,
+        col: 0,
+        text: "keep\nz\na\nend\n",
+        selection: .Some(bvim.plugin.Selection { start_byte: 5, end_byte: 9, text: "z\na\n" }),
+    }
+    let sel_acts = handle_command("SortLines", "", sel_ctx)
+    assert sel_acts[0] == .ReplaceRange { start_byte: 5, end_byte: 9, text: "a\nz\n" }
+}
+
+test "FindTodos opens custom picker and status_badge config drives badge updates" {
+    let ctx = bvim.plugin.Context {
+        buf_id: 1,
+        path: .Some("main.blood"),
+        line: 0,
+        col: 0,
+        text: "fn f() {\n  // TODO: clean up\n  // FIXME: edge case\n}\n",
+    }
+    let acts = handle_command("FindTodos", "", ctx)
+    assert acts.len() == 1
+    if acts[0] is .OpenPicker { title, items } {
+        assert title == "TODOs"
+        assert items.len() == 2
+        assert items[0].line == 1
+        assert items[1].line == 2
+    } else {
+        assert false
+    }
+
+    let st = PluginState {}
+    let cfg = Map.new<str, str>()
+    cfg.insert("status_badge", "true")
+    let _ = handle_init(mut st, bvim.plugin.InitParams { version: 2, cwd: "/repo", config: move cfg })
+    let ev_acts = handle_event(st, "BufChanged", ctx)
+    assert ev_acts == [.SetStatusBadge { text: "12W" }]
 }

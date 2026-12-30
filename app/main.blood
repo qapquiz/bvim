@@ -69,13 +69,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let grep_debounce_due: u64 = 0
         let preview_debounce_due: u64 = 0
         let last_rendered_rev: u64 = 0
+        let last_plugin_buf_id: u64 = ed.active_buf_id().id
+        let last_plugin_buf_rev: u64 = ed.buffers[ed.active_buf].buf.rev
+        let last_plugin_buf_cnt: u64 = ed.buffer_count()
+        let last_plugin_cursor: u64 = ed.cursor
+        let plugin_change_due: u64 = 0
+        let plugin_cursor_due: u64 = 0
 
         lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cfg_rt.settings, cwd)
         start_configured_plugins(mut plugin_mgr, cfg_rt.settings, cwd, mut ed)
         if !plugin_mgr.is_empty() {
-            let init_acts = plugin_mgr.poll_all(25_000_000)
-            if !init_acts.is_empty() {
-                apply_plugin_actions(mut ed, mut lsp_ui, move init_acts)
+            let _ = drain_plugin_actions(mut plugin_mgr, 25_000_000, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
+            if plugin_mgr.has_event_subscribers("BufOpen") {
+                plugin_mgr.broadcast_event("BufOpen", build_plugin_context(ed, cwd, false))
             }
         }
 
@@ -94,9 +100,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                 scr.dirty = true
             }
 
-            let plugin_acts = plugin_mgr.poll_all(0)
-            if !plugin_acts.is_empty() {
-                apply_plugin_actions(mut ed, mut lsp_ui, move plugin_acts)
+            if drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux) {
                 rev += 1
                 scr.dirty = true
             }
@@ -124,6 +128,36 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             }
 
             let now_tick = host.now()
+            if !plugin_mgr.is_empty() {
+                let cur_bid = ed.active_buf_id().id
+                let cur_rev = ed.buffers[ed.active_buf].buf.rev
+                let cur_cnt = ed.buffer_count()
+                if cur_cnt < last_plugin_buf_cnt && plugin_mgr.has_event_subscribers("BufClose") {
+                    plugin_mgr.broadcast_event("BufClose", build_plugin_context(ed, cwd, false))
+                }
+                last_plugin_buf_cnt = cur_cnt
+                if cur_bid != last_plugin_buf_id || cur_rev != last_plugin_buf_rev {
+                    last_plugin_buf_id = cur_bid
+                    last_plugin_buf_rev = cur_rev
+                    if plugin_mgr.has_event_subscribers("BufChanged") {
+                        plugin_change_due = now_tick + 150_000_000
+                    }
+                }
+                if ed.cursor != last_plugin_cursor {
+                    last_plugin_cursor = ed.cursor
+                    if plugin_mgr.has_event_subscribers("CursorMoved") {
+                        plugin_cursor_due = now_tick + 100_000_000
+                    }
+                }
+                if plugin_change_due > 0 && now_tick >= plugin_change_due {
+                    plugin_change_due = 0
+                    plugin_mgr.broadcast_event("BufChanged", build_plugin_context(ed, cwd, false))
+                }
+                if plugin_cursor_due > 0 && now_tick >= plugin_cursor_due {
+                    plugin_cursor_due = 0
+                    plugin_mgr.broadcast_event("CursorMoved", build_plugin_context(ed, cwd, false))
+                }
+            }
             if grep_debounce_due > 0 && now_tick >= grep_debounce_due {
                 grep_debounce_due = 0
                 picker = match move picker {
@@ -308,7 +342,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                             } else if lsp_ui.completion is .Some(_) {
                                 lsp_ui.completion = handle_completion_key(mut ed, move lsp_ui.completion, ke)
                             } else {
-                                let mapped = lookup_custom_keymap(cfg_rt.settings, ed.mode, ke)
+                                let mapped: Option<Vec<bvim.core.KeyEvent>> = match lookup_custom_keymap(cfg_rt.settings, ed.mode, ke) {
+                                    .Some(keys) => .Some(move keys),
+                                    .None => lookup_plugin_keymap(plugin_mgr.keymaps(), ed.mode, ke),
+                                }
                                 let seq: Vec<bvim.core.KeyEvent> = match move mapped {
                                     .Some(keys) => move keys,
                                     .None => [ke],
@@ -474,7 +511,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                                 }
                                             }
                                             lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
-                                            plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed))
+                                            plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed, cwd, false))
                                             if should_quit {
                                                 running = false
                                                 break
@@ -483,7 +520,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                         .WriteNoFormat { path } => {
                                             let _ = execute_io_request(mut ed, .WriteNoFormat { path: path.clone() })
                                             lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
-                                            plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed))
+                                            plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed, cwd, false))
                                         },
                                         .FormatBuffer => {
                                             let _ = format_active_buffer(mut ed, cfg_rt.settings.format, cwd, false)
@@ -499,25 +536,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                         },
                                         .Open { path } => {
                                             open_file_into(mut ed, path)
-                                            plugin_mgr.broadcast_event("BufOpen", build_plugin_context(ed))
+                                            plugin_mgr.broadcast_event("BufOpen", build_plugin_context(ed, cwd, false))
                                         },
                                         .ListPlugins => {
-                                            let pre_acts = plugin_mgr.poll_all(0)
-                                            if !pre_acts.is_empty() {
-                                                apply_plugin_actions(mut ed, mut lsp_ui, move pre_acts)
-                                            }
+                                            let _ = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
                                             lsp_ui.hover = .Some(HoverPopup { title: "Plugins", text: plugin_mgr.summary_text() })
                                         },
-                                        .PluginCommand { name, args } => {
-                                            let pre_acts = plugin_mgr.poll_all(0)
-                                            if !pre_acts.is_empty() {
-                                                apply_plugin_actions(mut ed, mut lsp_ui, move pre_acts)
-                                            }
-                                            if plugin_mgr.dispatch_command(name, args, build_plugin_context(ed)) {
-                                                let quick = plugin_mgr.poll_all(50_000_000)
-                                                if !quick.is_empty() {
-                                                    apply_plugin_actions(mut ed, mut lsp_ui, move quick)
-                                                }
+                                        .PluginCommand { name, args, has_range } => {
+                                            let _ = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
+                                            if plugin_mgr.dispatch_command(name, args, build_plugin_context(ed, cwd, has_range)) {
+                                                let _ = drain_plugin_actions(mut plugin_mgr, 50_000_000, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
                                             } else {
                                                 ed.set_message("Not an editor command: $name", true)
                                             }
@@ -530,12 +558,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                         },
                                     }
                                     if ed.take_clipboard_write() is .Some(clip_text) {
-                                        let osc = osc52_sequence(clip_text, in_tmux)
-                                        if !osc.is_empty() {
-                                            let osc_b = std.bytes.of_str(osc)
-                                            let _ = host.write(osc_b.view_of())
-                                        }
-                                        let _ = write_native_clipboard(clip_provider, clip_text)
+                                        write_system_clipboard(mut host, clip_provider, in_tmux, clip_text)
                                     }
                                     if !running {
                                         break
@@ -1163,7 +1186,7 @@ priv fn write_all_dirty_buffers(
                     saved += 1
                     lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
                     ed.switch_buffer_idx(i)
-                    plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed))
+                    plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed, cwd, false))
                 }
             }
         }
@@ -1430,12 +1453,12 @@ priv fn open_picker_selection(mut ed: bvim.core.Editor, st: bvim.picker.State, s
         }
         if item.buf_idx is .Some(bidx) {
             ed.switch_buffer_idx(bidx)
-            if st.kind == .DocumentSymbols || st.kind == .Diagnostics {
+            if st.kind == .DocumentSymbols || st.kind == .Diagnostics || st.kind == .Custom {
                 ed.goto_position(item.line, item.col)
             }
         } else {
             open_file_into(mut ed, item.path)
-            if item.col > 0 || st.kind == .WorkspaceSymbols || st.kind == .Diagnostics {
+            if item.col > 0 || st.kind == .WorkspaceSymbols || st.kind == .Diagnostics || st.kind == .Custom {
                 ed.goto_position(item.line, item.col)
             } else if item.line > 0 || st.kind == .References || st.kind == .Grep {
                 ed.goto_line(item.line)
@@ -1615,6 +1638,20 @@ priv fn resolve_plugin_program(cmd: str, cwd: str) -> str needs { std.sys.Env } 
     cmd.clone()
 }
 
+priv fn write_system_clipboard(
+    mut host: terminal.Host,
+    clip_provider: NativeClipboard,
+    in_tmux: bool,
+    text: str,
+) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Process } {
+    let osc = osc52_sequence(text, in_tmux)
+    if !osc.is_empty() {
+        let osc_b = std.bytes.of_str(osc)
+        let _ = host.write(osc_b.view_of())
+    }
+    let _ = write_native_clipboard(clip_provider, text)
+}
+
 priv fn start_configured_plugins(
     mut mgr: bvim.plugin.Manager,
     settings: bvim.config.Settings,
@@ -1626,7 +1663,7 @@ priv fn start_configured_plugins(
             continue
         }
         let prog = resolve_plugin_program(pcfg.command, cwd)
-        match mgr.spawn_plugin(pcfg.name, prog, pcfg.args, cwd) {
+        match mgr.spawn_plugin(pcfg.name, prog, pcfg.args, cwd, pcfg.config) {
             .Ok(_) => {},
             .Err(msg) => {
                 ed.set_message(msg, true)
@@ -1635,11 +1672,48 @@ priv fn start_configured_plugins(
     }
 }
 
-priv fn build_plugin_context(ed: bvim.core.Editor) -> bvim.plugin.Context {
+pub fn build_plugin_context(ed: bvim.core.Editor, cwd: str, include_last_visual: bool) -> bvim.plugin.Context {
     let pos = ed.cursor_position()
     let path: Option<str> = match ed.buffers[ed.active_buf].path {
         .Some(p) => .Some(p.clone()),
         .None => .None,
+    }
+    let filetype = bvim.highlight.language_for_path(ed.buffers[ed.active_buf].path)
+    let mode_str: str = match ed.mode {
+        .Normal => "normal",
+        .Insert => "insert",
+        .Visual => "visual",
+        .VisualLine => "visual_line",
+        .VisualBlock => "visual_block",
+        .Command => "command",
+        _ => "normal",
+    }
+    let selection: Option<bvim.plugin.Selection> = if ed.visual_range() is .Some(vr) {
+        .Some(bvim.plugin.Selection {
+            start_byte: vr.start,
+            end_byte: vr.end,
+            text: ed.buffers[ed.active_buf].buf.rope.slice_to_str(vr.start, vr.end),
+        })
+    } else if include_last_visual {
+        match ed.last_visual_bytes {
+            .Some((s, e)) => {
+                let blen = ed.buffers[ed.active_buf].buf.rope.byte_len()
+                let lo = if s <= blen { s } else { blen }
+                let hi = if e <= blen { e } else { blen }
+                if hi > lo {
+                    .Some(bvim.plugin.Selection {
+                        start_byte: lo,
+                        end_byte: hi,
+                        text: ed.buffers[ed.active_buf].buf.rope.slice_to_str(lo, hi),
+                    })
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+    } else {
+        .None
     }
     bvim.plugin.Context {
         buf_id: ed.active_buf_id().id,
@@ -1647,17 +1721,44 @@ priv fn build_plugin_context(ed: bvim.core.Editor) -> bvim.plugin.Context {
         line: pos.line,
         col: pos.utf16_col,
         text: ed.text(),
+        cwd: cwd.clone(),
+        filetype,
+        mode: mode_str,
+        selection,
     }
 }
 
-priv fn apply_plugin_actions(
+priv fn drain_plugin_actions(
+    mut mgr: bvim.plugin.Manager,
+    timeout_ns: u64,
     mut ed: bvim.core.Editor,
     mut lsp_ui: LspUiState,
-    move actions: Vec<bvim.plugin.Action>,
-) needs { std.sys.Fs } {
+    mut picker: Option<bvim.picker.State>,
+    mut host: terminal.Host,
+    clip_provider: NativeClipboard,
+    in_tmux: bool,
+) -> bool needs { std.sys.Fs, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let acts = mgr.poll_all(timeout_ns)
+    if acts.is_empty() {
+        return false
+    }
+    if apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move acts) is .Some(clip_text) {
+        write_system_clipboard(mut host, clip_provider, in_tmux, clip_text)
+    }
+    true
+}
+
+pub fn apply_plugin_actions(
+    mut ed: bvim.core.Editor,
+    mut lsp_ui: LspUiState,
+    mut picker: Option<bvim.picker.State>,
+    move actions: Vec<bvim.plugin.TaggedAction>,
+) -> Option<str> needs { std.sys.Fs } {
+    let clip_out: Option<str> = .None
     actions.reverse()
-    while (try actions.pop()).ok() is .Some(act) {
-        match move act {
+    while (try actions.pop()).ok() is .Some(tagged) {
+        let pname = tagged.plugin
+        match move tagged.action {
             .Notify { message, is_error } => {
                 ed.set_message(message, is_error)
             },
@@ -1679,8 +1780,76 @@ priv fn apply_plugin_actions(
             .OpenFile { path } => {
                 open_file_into(mut ed, path)
             },
+            .OpenSplit { path, vertical } => {
+                ed.split_active_window(if vertical { .Vertical } else { .Horizontal })
+                open_file_into(mut ed, path)
+            },
+            .OpenPicker { title, items } => {
+                let pitems: Vec<bvim.picker.Item> = []
+                for it in items {
+                    let bidx: Option<u64> = if it.path.is_empty() { .Some(ed.active_buf) } else { .None }
+                    let resolved_path: str = if it.path.is_empty() {
+                        match ed.buffers[ed.active_buf].path {
+                            .Some(p) => p.clone(),
+                            .None => ed.buffers[ed.active_buf].display_name(),
+                        }
+                    } else {
+                        it.path.clone()
+                    }
+                    pitems.push(bvim.picker.Item {
+                        label: it.label.clone(),
+                        path: resolved_path,
+                        line: it.line,
+                        col: it.col,
+                        buf_idx: bidx,
+                    })
+                }
+                if pitems.is_empty() {
+                    ed.set_message("$title: no items", false)
+                } else {
+                    let st = bvim.picker.State.open_custom(title, move pitems)
+                    sync_picker_preview(ed, mut st)
+                    picker = .Some(move st)
+                }
+            },
+            .SetExtmarks { ns, marks } => {
+                let ns_id = lsp_ui.resolve_plugin_ns(pname, ns)
+                ed.buffers[ed.active_buf].buf.marks.clear_namespace(ns_id)
+                let blen = ed.buffers[ed.active_buf].buf.rope.byte_len()
+                for m in marks {
+                    let lo = if m.start_byte <= blen { m.start_byte } else { blen }
+                    let hi = if m.end_byte <= blen { m.end_byte } else { blen }
+                    let mk: bvim.text.MarkKind = if m.kind == "search" {
+                        .SearchMatch
+                    } else if m.kind == "error" {
+                        .DiagnosticError
+                    } else if m.kind == "warn" {
+                        .DiagnosticWarn
+                    } else if m.kind == "selection" {
+                        .Selection
+                    } else {
+                        .User
+                    }
+                    let _ = ed.buffers[ed.active_buf].buf.marks.add(ns_id, lo, hi, mk, true)
+                }
+            },
+            .ClearExtmarks { ns } => {
+                let ns_id = lsp_ui.resolve_plugin_ns(pname, ns)
+                ed.buffers[ed.active_buf].buf.marks.clear_namespace(ns_id)
+            },
+            .SetStatusBadge { text } => {
+                lsp_ui.set_plugin_badge(pname, text)
+            },
+            .SetClipboard { text } => {
+                clip_out = .Some(text)
+            },
+            .ExecCommand { command } => {
+                let req = ed.exec_ex_command(command)
+                let _ = execute_io_request(mut ed, req)
+            },
         }
     }
+    clip_out
 }
 
 priv fn format_active_buffer(

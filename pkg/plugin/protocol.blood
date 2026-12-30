@@ -7,6 +7,15 @@ pub struct CommandSpec {
     pub description: str,
 }
 
+/// Declarative keybinding exported by a plugin (`mode`: `"normal"`, `"insert"`, or `"visual"`).
+@derive(std.Eq, std.Show)
+pub struct KeymapSpec {
+    pub mode: str,
+    pub lhs: str,
+    pub rhs: str,
+    pub description: str = "",
+}
+
 /// Plugin metadata returned from `plugin/init`.
 @derive(std.Eq, std.Show)
 pub struct Manifest {
@@ -14,6 +23,23 @@ pub struct Manifest {
     pub version: str,
     pub commands: Vec<CommandSpec>,
     pub events: Vec<str>,
+    pub keymaps: Vec<KeymapSpec> = [],
+}
+
+/// Handshake payload sent by the host in `plugin/init`.
+@derive(std.Eq, std.Show)
+pub struct InitParams {
+    pub version: u64 = 2,
+    pub cwd: str = "",
+    pub config: Map<str, str> = Map.new<str, str>(),
+}
+
+/// Active visual selection byte range and text slice passed inside `Context`.
+@derive(std.Eq, std.Show)
+pub struct Selection {
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub text: str,
 }
 
 /// Snapshot of the active buffer passed to plugin command and event handlers.
@@ -24,6 +50,28 @@ pub struct Context {
     pub line: u64,
     pub col: u64,
     pub text: str,
+    pub cwd: str = "",
+    pub filetype: str = "",
+    pub mode: str = "normal",
+    pub selection: Option<Selection> = .None,
+}
+
+/// Candidate entry for `Action.OpenPicker`.
+@derive(std.Eq, std.Show)
+pub struct PickerItem {
+    pub label: str,
+    pub path: str,
+    pub line: u64 = 0,
+    pub col: u64 = 0,
+}
+
+/// Highlight/diagnostic mark entry for `Action.SetExtmarks`.
+/// `kind`: `"search"`, `"error"`, `"warn"`, `"selection"`, or `"user"`.
+@derive(std.Eq, std.Show)
+pub struct ExtmarkSpec {
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub kind: str,
 }
 
 /// Declarative, atomic editor action returned by a plugin.
@@ -36,6 +84,81 @@ pub enum Action {
     ReplaceRange { start_byte: u64, end_byte: u64, text: str },
     Goto { line: u64, col: u64 },
     OpenFile { path: str },
+    OpenSplit { path: str, vertical: bool },
+    OpenPicker { title: str, items: Vec<PickerItem> },
+    SetExtmarks { ns: str, marks: Vec<ExtmarkSpec> },
+    ClearExtmarks { ns: str },
+    SetStatusBadge { text: str },
+    SetClipboard { text: str },
+    ExecCommand { command: str },
+}
+
+/// Return all lines in `ctx.text` (splitting on `\n`).
+pub fn Context.lines(ctx: Context) -> Vec<str> {
+    if ctx.text.is_empty() {
+        return []
+    }
+    ctx.text.split("\n")
+}
+
+/// Return the text of the cursor's current 0-based line (without trailing `\n`).
+pub fn Context.current_line(ctx: Context) -> str {
+    let cur_ln: u64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    let n = ctx.text.len()
+    while i <= n {
+        if i == n || ctx.text.byte(i) == 10 {
+            if cur_ln == ctx.line {
+                let v: view str = ctx.text[start..i]
+                return v.to_owned()
+            }
+            cur_ln += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+/// Return the identifier/word under `(ctx.line, ctx.col)` on the current line, if any.
+pub fn Context.word_under_cursor(ctx: Context) -> str {
+    let ln = ctx.current_line()
+    if ln.is_empty() {
+        return ""
+    }
+    let idx: u64 = 0
+    let c: u64 = 0
+    while idx < ln.len() && c < ctx.col {
+        let d = std.text.decode_char(ln, idx)
+        idx += d.len
+        c += 1
+    }
+    if idx >= ln.len() || !is_ident_byte(ln.byte(idx)) {
+        return ""
+    }
+    let lo = idx
+    while lo > 0 && is_ident_byte(ln.byte(lo - 1)) {
+        lo -= 1
+    }
+    let hi = idx
+    while hi < ln.len() && is_ident_byte(ln.byte(hi)) {
+        hi += 1
+    }
+    let v: view str = ln[lo..hi]
+    v.to_owned()
+}
+
+/// Return the selected text when invoked with an active selection, or `None`.
+pub fn Context.selected_text(ctx: Context) -> Option<str> {
+    match ctx.selection {
+        .Some(sel) => .Some(sel.text.clone()),
+        .None => .None,
+    }
 }
 
 priv fn push_jstr(mut out: std.bytes.Bytes, s: str) {
@@ -66,6 +189,21 @@ pub fn encode_manifest_json(m: Manifest) -> str {
         if j > 0 { out.push_byte(44) }
         push_jstr(mut out, m.events[j])
         j += 1
+    }
+    out.push_str("],\"keymaps\":[")
+    let k: u64 = 0
+    while k < m.keymaps.len() {
+        if k > 0 { out.push_byte(44) }
+        out.push_str("{\"mode\":")
+        push_jstr(mut out, m.keymaps[k].mode)
+        out.push_str(",\"lhs\":")
+        push_jstr(mut out, m.keymaps[k].lhs)
+        out.push_str(",\"rhs\":")
+        push_jstr(mut out, m.keymaps[k].rhs)
+        out.push_str(",\"description\":")
+        push_jstr(mut out, m.keymaps[k].description)
+        out.push_byte(125)
+        k += 1
     }
     out.push_str("]}")
     out.to_str() ?? "{}"
@@ -103,7 +241,42 @@ pub fn parse_manifest_json(raw: str) -> Option<Manifest> {
             }
         }
     }
-    .Some(Manifest { name, version, commands: move commands, events: move events })
+    let keymaps: Vec<KeymapSpec> = []
+    if (try root.opt_field("keymaps")).ok() is .Some(.Some(arr)) {
+        let cur = arr
+        loop {
+            let elem: Option<Option<std.json.Cursor>> = try cur.next_elem()
+            let .Some(.Some(ec)) = elem else { break }
+            let mode: str = (try ec.str_or("mode", "normal")).ok() ?? "normal"
+            let lhs: str = (try ec.str_or("lhs", "")).ok() ?? ""
+            let rhs: str = (try ec.str_or("rhs", "")).ok() ?? ""
+            let description: str = (try ec.str_or("description", "")).ok() ?? ""
+            if !lhs.is_empty() && !rhs.is_empty() {
+                keymaps.push(KeymapSpec { mode, lhs, rhs, description })
+            }
+        }
+    }
+    .Some(Manifest { name, version, commands: move commands, events: move events, keymaps: move keymaps })
+}
+
+pub fn parse_init_params(raw: str) -> InitParams {
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let version: u64 = (try root.u64_or("version", 1)).ok() ?? 1
+    let cwd: str = (try root.str_or("cwd", "")).ok() ?? ""
+    let config = Map.new<str, str>()
+    if (try root.opt_field("config")).ok() is .Some(.Some(obj)) {
+        let oc = obj
+        loop {
+            let f_opt: Option<Option<std.json.Field>> = try oc.next_field()
+            let .Some(.Some(fld)) = f_opt else { break }
+            let key = std.text.from_utf8_lossy(fld.key_raw)
+            if (try fld.value.as_str()).ok() is .Some(v) {
+                config.insert(key, v)
+            }
+        }
+    }
+    InitParams { version, cwd, config: move config }
 }
 
 pub fn encode_context_into(mut out: std.bytes.Bytes, ctx: Context) {
@@ -120,6 +293,25 @@ pub fn encode_context_into(mut out: std.bytes.Bytes, ctx: Context) {
     out.push_u64(ctx.col)
     out.push_str(",\"text\":")
     push_jstr(mut out, ctx.text)
+    out.push_str(",\"cwd\":")
+    push_jstr(mut out, ctx.cwd)
+    out.push_str(",\"filetype\":")
+    push_jstr(mut out, ctx.filetype)
+    out.push_str(",\"mode\":")
+    push_jstr(mut out, ctx.mode)
+    out.push_str(",\"selection\":")
+    match ctx.selection {
+        .Some(sel) => {
+            out.push_str("{\"start_byte\":")
+            out.push_u64(sel.start_byte)
+            out.push_str(",\"end_byte\":")
+            out.push_u64(sel.end_byte)
+            out.push_str(",\"text\":")
+            push_jstr(mut out, sel.text)
+            out.push_byte(125)
+        },
+        .None => out.push_str("null"),
+    }
     out.push_byte(125)
 }
 
@@ -132,7 +324,23 @@ pub fn parse_context_cursor(c: std.json.Cursor) -> Context {
     let line: u64 = (try c.u64_or("line", 0)).ok() ?? 0
     let col: u64 = (try c.u64_or("col", 0)).ok() ?? 0
     let text: str = (try c.str_or("text", "")).ok() ?? ""
-    Context { buf_id, path, line, col, text }
+    let cwd: str = (try c.str_or("cwd", "")).ok() ?? ""
+    let filetype: str = (try c.str_or("filetype", "")).ok() ?? ""
+    let mode: str = (try c.str_or("mode", "normal")).ok() ?? "normal"
+    let selection: Option<Selection> = match (try c.opt_field("selection")).ok() {
+        .Some(.Some(sc)) => {
+            if (try sc.kind()).ok() == .Some(.Object) {
+                let sb: u64 = (try sc.u64_or("start_byte", 0)).ok() ?? 0
+                let eb: u64 = (try sc.u64_or("end_byte", 0)).ok() ?? 0
+                let st: str = (try sc.str_or("text", "")).ok() ?? ""
+                .Some(Selection { start_byte: sb, end_byte: eb, text: st })
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+    Context { buf_id, path, line, col, text, cwd, filetype, mode, selection }
 }
 
 pub fn encode_actions_json(actions: Vec<Action>) -> str {
@@ -186,6 +394,70 @@ pub fn encode_actions_json(actions: Vec<Action>) -> str {
                 push_jstr(mut out, path)
                 out.push_byte(125)
             },
+            .OpenSplit { path, vertical } => {
+                out.push_str("{\"kind\":\"open_split\",\"path\":")
+                push_jstr(mut out, path)
+                out.push_str(",\"vertical\":")
+                out.push_str(if vertical { "true}" } else { "false}" })
+            },
+            .OpenPicker { title, items } => {
+                out.push_str("{\"kind\":\"open_picker\",\"title\":")
+                push_jstr(mut out, title)
+                out.push_str(",\"items\":[")
+                let k: u64 = 0
+                while k < items.len() {
+                    if k > 0 { out.push_byte(44) }
+                    out.push_str("{\"label\":")
+                    push_jstr(mut out, items[k].label)
+                    out.push_str(",\"path\":")
+                    push_jstr(mut out, items[k].path)
+                    out.push_str(",\"line\":")
+                    out.push_u64(items[k].line)
+                    out.push_str(",\"col\":")
+                    out.push_u64(items[k].col)
+                    out.push_byte(125)
+                    k += 1
+                }
+                out.push_str("]}")
+            },
+            .SetExtmarks { ns, marks } => {
+                out.push_str("{\"kind\":\"set_extmarks\",\"ns\":")
+                push_jstr(mut out, ns)
+                out.push_str(",\"marks\":[")
+                let k: u64 = 0
+                while k < marks.len() {
+                    if k > 0 { out.push_byte(44) }
+                    out.push_str("{\"start_byte\":")
+                    out.push_u64(marks[k].start_byte)
+                    out.push_str(",\"end_byte\":")
+                    out.push_u64(marks[k].end_byte)
+                    out.push_str(",\"kind\":")
+                    push_jstr(mut out, marks[k].kind)
+                    out.push_byte(125)
+                    k += 1
+                }
+                out.push_str("]}")
+            },
+            .ClearExtmarks { ns } => {
+                out.push_str("{\"kind\":\"clear_extmarks\",\"ns\":")
+                push_jstr(mut out, ns)
+                out.push_byte(125)
+            },
+            .SetStatusBadge { text } => {
+                out.push_str("{\"kind\":\"set_status_badge\",\"text\":")
+                push_jstr(mut out, text)
+                out.push_byte(125)
+            },
+            .SetClipboard { text } => {
+                out.push_str("{\"kind\":\"set_clipboard\",\"text\":")
+                push_jstr(mut out, text)
+                out.push_byte(125)
+            },
+            .ExecCommand { command } => {
+                out.push_str("{\"kind\":\"exec_command\",\"command\":")
+                push_jstr(mut out, command)
+                out.push_byte(125)
+            },
         }
         i += 1
     }
@@ -234,23 +506,87 @@ pub fn parse_actions_json(raw: str) -> Vec<Action> {
             if !path.is_empty() {
                 out.push(.OpenFile { path })
             }
+        } else if kind == "open_split" {
+            let path: str = (try ac.str_or("path", "")).ok() ?? ""
+            let vertical: bool = (try ac.bool_or("vertical", true)).ok() ?? true
+            if !path.is_empty() {
+                out.push(.OpenSplit { path, vertical })
+            }
+        } else if kind == "open_picker" {
+            let title: str = (try ac.str_or("title", "Plugin")).ok() ?? "Plugin"
+            let items: Vec<PickerItem> = []
+            if (try ac.opt_field("items")).ok() is .Some(.Some(iarr)) {
+                let ic = iarr
+                loop {
+                    let ie: Option<Option<std.json.Cursor>> = try ic.next_elem()
+                    let .Some(.Some(ic_item)) = ie else { break }
+                    let label: str = (try ic_item.str_or("label", "")).ok() ?? ""
+                    let path: str = (try ic_item.str_or("path", "")).ok() ?? ""
+                    let line: u64 = (try ic_item.u64_or("line", 0)).ok() ?? 0
+                    let col: u64 = (try ic_item.u64_or("col", 0)).ok() ?? 0
+                    if !label.is_empty() {
+                        items.push(PickerItem { label, path, line, col })
+                    }
+                }
+            }
+            out.push(.OpenPicker { title, items: move items })
+        } else if kind == "set_extmarks" {
+            let ns: str = (try ac.str_or("ns", "default")).ok() ?? "default"
+            let marks: Vec<ExtmarkSpec> = []
+            if (try ac.opt_field("marks")).ok() is .Some(.Some(marr)) {
+                let mc = marr
+                loop {
+                    let me: Option<Option<std.json.Cursor>> = try mc.next_elem()
+                    let .Some(.Some(mc_item)) = me else { break }
+                    let sb: u64 = (try mc_item.u64_or("start_byte", 0)).ok() ?? 0
+                    let eb: u64 = (try mc_item.u64_or("end_byte", 0)).ok() ?? 0
+                    let mk: str = (try mc_item.str_or("kind", "user")).ok() ?? "user"
+                    marks.push(ExtmarkSpec { start_byte: sb, end_byte: eb, kind: mk })
+                }
+            }
+            out.push(.SetExtmarks { ns, marks: move marks })
+        } else if kind == "clear_extmarks" {
+            let ns: str = (try ac.str_or("ns", "default")).ok() ?? "default"
+            out.push(.ClearExtmarks { ns })
+        } else if kind == "set_status_badge" {
+            let text: str = (try ac.str_or("text", "")).ok() ?? ""
+            out.push(.SetStatusBadge { text })
+        } else if kind == "set_clipboard" {
+            let text: str = (try ac.str_or("text", "")).ok() ?? ""
+            out.push(.SetClipboard { text })
+        } else if kind == "exec_command" {
+            let command: str = (try ac.str_or("command", "")).ok() ?? ""
+            if !command.is_empty() {
+                out.push(.ExecCommand { command })
+            }
         }
     }
     out
 }
 
-pub fn build_init_request(id: i64, cwd: str) -> str {
-    let p = std.bytes.Bytes.with_capacity(128)
-    p.push_str("{\"version\":1,\"cwd\":")
+pub fn build_init_request(id: i64, cwd: str, config: Map<str, str>) -> str {
+    let p = std.bytes.Bytes.with_capacity(192)
+    p.push_str("{\"version\":2,\"cwd\":")
     push_jstr(mut p, cwd)
-    p.push_byte(125)
-    let out = std.bytes.Bytes.with_capacity(256)
+    p.push_str(",\"config\":{")
+    let first: bool = true
+    for k in config.keys_view() {
+        if config.get_view(k) is .Some(v) {
+            if !first { p.push_byte(44) }
+            first = false
+            push_jstr(mut p, k)
+            p.push_byte(58)
+            push_jstr(mut p, v)
+        }
+    }
+    p.push_str("}}")
+    let out = std.bytes.Bytes.with_capacity(p.len() + 96)
     let res = try jsonrpc.encode_request_raw_into(jsonrpc.Id.Int { value: id }, "plugin/init", .Some(p.to_str() ?? "{}"), mut out)
     if res.is_ok() { out.to_str() ?? "" } else { "" }
 }
 
 pub fn build_command_request(id: i64, name: str, args: str, ctx: Context) -> str {
-    let p = std.bytes.Bytes.with_capacity(ctx.text.len() + 128)
+    let p = std.bytes.Bytes.with_capacity(ctx.text.len() + 192)
     p.push_str("{\"name\":")
     push_jstr(mut p, name)
     p.push_str(",\"args\":")
@@ -264,7 +600,7 @@ pub fn build_command_request(id: i64, name: str, args: str, ctx: Context) -> str
 }
 
 pub fn build_event_notification(kind: str, ctx: Context) -> str {
-    let p = std.bytes.Bytes.with_capacity(ctx.text.len() + 128)
+    let p = std.bytes.Bytes.with_capacity(ctx.text.len() + 192)
     p.push_str("{\"kind\":")
     push_jstr(mut p, kind)
     p.push_str(",\"context\":")

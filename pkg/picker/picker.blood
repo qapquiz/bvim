@@ -9,6 +9,7 @@ pub enum Kind {
     DocumentSymbols,
     WorkspaceSymbols,
     Diagnostics,
+    Custom,
 }
 
 pub fn Kind.title(k: Kind) -> str {
@@ -20,6 +21,7 @@ pub fn Kind.title(k: Kind) -> str {
         .DocumentSymbols => "Document Symbols",
         .WorkspaceSymbols => "Workspace Symbols",
         .Diagnostics => "Diagnostics",
+        .Custom => "Picker",
     }
 }
 
@@ -116,6 +118,7 @@ pub struct State {
     pub show_preview: bool,
     pub loading: bool,
     pub search_gen: u64,
+    pub custom_title: str = "",
     priv preview_key: str,
     priv labels: Vec<str>,
     priv matcher: fuzzy.Matcher,
@@ -405,6 +408,16 @@ pub fn State.open_list(kind: Kind, move items: Vec<Item>) -> State {
     State.new(kind, ".", move items, false, 0)
 }
 
+pub fn State.open_custom(title: str, move items: Vec<Item>) -> State {
+    let st = State.new(.Custom, ".", move items, false, 0)
+    st.custom_title = title.clone()
+    st
+}
+
+pub fn State.display_title(st: State) -> str {
+    if !st.custom_title.is_empty() { st.custom_title.clone() } else { st.kind.title() }
+}
+
 pub fn State.open_references(move items: Vec<Item>) -> State {
     State.open_list(.References, move items)
 }
@@ -438,7 +451,7 @@ pub fn State.rerank(mut st: State) {
     if st.kind == .Grep {
         return
     }
-    let lim: u64 = if st.kind == .References || st.kind == .DocumentSymbols || st.kind == .WorkspaceSymbols || st.kind == .Diagnostics { 200 } else { DEFAULT_RESULTS_LIMIT }
+    let lim: u64 = if st.kind == .References || st.kind == .DocumentSymbols || st.kind == .WorkspaceSymbols || st.kind == .Diagnostics || st.kind == .Custom { 200 } else { DEFAULT_RESULTS_LIMIT }
     st.filtered = rank_with_cached(mut st.matcher, st.query, st.items, st.labels, lim)
     clamp_selection(mut st)
     st.preview_scroll = 0
@@ -612,6 +625,7 @@ pub fn State.load_preview_from_fs(mut st: State) needs { std.sys.Fs } {
         || st.kind == .DocumentSymbols
         || st.kind == .WorkspaceSymbols
         || st.kind == .Diagnostics
+        || st.kind == .Custom
         || item.line > 0 {
         .Some(item.line)
     } else {

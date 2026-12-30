@@ -168,6 +168,7 @@ If a formatter is missing, times out, or exits non-zero (e.g. due to a syntax er
    command = "./plugins/wordcount/wordcount" # supports ~/, relative paths, absolute paths, or $PATH lookup
    args = []                                 # optional CLI arguments passed to the plugin
    enabled = true                            # optional (defaults to true)
+   config = { status_badge = true }          # optional per-plugin key/value config passed in plugin/init
    ```
 
 3. **Bind plugin commands to keys (optional):**
@@ -179,9 +180,11 @@ If a formatter is missing, times out, or exits non-zero (e.g. due to a syntax er
    ```
 
 4. **Use inside `bvim`:**
-   - `:Plugins` — open a floating popup showing every configured plugin, its status (`ready` / `starting` / `crashed`), and the `:Commands` it exports.
-   - `:WordCount` — display line, word, character, and byte counts for the active buffer in a floating popup (press `<Esc>` to dismiss).
-   - `:SortLines` — sort all lines in the active buffer lexicographically as a single undoable edit (press `u` to undo).
+   - `:Plugins` — open a floating popup showing every configured plugin, its status (`ready` / `starting` / `crashed`), its `:Commands`, and any default keymaps it exports.
+   - `:WordCount` (or `:'<,'>WordCount` on a selection) — display line, word, character, and byte counts in a floating popup (press `<Esc>` to dismiss).
+   - `:SortLines` (or `:'<,'>SortLines` on a selection) — sort the buffer or selected lines lexicographically as a single undoable edit (`u` to undo).
+   - `:FindTodos` — open a fuzzy picker with live syntax-highlighted preview for every `TODO`/`FIXME` in the active buffer.
+   - With `config = { status_badge = true }`, `wordcount` also maintains a live `[NW]` word-count badge in the statusline on `BufOpen`/`BufChanged`/`BufSave`.
    - Any plugin command can take arguments (`:MyCommand foo bar`), which are passed to the plugin as `args`.
 
 ### Developing a Plugin in Blood
@@ -272,22 +275,29 @@ name = "hello"
 command = "./plugins/hello/hello"
 ```
 
-#### Plugin SDK Reference (`bvim.plugin`)
+#### Plugin SDK Reference (`bvim.plugin` v2)
 
-- **`Context` fields** passed to command and event handlers:
-  - `buf_id: u64` — active buffer ID
-  - `path: Option<str>` — active buffer file path (`None` for unnamed buffers)
-  - `line: u64`, `col: u64` — 0-based cursor line and UTF-16 column
-  - `text: str` — full active buffer text
-- **Supported `Action` variants** returned from handlers (applied atomically; buffer edits are undoable with `u`):
+- **Runners:**
+  - `bvim.plugin.run_stdio(manifest, on_command, on_event)` — stateless plugins.
+  - `bvim.plugin.run_stdio_stateful<S>(manifest, mut state, on_init, on_command, on_event)` — stateful plugins receiving `InitParams { version, cwd, config }` (from `[[plugins]].config`) and able to emit startup actions.
+- **`Manifest` fields:** `name`, `version`, `commands: Vec<CommandSpec>`, `events: Vec<str>`, and optional `keymaps: Vec<KeymapSpec>` (`mode`: `"normal"|"insert"|"visual"`, `lhs`, `rhs`, `description`; user `[keys.*]` entries in `config.toml` always take precedence).
+- **`Context` fields** passed to command and event handlers (with helpers `ctx.lines()`, `ctx.current_line()`, `ctx.word_under_cursor()`, `ctx.selected_text()`):
+  - `buf_id: u64`, `path: Option<str>`, `line: u64`, `col: u64`, `text: str`
+  - `cwd: str`, `filetype: str`, `mode: str`, `selection: Option<Selection>` (`{ start_byte, end_byte, text }`, populated automatically for visual selections and `:'<,'>Command`)
+- **Supported `Action` variants** (applied atomically; buffer edits are undoable with `u`):
   - `.Notify { message, is_error }` — show a status bar message
   - `.ShowPopup { title, text }` — show a titled floating popup anchored near the cursor
   - `.InsertText { text }` — insert text at the current cursor offset
   - `.ReplaceBuffer { text }` — replace the entire active buffer
   - `.ReplaceRange { start_byte, end_byte, text }` — replace a byte range in the active buffer
   - `.Goto { line, col }` — move cursor to a 0-based `(line, utf16_col)` position
-  - `.OpenFile { path }` — open or switch to a file
-- **Lifecycle events:** `"BufOpen"`, `"BufSave"`.
+  - `.OpenFile { path }` / `.OpenSplit { path, vertical }` — open a file in the current pane or a vertical/horizontal split
+  - `.OpenPicker { title, items }` — open `bvim.picker` with custom `PickerItem { label, path, line, col }` candidates and live preview
+  - `.SetExtmarks { ns, marks }` / `.ClearExtmarks { ns }` — highlight byte ranges (`"search"|"error"|"warn"|"selection"|"user"`) in a plugin-isolated namespace
+  - `.SetStatusBadge { text }` — show or clear (`""`) a per-plugin badge in the statusline
+  - `.SetClipboard { text }` — write text to the OS / OSC 52 clipboard
+  - `.ExecCommand { command }` — invoke a built-in `:Ex` command
+- **Lifecycle events:** `"BufOpen"`, `"BufSave"`, `"BufChanged"` (debounced), `"BufClose"`, `"CursorMoved"` (debounced).
 
 See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete working example, [docs/plugin-plan.md](docs/plugin-plan.md) for the wire-level JSON-RPC 2.0 specification (any executable speaking this protocol over stdio can also act as a `bvim` plugin), and the bundled AI agent skill at [.agents/skills/bvim-plugin/SKILL.md](.agents/skills/bvim-plugin/SKILL.md) for guided plugin scaffolding and verification.
 

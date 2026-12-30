@@ -118,7 +118,7 @@ pub enum IoRequest {
     SetTabline { mode: u8 },
     OpenTerminal { cmd: Option<str> },
     OpenExplorer { from_file: bool },
-    PluginCommand { name: str, args: str },
+    PluginCommand { name: str, args: str, has_range: bool = false },
     ListPlugins,
     FormatBuffer,
     ToggleFormatOnSave,
@@ -182,6 +182,7 @@ pub struct Editor {
     priv macro_steps: u64,
     priv pending_clipboard_write: Option<str>,
     priv last_visual_lines: Option<(u64, u64)>,
+    pub last_visual_bytes: Option<(u64, u64)>,
     priv confirm_sub: Option<ConfirmSubState>,
     priv block_extend_eol: bool,
     priv block_insert: Option<PendingBlockInsert>,
@@ -239,6 +240,7 @@ pub fn Editor.from_str(text: str, path: Option<str>) -> Editor {
         macro_steps: 0,
         pending_clipboard_write: .None,
         last_visual_lines: .None,
+        last_visual_bytes: .None,
         confirm_sub: .None,
         block_extend_eol: false,
         block_insert: .None,
@@ -702,6 +704,14 @@ pub fn Editor.display_name(ed: Editor) -> str {
 
 pub fn Editor.cursor_position(ed: Editor) -> bvim.text.Position {
     ed.buffers[ed.active_buf].buf.rope.byte_to_position(ed.cursor)
+}
+
+/// Execute an Ex command string directly (used by plugin `ExecCommand` actions).
+pub fn Editor.exec_ex_command(mut ed: Editor, raw: str) -> IoRequest {
+    let req = execute_ex_command(mut ed, raw)
+    ed.sync_viewport()
+    sync_active_window(mut ed)
+    req
 }
 
 /// Active visual-block selection rectangle when in `Mode.VisualBlock`.
@@ -2512,9 +2522,15 @@ priv fn handle_visual(mut ed: Editor, key: KeyEvent) -> IoRequest {
             return .None
         }
         if ch == 58 {
-            // ':' in visual mode: save visual line range and pre-fill `'<,'>`
+            // ':' in visual mode: save visual line/byte range and pre-fill `'<,'>`
             if visual_selected_lines(ed) is .Some((l0, l1)) {
                 ed.last_visual_lines = .Some((l0, l1))
+                if ed.visual_range() is .Some(rng) {
+                    ed.last_visual_bytes = .Some((rng.start, rng.end))
+                } else {
+                    let lr = line_range_bytes(ed.buffers[ed.active_buf].buf.rope, l0, l1)
+                    ed.last_visual_bytes = .Some((lr.start, lr.end))
+                }
             }
             ed.mode = .Command
             ed.block_extend_eol = false
@@ -3161,8 +3177,15 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
         execute_substitute(mut ed, spec)
         return .None
     }
-    let (pname, pargs) = split_ex_command_name(cmd)
-    .PluginCommand { name: pname, args: pargs }
+    let has_range = cmd.starts_with("'<,'>")
+    let plugin_cmd: str = if has_range {
+        let rest_v: view str = cmd[5..cmd.len()]
+        rest_v.to_owned().trim()
+    } else {
+        cmd
+    }
+    let (pname, pargs) = split_ex_command_name(plugin_cmd)
+    .PluginCommand { name: pname, args: pargs, has_range }
 }
 
 priv fn open_split_cmd(mut ed: Editor, dir: SplitDir, raw_path: str) -> IoRequest {

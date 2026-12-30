@@ -1,14 +1,18 @@
 namespace bvim.plugin
 
-/// Run a Blood plugin over `Content-Length`-framed JSON-RPC 2.0 on stdin/stdout.
+/// Run a stateful Blood plugin over `Content-Length`-framed JSON-RPC 2.0 on stdin/stdout.
 ///
-/// Plugin authors pass their `Manifest`, a command handler `(name, args, ctx) -> Vec<Action>`,
-/// and an event handler `(event_kind, ctx) -> Vec<Action>`. Exits cleanly on `plugin/shutdown`
-/// or stdin EOF.
-pub fn run_stdio(
+/// - `on_init(mut state, params)` runs once on `plugin/init` (receiving `cwd` and `[[plugins]].config`)
+///   and may return startup `Action`s (emitted via `editor/apply`).
+/// - `on_command(mut state, name, args, ctx)` handles `:Name [args]`.
+/// - `on_event(mut state, kind, ctx)` handles subscribed lifecycle events (`BufOpen`, `BufSave`,
+///   `BufChanged`, `BufClose`, `CursorMoved`).
+pub fn run_stdio_stateful<S>(
     manifest: Manifest,
-    on_command: (str, str, Context) -> Vec<Action>,
-    on_event: (str, Context) -> Vec<Action>,
+    mut state: S,
+    on_init: (mut S, move InitParams) -> Vec<Action>,
+    on_command: (mut S, move str, move str, move Context) -> Vec<Action>,
+    on_event: (mut S, move str, move Context) -> Vec<Action>,
 ) needs { std.sys.Stdio } {
     let framer = Framer.new()
     let read_buf = std.bytes.Bytes.with_capacity(8192)
@@ -34,10 +38,18 @@ pub fn run_stdio(
             match msg {
                 .Request { request } => {
                     if request.method == "plugin/init" {
-                        let res_json = encode_manifest_json(manifest)
-                        write_result(request.id, res_json)
+                        let params = match request.params {
+                            .Some(pjson) => parse_init_params(pjson),
+                            .None => InitParams {},
+                        }
+                        write_result(request.id, encode_manifest_json(manifest))
+                        let init_acts = on_init(mut state, move params)
+                        if !init_acts.is_empty() {
+                            write_framed(build_apply_notification(init_acts))
+                        }
                     } else if request.method == "plugin/command" {
-                        let actions = dispatch_command_params(request.params, on_command)
+                        let (name, args, ctx) = decode_command_params(request.params)
+                        let actions = on_command(mut state, move name, move args, move ctx)
                         write_result(request.id, encode_actions_json(actions))
                     } else {
                         let out = std.bytes.Bytes.with_capacity(64)
@@ -51,7 +63,8 @@ pub fn run_stdio(
                         break
                     }
                     if notification.method == "plugin/event" {
-                        let actions = dispatch_event_params(notification.params, on_event)
+                        let (kind, ctx) = decode_event_params(notification.params)
+                        let actions = on_event(mut state, move kind, move ctx)
                         if !actions.is_empty() {
                             write_framed(build_apply_notification(actions))
                         }
@@ -63,39 +76,48 @@ pub fn run_stdio(
     }
 }
 
-priv fn dispatch_command_params(
-    params_opt: Option<str>,
+/// Run a stateless Blood plugin over `Content-Length`-framed JSON-RPC 2.0 on stdin/stdout.
+pub fn run_stdio(
+    manifest: Manifest,
     on_command: (str, str, Context) -> Vec<Action>,
-) -> Vec<Action> {
+    on_event: (str, Context) -> Vec<Action>,
+) needs { std.sys.Stdio } {
+    let unit: u8 = 0
+    run_stdio_stateful(
+        manifest,
+        mut unit,
+        { _s, move _init => [] },
+        { _s, move name, move args, move ctx => on_command(name, args, ctx) },
+        { _s, move kind, move ctx => on_event(kind, ctx) },
+    )
+}
+
+priv fn parse_context_field(root: std.json.Cursor) -> Context {
+    match (try root.opt_field("context")).ok() {
+        .Some(.Some(cc)) => parse_context_cursor(cc),
+        _ => Context { buf_id: 0, path: .None, line: 0, col: 0, text: "" },
+    }
+}
+
+priv fn decode_command_params(params_opt: Option<str>) -> (str, str, Context) {
     let .Some(pjson) = params_opt else {
-        return []
+        return ("", "", Context { buf_id: 0, path: .None, line: 0, col: 0, text: "" })
     }
     let bytes = std.bytes.of_str(pjson)
     let root = std.json.Cursor.new(bytes.view_of())
     let name: str = (try root.str_or("name", "")).ok() ?? ""
     let args: str = (try root.str_or("args", "")).ok() ?? ""
-    let ctx: Context = match (try root.opt_field("context")).ok() {
-        .Some(.Some(cc)) => parse_context_cursor(cc),
-        _ => Context { buf_id: 0, path: .None, line: 0, col: 0, text: "" },
-    }
-    on_command(name, args, ctx)
+    (name, args, parse_context_field(root))
 }
 
-priv fn dispatch_event_params(
-    params_opt: Option<str>,
-    on_event: (str, Context) -> Vec<Action>,
-) -> Vec<Action> {
+priv fn decode_event_params(params_opt: Option<str>) -> (str, Context) {
     let .Some(pjson) = params_opt else {
-        return []
+        return ("", Context { buf_id: 0, path: .None, line: 0, col: 0, text: "" })
     }
     let bytes = std.bytes.of_str(pjson)
     let root = std.json.Cursor.new(bytes.view_of())
     let kind: str = (try root.str_or("kind", "")).ok() ?? ""
-    let ctx: Context = match (try root.opt_field("context")).ok() {
-        .Some(.Some(cc)) => parse_context_cursor(cc),
-        _ => Context { buf_id: 0, path: .None, line: 0, col: 0, text: "" },
-    }
-    on_event(kind, ctx)
+    (kind, parse_context_field(root))
 }
 
 priv fn write_result(id: jsonrpc.Id, result_json: str) needs { std.sys.Stdio } {
@@ -111,6 +133,6 @@ priv fn write_framed(payload: str) needs { std.sys.Stdio } {
         return
     }
     let framed = encode_frame(payload)
-    let written: Option<()> = try std.sys.Stdio.write_out(framed.view_of())
+    let written = try std.sys.Stdio.write_out(framed.view_of())
     let _ = written
 }

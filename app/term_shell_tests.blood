@@ -287,12 +287,13 @@ test "apply_plugin_actions mutates buffer and renders titled plugin popup" {
     provide { std.sys.MemFs } {
         let ed = bvim.core.Editor.from_str("cherry\napple\n", .Some("fruits.txt"))
         let lsp_ui = LspUiState.new()
-        let acts: Vec<bvim.plugin.Action> = [
-            .ReplaceBuffer { text: "apple\ncherry\n" },
-            .ShowPopup { title: "WordCount", text: "Lines: 2\nWords: 2" },
-            .Notify { message: "Sorted 2 lines", is_error: false },
+        let picker: Option<bvim.picker.State> = .None
+        let acts: Vec<bvim.plugin.TaggedAction> = [
+            bvim.plugin.TaggedAction { plugin: "wordcount", action: .ReplaceBuffer { text: "apple\ncherry\n" } },
+            bvim.plugin.TaggedAction { plugin: "wordcount", action: .ShowPopup { title: "WordCount", text: "Lines: 2\nWords: 2" } },
+            bvim.plugin.TaggedAction { plugin: "wordcount", action: .Notify { message: "Sorted 2 lines", is_error: false } },
         ]
-        apply_plugin_actions(mut ed, mut lsp_ui, move acts)
+        let _ = apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move acts)
         assert ed.text() == "apple\ncherry\n"
         assert ed.status_msg == "Sorted 2 lines"
 
@@ -760,5 +761,72 @@ test "apply_workspace_edit updates open and on-disk buffers atomically and rende
         assert full.contains("Code Actions")
         assert full.contains("1. * Import std.fmt")
         assert full.contains("2. Rename symbol")
+    }
+}
+
+test "plugin v2 context actions picker extmarks status badge clipboard and keymaps" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/other.blood", "pub fn other() {}\n")?
+
+        let ed = bvim.core.Editor.from_str("alpha\nbeta\ngamma\n", .Some("/repo/main.blood"))
+        ed.set_viewport(12, 70)
+
+        // Visual selection -> ':' saves last_visual_bytes and strips '<,'> for PluginCommand
+        let req = ed.feed_keys("Vj:SortLines<CR>")
+        assert req == .PluginCommand { name: "SortLines", args: "", has_range: true }
+        let ctx = build_plugin_context(ed, "/repo", true)
+        assert ctx.cwd == "/repo"
+        assert ctx.filetype == "blood"
+        assert ctx.selection is .Some(sel) && sel.text == "alpha\nbeta\n"
+
+        // Apply v2 plugin actions: SetStatusBadge, SetExtmarks, OpenPicker, SetClipboard, OpenSplit
+        let lsp_ui = LspUiState.new()
+        let picker: Option<bvim.picker.State> = .None
+        let acts: Vec<bvim.plugin.TaggedAction> = [
+            bvim.plugin.TaggedAction { plugin: "wordcount", action: .SetStatusBadge { text: "3W" } },
+            bvim.plugin.TaggedAction {
+                plugin: "wordcount",
+                action: .SetExtmarks {
+                    ns: "hl",
+                    marks: [bvim.plugin.ExtmarkSpec { start_byte: 0, end_byte: 5, kind: "search" }],
+                },
+            },
+            bvim.plugin.TaggedAction {
+                plugin: "wordcount",
+                action: .OpenPicker {
+                    title: "TODOs",
+                    items: [bvim.plugin.PickerItem { label: "Ln 2: beta", path: "", line: 1, col: 0 }],
+                },
+            },
+            bvim.plugin.TaggedAction { plugin: "wordcount", action: .SetClipboard { text: "from-plugin" } },
+        ]
+        let clip = apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move acts)
+        assert clip == .Some("from-plugin")
+        assert lsp_ui.plugin_badge_tag() == " [3W]"
+        assert picker is .Some(pst) && pst.display_title() == "TODOs" && pst.filtered.len() == 1
+
+        // Render editor verifies statusline badge and plugin extmark highlight
+        let g = terminal.new_grid(70, 12)
+        let pal = dark_palette()
+        render_editor_full(mut g, ed, Map.new(), lsp_ui, 0, bvim.config.TablineSettings.default(), pal)
+        assert grid_row_text(g, 10).contains("[3W]")
+        assert terminal.cell_style(g, 5, 0) == pal.search
+
+        // ClearExtmarks, clear badge, and OpenSplit
+        let clear_acts: Vec<bvim.plugin.TaggedAction> = [
+            bvim.plugin.TaggedAction { plugin: "wordcount", action: .ClearExtmarks { ns: "hl" } },
+            bvim.plugin.TaggedAction { plugin: "wordcount", action: .SetStatusBadge { text: "" } },
+            bvim.plugin.TaggedAction { plugin: "wordcount", action: .OpenSplit { path: "/repo/other.blood", vertical: true } },
+        ]
+        let _ = apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move clear_acts)
+        assert lsp_ui.plugin_badge_tag().is_empty()
+        assert ed.window_count() == 2
+        assert ed.text() == "pub fn other() {}\n"
+
+        // Plugin keymap lookup respects mode
+        let kms: Vec<bvim.plugin.KeymapSpec> = [bvim.plugin.KeymapSpec { mode: "normal", lhs: "<C-t>", rhs: ":FindTodos<CR>" }]
+        assert lookup_plugin_keymap(kms, .Normal, bvim.core.KeyEvent.ctrl_ch(116)) is .Some(_)
+        assert lookup_plugin_keymap(kms, .Insert, bvim.core.KeyEvent.ctrl_ch(116)) is .None
     }
 }

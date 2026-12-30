@@ -126,6 +126,32 @@ pub fn lookup_custom_keymap(
     .None
 }
 
+/// Look up a single-key declarative keymap exported by an active plugin.
+pub fn lookup_plugin_keymap(
+    keymaps: Vec<bvim.plugin.KeymapSpec>,
+    mode: bvim.core.Mode,
+    key: bvim.core.KeyEvent,
+) -> Option<Vec<bvim.core.KeyEvent>> {
+    let want_mode: str = match mode {
+        .Normal => "normal",
+        .Insert => "insert",
+        .Visual => "visual",
+        .VisualLine => "visual",
+        .VisualBlock => "visual",
+        _ => return .None,
+    }
+    for km in keymaps {
+        if km.mode != want_mode {
+            continue
+        }
+        let lhs_keys = bvim.core.parse_key_seq(km.lhs)
+        if lhs_keys.len() == 1 && lhs_keys[0] == key {
+            return .Some(bvim.core.parse_key_seq(km.rhs))
+        }
+    }
+    .None
+}
+
 /// Resolve the LSP server command for `lang`, preferring `[lsp.<lang>]` overrides from `config.toml`.
 pub fn resolve_lsp_server(settings: bvim.config.Settings, lang: str) -> Option<(str, Vec<str>)> {
     if settings.lsp_servers.lookup(lang) is .Some(custom) {

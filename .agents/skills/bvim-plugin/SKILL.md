@@ -84,13 +84,19 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 }
 ```
 
-### 3. `bvim.plugin` SDK Reference
+### 3. `bvim.plugin` SDK Reference (v2)
+
+Runners:
+- `bvim.plugin.run_stdio(manifest, on_command, on_event)` — stateless plugins.
+- `bvim.plugin.run_stdio_stateful<S>(manifest, mut state, on_init, on_command, on_event)` — stateful plugins receiving `InitParams { version, cwd, config }` (from `[[plugins]].config`) and able to emit startup actions.
 
 | Type | Fields / Variants | Notes |
 |---|---|---|
-| `Manifest` | `name: str`, `version: str`, `commands: Vec<CommandSpec>`, `events: Vec<str>` | Returned automatically on `plugin/init` |
-| `CommandSpec` | `name: str`, `description: str` | Invoked inside `bvim` as `:<name> [args]` |
-| `Context` | `buf_id: u64`, `path: Option<str>`, `line: u64`, `col: u64`, `text: str` | `line` and `col` (UTF-16) are 0-based; `text` is full active buffer |
+| `Manifest` | `name`, `version`, `commands: Vec<CommandSpec>`, `events: Vec<str>`, `keymaps: Vec<KeymapSpec> = []` | Returned automatically on `plugin/init` |
+| `CommandSpec` | `name: str`, `description: str` | Invoked as `:<name> [args]` or `:'<,'>Name` |
+| `KeymapSpec` | `mode: str`, `lhs: str`, `rhs: str`, `description: str = ""` | `mode`: `"normal"`, `"insert"`, or `"visual"` (user `config.toml` keymaps win) |
+| `InitParams` | `version: u64`, `cwd: str`, `config: Map<str, str>` | Passed to `on_init` on `plugin/init` |
+| `Context` | `buf_id`, `path`, `line`, `col`, `text`, `cwd`, `filetype`, `mode`, `selection: Option<Selection>` | Helpers: `.lines()`, `.current_line()`, `.word_under_cursor()`, `.selected_text()` |
 | `Action.Notify` | `{ message: str, is_error: bool }` | Status bar message |
 | `Action.ShowPopup` | `{ title: str, text: str }` | Titled floating card near cursor (`<Esc>` dismisses) |
 | `Action.InsertText` | `{ text: str }` | Single undoable insert at cursor |
@@ -98,8 +104,15 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 | `Action.ReplaceRange` | `{ start_byte: u64, end_byte: u64, text: str }` | Single undoable UTF-8 byte-range replacement |
 | `Action.Goto` | `{ line: u64, col: u64 }` | Jump to 0-based `(line, utf16_col)` and record jump list |
 | `Action.OpenFile` | `{ path: str }` | Open or switch to file in `bvim` |
+| `Action.OpenSplit` | `{ path: str, vertical: bool }` | Open file in a vertical or horizontal split |
+| `Action.OpenPicker` | `{ title: str, items: Vec<PickerItem> }` | Open `bvim.picker` with custom candidates & live preview |
+| `Action.SetExtmarks` | `{ ns: str, marks: Vec<ExtmarkSpec> }` | Highlight byte spans (`"search"\|"error"\|"warn"\|"selection"\|"user"`) in a plugin-isolated namespace |
+| `Action.ClearExtmarks` | `{ ns: str }` | Clear plugin extmark namespace on active buffer |
+| `Action.SetStatusBadge` | `{ text: str }` | Set or clear (`""`) a per-plugin badge in the statusline |
+| `Action.SetClipboard` | `{ text: str }` | Write text to the OS / OSC 52 clipboard |
+| `Action.ExecCommand` | `{ command: str }` | Run a built-in `:Ex` command |
 
-Supported lifecycle events: `"BufOpen"`, `"BufSave"`.
+Supported lifecycle events: `"BufOpen"`, `"BufSave"`, `"BufChanged"` (debounced), `"BufClose"`, `"CursorMoved"` (debounced).
 
 ### 4. Pitfalls to Avoid
 

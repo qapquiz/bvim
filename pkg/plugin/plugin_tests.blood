@@ -21,7 +21,10 @@ test "manifest and actions encode and decode roundtrip cleanly" {
             CommandSpec { name: "WordCount", description: "Count words" },
             CommandSpec { name: "SortLines", description: "Sort lines" },
         ],
-        events: ["BufSave"],
+        events: ["BufSave", "BufChanged"],
+        keymaps: [
+            KeymapSpec { mode: "normal", lhs: "<F5>", rhs: ":WordCount<CR>", description: "Run word count" },
+        ],
     }
     let raw_mf = encode_manifest_json(mf)
     assert parse_manifest_json(raw_mf) == .Some(mf)
@@ -32,8 +35,50 @@ test "manifest and actions encode and decode roundtrip cleanly" {
         .ReplaceBuffer { text: "a\nb\n" },
         .Goto { line: 4, col: 2 },
         .OpenFile { path: "foo.blood" },
+        .OpenSplit { path: "bar.blood", vertical: true },
+        .OpenPicker { title: "TODOs", items: [PickerItem { label: "Ln 2: TODO", path: "a.blood", line: 1, col: 4 }] },
+        .SetExtmarks { ns: "todos", marks: [ExtmarkSpec { start_byte: 0, end_byte: 4, kind: "warn" }] },
+        .ClearExtmarks { ns: "todos" },
+        .SetStatusBadge { text: "42W" },
+        .SetClipboard { text: "copied" },
+        .ExecCommand { command: "noh" },
     ]
     let raw_acts = encode_actions_json(acts)
     let decoded = parse_actions_json(raw_acts)
     assert decoded == acts
+}
+
+test "v2 init params context roundtrip and helper methods" {
+    let cfg = Map.new<str, str>()
+    cfg.insert("status_badge", "true")
+    let req = build_init_request(1, "/repo", cfg)
+    let bytes = std.bytes.of_str(req)
+    let parsed_msg: Option<jsonrpc.Message> = try jsonrpc.parse_message_bytes(bytes.view_of())
+    assert parsed_msg is .Some(.Request { .. })
+    if parsed_msg is .Some(.Request { request }) {
+        let params = parse_init_params(request.params ?? "{}")
+        assert params.version == 2
+        assert params.cwd == "/repo"
+        assert params.config.lookup("status_badge") == .Some("true")
+    }
+
+    let ctx = Context {
+        buf_id: 7,
+        path: .Some("src/main.blood"),
+        line: 1,
+        col: 6,
+        text: "first line\n  let alpha_1 = 42\nthird",
+        cwd: "/repo",
+        filetype: "blood",
+        mode: "visual",
+        selection: .Some(Selection { start_byte: 11, end_byte: 29, text: "  let alpha_1 = 42" }),
+    }
+    let buf = std.bytes.Bytes.new()
+    encode_context_into(mut buf, ctx)
+    let rt = parse_context_cursor(std.json.Cursor.new(buf.view_of()))
+    assert rt == ctx
+    assert rt.current_line() == "  let alpha_1 = 42"
+    assert rt.word_under_cursor() == "alpha_1"
+    assert rt.selected_text() == .Some("  let alpha_1 = 42")
+    assert rt.lines().len() == 3
 }

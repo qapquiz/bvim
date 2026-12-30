@@ -8,21 +8,30 @@ priv struct Stats {
     bytes: u64,
 }
 
+@derive(Copy)
+priv struct PluginState {
+    show_badge: bool = false,
+}
+
 priv fn manifest() -> bvim.plugin.Manifest {
     bvim.plugin.Manifest {
         name: "wordcount",
-        version: "0.1.0",
+        version: "0.2.0",
         commands: [
             bvim.plugin.CommandSpec {
                 name: "WordCount",
-                description: "Show line, word, character, and byte counts for the active buffer",
+                description: "Show line, word, character, and byte counts (buffer or visual selection)",
             },
             bvim.plugin.CommandSpec {
                 name: "SortLines",
-                description: "Sort all lines in the active buffer lexicographically",
+                description: "Sort lines lexicographically (buffer or visual selection)",
+            },
+            bvim.plugin.CommandSpec {
+                name: "FindTodos",
+                description: "Open a picker of TODO/FIXME annotations in the active buffer",
             },
         ],
-        events: [],
+        events: ["BufOpen", "BufChanged", "BufSave"],
     }
 }
 
@@ -77,14 +86,50 @@ priv fn sort_lines_text(text: str) -> (str, u64) {
     (joined, count)
 }
 
+priv fn find_todo_items(ctx: bvim.plugin.Context) -> Vec<bvim.plugin.PickerItem> {
+    let out: Vec<bvim.plugin.PickerItem> = []
+    let lines = ctx.lines()
+    let ln: u64 = 0
+    while ln < lines.len() {
+        let line_s = lines[ln]
+        let hit_col: Option<u64> = match (try line_s.find("TODO")).ok() {
+            .Some(c) => .Some(c),
+            .None => (try line_s.find("FIXME")).ok(),
+        }
+        if hit_col is .Some(col) {
+            out.push(bvim.plugin.PickerItem {
+                label: "Ln ${ln + 1}: ${line_s.trim()}",
+                path: "",
+                line: ln,
+                col,
+            })
+        }
+        ln += 1
+    }
+    out
+}
+
+priv fn handle_init(mut st: PluginState, params: bvim.plugin.InitParams) -> Vec<bvim.plugin.Action> {
+    if params.config.lookup("status_badge") == .Some("true") {
+        st.show_badge = true
+    }
+    []
+}
+
 priv fn handle_command(name: str, _args: str, ctx: bvim.plugin.Context) -> Vec<bvim.plugin.Action> {
     if name == "WordCount" {
-        let st = compute_stats(ctx.text)
-        let label: str = match ctx.path {
-            .Some(p) => p.clone(),
-            .None => "[No Name]",
+        let (target_text, scope_label): (str, str) = match ctx.selection {
+            .Some(sel) => (sel.text.clone(), "Selection"),
+            .None => {
+                let lbl: str = match ctx.path {
+                    .Some(p) => p.clone(),
+                    .None => "[No Name]",
+                }
+                (ctx.text.clone(), lbl)
+            },
         }
-        let detail = "File:  $label\nLines: ${st.lines}\nWords: ${st.words}\nChars: ${st.chars}\nBytes: ${st.bytes}"
+        let st = compute_stats(target_text)
+        let detail = "Scope: $scope_label\nLines: ${st.lines}\nWords: ${st.words}\nChars: ${st.chars}\nBytes: ${st.bytes}"
         let summary = "WordCount: ${st.lines}L ${st.words}W ${st.chars}C ${st.bytes}B"
         return [
             .ShowPopup { title: "WordCount", text: detail },
@@ -92,6 +137,13 @@ priv fn handle_command(name: str, _args: str, ctx: bvim.plugin.Context) -> Vec<b
         ]
     }
     if name == "SortLines" {
+        if ctx.selection is .Some(sel) {
+            let (sorted, count) = sort_lines_text(sel.text)
+            return [
+                .ReplaceRange { start_byte: sel.start_byte, end_byte: sel.end_byte, text: sorted },
+                .Notify { message: "Sorted $count selected lines", is_error: false },
+            ]
+        }
         if ctx.text.is_empty() {
             return [.Notify { message: "SortLines: buffer is empty", is_error: false }]
         }
@@ -101,18 +153,32 @@ priv fn handle_command(name: str, _args: str, ctx: bvim.plugin.Context) -> Vec<b
             .Notify { message: "Sorted $count lines", is_error: false },
         ]
     }
+    if name == "FindTodos" {
+        let items = find_todo_items(ctx)
+        if items.is_empty() {
+            return [.Notify { message: "No TODO/FIXME comments found", is_error: false }]
+        }
+        return [.OpenPicker { title: "TODOs", items: move items }]
+    }
     [.Notify { message: "wordcount: unknown command '$name'", is_error: true }]
 }
 
-priv fn handle_event(_kind: str, _ctx: bvim.plugin.Context) -> Vec<bvim.plugin.Action> {
-    []
+priv fn handle_event(st: PluginState, _kind: str, ctx: bvim.plugin.Context) -> Vec<bvim.plugin.Action> {
+    if !st.show_badge {
+        return []
+    }
+    let stats = compute_stats(ctx.text)
+    [.SetStatusBadge { text: "${stats.words}W" }]
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } {
-    bvim.plugin.run_stdio(
+    let st = PluginState {}
+    bvim.plugin.run_stdio_stateful(
         manifest(),
-        { name, args, ctx => handle_command(name, args, ctx) },
-        { kind, ctx => handle_event(kind, ctx) },
+        mut st,
+        { mut s, move params => handle_init(mut s, params) },
+        { _s, move name, move args, move ctx => handle_command(name, args, ctx) },
+        { s, move kind, move ctx => handle_event(s, kind, ctx) },
     )
     0
 }

@@ -76,7 +76,17 @@ priv fn style_for_syntax_tone(tone: syntax.Tone, palette: Palette) -> terminal.S
 
 priv fn byte_in_search(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> bool {
     for m in marks {
-        if (m.kind == .SearchMatch || m.kind == .SubstitutePreview) && byte_off >= m.start && byte_off < m.end {
+        if (m.kind == .SearchMatch || m.kind == .SubstitutePreview || m.kind == .User)
+            && byte_off >= m.start && byte_off < m.end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn byte_in_mark_selection(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> bool {
+    for m in marks {
+        if m.kind == .Selection && byte_off >= m.start && byte_off < m.end {
             return true
         }
     }
@@ -306,10 +316,11 @@ pub fn render_picker_overlay(mut g: terminal.Grid, picker: bvim.picker.State, pa
     let _ = terminal.put_str_clipped(mut g, x0, y0 + 2, 1, "├", palette.gutter_active)
     let _ = terminal.put_str_clipped(mut g, sep_x, y0 + 2, 1, "┤", palette.gutter_active)
 
+    let ptitle = picker.display_title()
     let title = if picker.loading {
-        " ${picker.kind.title()} (${picker.filtered.len()}…) "
+        " $ptitle (${picker.filtered.len()}…) "
     } else {
-        " ${picker.kind.title()} (${picker.filtered.len()}) "
+        " $ptitle (${picker.filtered.len()}) "
     }
     let title_w = if list_inner_w > 2 { list_inner_w - 2 } else { list_inner_w }
     let _ = terminal.put_str_clipped(mut g, x0 + 2, y0, title_w, title, palette.gutter_active)
@@ -758,7 +769,7 @@ priv fn render_pane(
                     && (br.extend_eol || char_col <= br.end_col),
                 .None => false,
             }
-            let in_sel = in_block || match vis_opt {
+            let in_sel = in_block || byte_in_mark_selection(abs_byte, visible_marks) || match vis_opt {
                 .Some(vr) => abs_byte >= vr.start && abs_byte < vr.end,
                 .None => false,
             }
@@ -820,12 +831,13 @@ priv fn render_pane(
             .None => "",
         }
         let lsp_tag = if is_active && !lsp_ui.server_label.is_empty() { " ${lsp_ui.server_label}" } else { "" }
+        let plugin_tag = if is_active { lsp_ui.plugin_badge_tag() } else { "" }
         let rec_tag: str = if is_active && ed.recording_macro_reg() is .Some(mreg) {
             " [REC @${bvim.core.scalar_to_str(mreg)}]"
         } else {
             ""
         }
-        let file_info = " ${ed.buffers[buf_idx].display_name()}$dirty_flag$branch_tag$lsp_tag$rec_tag"
+        let file_info = " ${ed.buffers[buf_idx].display_name()}$dirty_flag$branch_tag$lsp_tag$plugin_tag$rec_tag"
         let rem_w = if rect.x + rect.w > x { rect.x + rect.w - x } else { 0 }
         let x_after_file = terminal.put_str_clipped(mut g, x, status_y, rem_w, file_info, bar_style)
 

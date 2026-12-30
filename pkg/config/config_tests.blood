@@ -45,6 +45,7 @@ args = ["lsp", "--all-errors"]
 [[plugins]]
 name = "wordcount"
 command = "./plugins/wordcount/wordcount"
+config = { status_badge = true, max_todos = 50, tag = "wc" }
 
 [[plugins]]
 name = "formatter"
@@ -86,6 +87,9 @@ show_numbers = true
     assert s.plugins[0].command == "./plugins/wordcount/wordcount"
     assert s.plugins[0].args.is_empty()
     assert s.plugins[0].enabled
+    assert s.plugins[0].config.lookup("status_badge") == .Some("true")
+    assert s.plugins[0].config.lookup("max_todos") == .Some("50")
+    assert s.plugins[0].config.lookup("tag") == .Some("wc")
     assert s.plugins[1].name == "formatter"
     assert s.plugins[1].args.len() == 2 && s.plugins[1].args[0] == "--stdio" && s.plugins[1].args[1] == "--strict"
     assert !s.plugins[1].enabled
