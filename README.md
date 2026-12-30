@@ -64,6 +64,7 @@ tabstop = 4
 expandtab = true
 scrolloff = 3
 eob = "~"      # end-of-buffer marker ("~" by default; " " or "" to hide)
+clipboard = "" # "" (default) or "unnamedplus" (sync unnamed register with OS/OSC 52 clipboard)
 theme = "dark" # "dark", "light", or "ansi"
 
 [lsp.blood]
@@ -297,14 +298,14 @@ See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete 
 | **Modes** | `i`, `a`, `I`, `A`, `o`, `O`, `v`, `V`, `:`, `/`, `?`, `<Esc>` |
 | **Motions** | `h/j/k/l`, arrows, `w/b/e`, `0/^/$`, `gg/G`, `f/F/t/T`, `;`/`,`, `{`/`}`, `%`, `<C-d>`/`<C-u>`, `PageUp`/`PageDown`, `zz`/`zt`/`zb` (all with counts) |
 | **Operators & Objects** | `d`, `c`, `y`, `>`, `<`, `dd/cc/yy/>>/<<`, `D/C/Y/s/S/x/X/r/J`, `p/P`, `iw/aw`, `i"/a"`, `i'/a'`, `` i`/a` ``, `i(/a(`, `i[/a[`, `i{/a{`, `i</a<` |
-| **Undo, Repeat, Macros & Registers** | `u`, `<C-r>`, `.`, `q{a-zA-Z}` / `q` (record/append/stop), `[count]@{a-z}` / `@@` (replay), `"{reg}` |
+| **Undo, Repeat, Macros & Registers** | `u`, `<C-r>`, `.`, `q{a-zA-Z}` / `q` (record/append/stop), `[count]@{a-z}` / `@@` (replay), `"{reg}`, `"+`/`"*` (OSC 52 + native clipboard), `"_` (black-hole) |
 | **Marks & Jump List** | `m{a-z}`, `` `{a-z} ``, `'{a-z}`, `<C-o>`, `<C-i>` |
 | **Buffers & Splits** | `:e <file>`, `:enew`, `<Tab>` / `:bn` / `]b`, `<S-Tab>` / `:bp` / `[b`, `:b <n>`, `:bd[!]`, `:ls`, `:set tabline=auto\|always\|never`, clickable tabline, `:vsplit`/`:vsp`/`:vs [file]`, `:split`/`:sp [file]`, `<C-h/j/k/l>`, `<C-w>v/s/h/j/k/l/w/q/=` |
 | **Fuzzy Picker** | `<Space>ff` / `<C-p>` / `:Files`, `<Space>fb` / `:Buffers`, `<Space>fw` / `:Grep`, `<C-d>`/`<C-u>` or `PageDown`/`PageUp` (scroll preview), `<Alt-p>` (toggle preview), `<C-v>`/`<C-s>` (open in vsplit/split) |
 | **File Explorer (`mini.files`)** | `<Space>ee` (from cwd), `<Space>ef` / `-` / `:Ex` (from current file), `j/k` move, `l`/`Enter` open/drill, `h`/`-` parent, `v`/`s` split, `a` create, `r` rename, `d` delete, `H` hidden, `q`/`<Esc>` close |
 | **LSP** | `K` / `:Hover`, `gd` / `:Def`, `gr` / `:Refs` (find references), `<C-n>` / `<C-Space>` (Insert completion), `]d` / `[d` (next/prev diagnostic) |
 | **Formatter** | `<Space>fm` / `:Format` / `:fmt` (format active buffer), `:FormatToggle` (toggle format-on-save), `:w!` (save without formatting) |
-| **Search & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set theme=light\|dark\|ansi`, `:reload` |
+| **Search & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set clipboard=unnamedplus\|off`, `:set theme=light\|dark\|ansi`, `:reload` |
 | **Embedded Terminal** | `:term [cmd]` / `:terminal [cmd]`, `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close), `<Esc>` (focus editor) |
 | **Plugins** | `:Plugins` (list loaded plugins & commands), plus any plugin-registered `:Command [args]` (e.g. `:WordCount`, `:SortLines`) |
 

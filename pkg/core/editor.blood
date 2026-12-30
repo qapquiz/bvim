@@ -101,6 +101,7 @@ pub enum IoRequest {
     FormatBuffer,
     ToggleFormatOnSave,
     WriteNoFormat { path: str },
+    ClipboardRead { after: bool, count: u64, reg: u32 },
 }
 
 @derive(Copy)
@@ -111,6 +112,7 @@ pub struct EditorOptions {
     pub expandtab: bool = true,
     pub scrolloff: u64 = 3,
     pub eob: u32 = 126,
+    pub clipboard_unnamed_plus: bool = false,
 }
 
 /// Pure, capability-free modal editor state machine.
@@ -155,6 +157,7 @@ pub struct Editor {
     priv last_macro: Option<u32>,
     priv macro_depth: u64,
     priv macro_steps: u64,
+    priv pending_clipboard_write: Option<str>,
 }
 
 pub fn Editor.new() -> Editor {
@@ -206,6 +209,7 @@ pub fn Editor.from_str(text: str, path: Option<str>) -> Editor {
         last_macro: .None,
         macro_depth: 0,
         macro_steps: 0,
+        pending_clipboard_write: .None,
     }
 }
 
@@ -818,17 +822,99 @@ priv fn finish_edit_recording(mut ed: Editor) {
     }
 }
 
+/// Drain any text queued for system clipboard write (`"+`, `"*`, or `unnamedplus`).
+pub fn Editor.take_clipboard_write(mut ed: Editor) -> Option<str> {
+    std.mem.replace(mut ed.pending_clipboard_write, .None)
+}
+
+/// Apply text fetched from the system clipboard (falling back to the stored register if empty).
+pub fn Editor.paste_clipboard(mut ed: Editor, text: str, after: bool, count: u64, reg: u32) {
+    let payload: str = ""
+    let linewise: bool = false
+    if !text.is_empty() {
+        let same_as_reg: bool = match ed.registers.get_view(reg) {
+            .Some(r) => r.text == text && r.linewise,
+            .None => false,
+        }
+        linewise = same_as_reg
+        payload = text.clone()
+        ed.registers.insert(reg, Register { text: text.clone(), linewise })
+    } else if ed.registers.get_view(reg) is .Some(r) && !r.text.is_empty() {
+        payload = r.text.clone()
+        linewise = r.linewise
+    }
+    if payload.is_empty() {
+        return
+    }
+    let cnt = if count == 0 { 1 } else { count }
+    paste_register_payload(mut ed, payload, linewise, after, cnt)
+}
+
+priv fn paste_register_payload(mut ed: Editor, text: str, linewise: bool, after: bool, cnt: u64) {
+    let rep = std.bytes.Bytes.with_capacity(text.len() * cnt)
+    for _ in 0u64..cnt {
+        rep.push_str(text)
+    }
+    let payload = rep.to_str() ?? ""
+    let before = ed.cursor
+    if linewise {
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let clean = strip_trailing_newline(payload)
+        if after {
+            let eol = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
+            let ins = "\n$clean"
+            let target = line_first_non_blank_in_str(clean)
+            let new_cur = eol + 1 + target
+            let _ = ed.buffers[ed.active_buf].buf.replace_range(eol, eol, ins, before, new_cur)
+            ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, new_cur)
+        } else {
+            let sol = ed.buffers[ed.active_buf].buf.rope.line_to_byte(line)
+            let ins = "$clean\n"
+            let target = line_first_non_blank_in_str(clean)
+            let new_cur = sol + target
+            let _ = ed.buffers[ed.active_buf].buf.replace_range(sol, sol, ins, before, new_cur)
+            ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, new_cur)
+        }
+    } else {
+        let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+        let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
+        let ins_at: u64 = if after && ed.cursor < line_end {
+            ed.buffers[ed.active_buf].buf.rope.next_char_boundary(ed.cursor)
+        } else {
+            ed.cursor
+        }
+        let end_cur = ins_at + payload.len()
+        let _ = ed.buffers[ed.active_buf].buf.replace_range(ins_at, ins_at, payload, before, end_cur)
+        ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, ed.buffers[ed.active_buf].buf.rope.prev_char_boundary(end_cur))
+    }
+    update_desired_col(mut ed)
+    refresh_search_marks(mut ed)
+    sync_active_window(mut ed)
+}
+
 priv fn store_register(mut ed: Editor, text: str, linewise: bool, is_yank: bool) {
+    // Black-hole register `"_`: discard without touching unnamed or system clipboard.
+    if ed.pending_reg is .Some(95) {
+        return
+    }
     let reg = Register { text: text.clone(), linewise }
     ed.registers.insert(34, move reg)
     if is_yank {
         ed.registers.insert(48, Register { text: text.clone(), linewise })
     }
+    let sync_sys: bool = ed.options.clipboard_unnamed_plus
     if ed.pending_reg is .Some(rname) {
         ed.registers.insert(rname, Register { text: text.clone(), linewise })
+        if rname == 43 || rname == 42 {
+            sync_sys = true
+        }
         if rname >= 97 && rname <= 122 {
             let _ = ed.macros.remove(rname)
         }
+    }
+    if sync_sys {
+        ed.registers.insert(43, Register { text: text.clone(), linewise })
+        ed.pending_clipboard_write = .Some(text.clone())
     }
 }
 
@@ -1645,7 +1731,13 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         // p / P: paste after / before
         let reg_key: u32 = match ed.pending_reg {
             .Some(rk) => rk,
-            .None => 34,
+            .None => if ed.options.clipboard_unnamed_plus { 43 } else { 34 },
+        }
+        let cnt = effective_count(ed)
+        let after = ch == 112
+        if (reg_key == 43 || reg_key == 42) && !ed.replaying_dot && ed.macro_depth == 0 {
+            clear_pending(mut ed)
+            return .ClipboardRead { after, count: cnt, reg: reg_key }
         }
         let reg_opt: Option<(str, bool)> = match ed.registers.get_view(reg_key) {
             .Some(r) => .Some((r.text.clone(), r.linewise)),
@@ -1653,45 +1745,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
         }
         if reg_opt is .Some((text, linewise)) && !text.is_empty() {
             start_edit_recording(mut ed, key)
-            let cnt = effective_count(ed)
-            let rep = std.bytes.Bytes.with_capacity(text.len() * cnt)
-            for _ in 0u64..cnt {
-                rep.push_str(text)
-            }
-            let payload = rep.to_str() ?? ""
-            let before = ed.cursor
-            if linewise {
-                let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
-                let clean = strip_trailing_newline(payload)
-                if ch == 112 {
-                    let eol = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
-                    let ins = "\n$clean"
-                    let target = line_first_non_blank_in_str(clean)
-                    let new_cur = eol + 1 + target
-                    let _ = ed.buffers[ed.active_buf].buf.replace_range(eol, eol, ins, before, new_cur)
-                    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, new_cur)
-                } else {
-                    let sol = ed.buffers[ed.active_buf].buf.rope.line_to_byte(line)
-                    let ins = "$clean\n"
-                    let target = line_first_non_blank_in_str(clean)
-                    let new_cur = sol + target
-                    let _ = ed.buffers[ed.active_buf].buf.replace_range(sol, sol, ins, before, new_cur)
-                    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, new_cur)
-                }
-            } else {
-                let line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
-                let line_end = ed.buffers[ed.active_buf].buf.rope.line_end_byte(line)
-                let ins_at: u64 = if ch == 112 && ed.cursor < line_end {
-                    ed.buffers[ed.active_buf].buf.rope.next_char_boundary(ed.cursor)
-                } else {
-                    ed.cursor
-                }
-                let end_cur = ins_at + payload.len()
-                let _ = ed.buffers[ed.active_buf].buf.replace_range(ins_at, ins_at, payload, before, end_cur)
-                ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, ed.buffers[ed.active_buf].buf.rope.prev_char_boundary(end_cur))
-            }
-            update_desired_col(mut ed)
-            refresh_search_marks(mut ed)
+            paste_register_payload(mut ed, text, linewise, after, cnt)
             finish_edit_recording(mut ed)
         }
         clear_pending(mut ed)
@@ -2333,6 +2387,16 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "set nornu" || cmd == "set norelativenumber" {
         ed.options.relativenumber = false
+        return .None
+    }
+    if cmd == "set clipboard=unnamedplus" || cmd == "set cb=unnamedplus" {
+        ed.options.clipboard_unnamed_plus = true
+        ed.set_message("Clipboard: unnamedplus", false)
+        return .None
+    }
+    if cmd == "set clipboard=" || cmd == "set clipboard=off" || cmd == "set cb=" || cmd == "set cb=off" {
+        ed.options.clipboard_unnamed_plus = false
+        ed.set_message("Clipboard: off", false)
         return .None
     }
     if cmd == "Plugins" || cmd == "plugins" {

@@ -8,6 +8,13 @@ pub enum ThemeChoice {
     Ansi,
 }
 
+/// System clipboard integration mode (`editor.clipboard`).
+@derive(std.Eq, std.Show, Copy)
+pub enum ClipboardMode {
+    Off,
+    UnnamedPlus,
+}
+
 /// Custom language server command configured under `[lsp.<lang>]`.
 @derive(std.Eq, std.Show)
 pub struct LspServerConfig {
@@ -92,6 +99,7 @@ pub struct Settings {
     pub expandtab: bool,
     pub scrolloff: u64,
     pub eob: str,
+    pub clipboard: ClipboardMode,
     pub theme: ThemeChoice,
     pub lsp_servers: Map<str, LspServerConfig>,
     pub normal_keymaps: Vec<KeymapEntry>,
@@ -109,6 +117,7 @@ pub fn Settings.default() -> Settings {
         expandtab: true,
         scrolloff: 3,
         eob: "~",
+        clipboard: .Off,
         theme: .Dark,
         lsp_servers: Map.new<str, LspServerConfig>(),
         normal_keymaps: [],
@@ -226,6 +235,15 @@ priv fn parse_editor_section(mut settings: Settings, val: toml.Value) fails { Er
                 fail Error { message: "editor.eob must be empty or a single character" }
             }
             settings.eob = s
+        } else if entry.key == "clipboard" {
+            let mode = expect_str("editor.clipboard", entry.value)?
+            if mode.is_empty() || mode == "off" {
+                settings.clipboard = .Off
+            } else if mode == "unnamedplus" {
+                settings.clipboard = .UnnamedPlus
+            } else {
+                fail Error { message: "unknown editor.clipboard '$mode' (expected '', 'off', or 'unnamedplus')" }
+            }
         } else if entry.key == "theme" {
             let name = expect_str("editor.theme", entry.value)?
             if name == "dark" {

@@ -505,3 +505,39 @@ test "paste_text normalizes line endings avoids auto-indent syncs viewport and w
     assert ed5.mode == .SearchForward
     assert ed5.cmdline == "alpha beta"
 }
+
+test "system clipboard registers unnamedplus and black-hole register" {
+    // Explicit "+yy queues clipboard write and "+p emits ClipboardRead
+    let ed = Editor.from_str("hello world\nsecond\n", .None)
+    let _ = ed.feed_keys("\"+yy")
+    assert ed.take_clipboard_write() == .Some("hello world\n")
+    assert ed.take_clipboard_write() == .None
+
+    let req = ed.feed_keys("\"+p")
+    assert req == .ClipboardRead { after: true, count: 1, reg: 43 }
+    // Empty external read falls back to stored "+ register (linewise)
+    ed.paste_clipboard("", true, 1, 43)
+    assert ed.text() == "hello world\nhello world\nsecond\n"
+
+    // External clipboard text overrides and pastes charwise
+    let ed2 = Editor.from_str("ab", .None)
+    let req2 = ed2.feed_keys("\"+p")
+    assert req2 == .ClipboardRead { after: true, count: 1, reg: 43 }
+    ed2.paste_clipboard("XYZ", true, 1, 43)
+    assert ed2.text() == "aXYZb"
+
+    // :set clipboard=unnamedplus syncs plain yy/dd to clipboard and routes p to ClipboardRead
+    let ed3 = Editor.from_str("one\ntwo\n", .None)
+    let _ = ed3.feed_keys(":set clipboard=unnamedplus<CR>")
+    assert ed3.options.clipboard_unnamed_plus
+    let _ = ed3.feed_keys("yy")
+    assert ed3.take_clipboard_write() == .Some("one\n")
+    let req3 = ed3.feed_keys("p")
+    assert req3 == .ClipboardRead { after: true, count: 1, reg: 43 }
+
+    // Black-hole register "_dd does not overwrite unnamed register or clipboard
+    let _ = ed3.feed_keys("\"_dd")
+    assert ed3.take_clipboard_write() == .None
+    assert ed3.register_text(34) == "one\n"
+    assert ed3.text() == "two\n"
+}

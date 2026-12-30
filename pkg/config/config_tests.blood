@@ -8,6 +8,7 @@ test "empty config produces default settings" {
     assert s.expandtab
     assert s.scrolloff == 3
     assert s.eob == "~"
+    assert s.clipboard == .Off
     assert s.theme == .Dark
     assert s.normal_keymaps.is_empty()
     assert s.plugins.is_empty()
@@ -27,6 +28,7 @@ tabstop = 2
 expandtab = false
 scrolloff = 5
 eob = " "
+clipboard = "unnamedplus"
 theme = "light"
 
 [lsp.blood]
@@ -72,6 +74,7 @@ show_numbers = true
     assert !s.expandtab
     assert s.scrolloff == 5
     assert s.eob == " "
+    assert s.clipboard == .UnnamedPlus
     assert s.theme == .Light
 
     let blood_lsp = s.lsp_servers.lookup("blood")
@@ -104,6 +107,9 @@ test "invalid config returns descriptive errors" {
 
     let bad_theme = try parse_settings("[editor]\ntheme = \"neon\"")
     assert bad_theme.is_err()
+
+    let bad_clip = try parse_settings("[editor]\nclipboard = \"invalid\"")
+    assert bad_clip.is_err()
 
     let bad_ts = try parse_settings("[editor]\ntabstop = 0")
     assert bad_ts.is_err()

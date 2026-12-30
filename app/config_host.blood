@@ -69,6 +69,7 @@ pub fn apply_settings_to_editor(settings: bvim.config.Settings, mut ed: bvim.cor
     ed.options.expandtab = settings.expandtab
     ed.options.scrolloff = settings.scrolloff
     ed.options.eob = eob_scalar(settings.eob)
+    ed.options.clipboard_unnamed_plus = settings.clipboard == .UnnamedPlus
 }
 
 /// Load `config.toml` if present; on invalid TOML keep last-good settings and show a status error.

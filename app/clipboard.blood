@@ -1,0 +1,119 @@
+namespace bvim
+
+priv const MAX_OSC52_BYTES: u64 = 100_000
+priv const CLIPBOARD_TIMEOUT_NS: u64 = 1_000_000_000
+
+/// Available native OS clipboard CLI provider.
+@derive(std.Eq, std.Show, Copy)
+pub enum NativeClipboard {
+    None,
+    WlClipboard,
+    Xclip,
+    Xsel,
+    Pbcopy,
+}
+
+/// Pure RFC 4648 Base64 encoder for OSC 52 clipboard payloads.
+pub fn base64_encode(data: [u8]) -> str {
+    let table = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let n = data.len()
+    let out = std.bytes.Bytes.with_capacity(((n + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < n {
+        let b0: u8 = data[i]
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1: u8 = if has1 { data[i + 1] } else { 0 }
+        let b2: u8 = if has2 { data[i + 2] } else { 0 }
+        out.push_byte(table[(b0 >> 2).to_u64()])
+        out.push_byte(table[(((b0 & 0x03) << 4) | (b1 >> 4)).to_u64()])
+        out.push_byte(if has1 { table[(((b1 & 0x0F) << 2) | (b2 >> 6)).to_u64()] } else { 61 })
+        out.push_byte(if has2 { table[(b2 & 0x3F).to_u64()] } else { 61 })
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+/// Build an OSC 52 clipboard-write escape sequence (wrapped for `$TMUX` passthrough when set).
+/// Returns an empty string if `text` exceeds `MAX_OSC52_BYTES`.
+pub fn osc52_sequence(text: str, in_tmux: bool) -> str {
+    let raw = std.bytes.of_str(text)
+    if raw.len() > MAX_OSC52_BYTES {
+        return ""
+    }
+    let encoded = base64_encode(raw.view_of())
+    let seq = "\x1b]52;c;$encoded\x07"
+    if in_tmux { "\x1bPtmux;\x1b$seq\x1b\\" } else { seq }
+}
+
+priv fn command_in_path(prog: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path_env) = std.sys.Env.var("PATH") else {
+        return false
+    }
+    for dir in path_env.split(":") {
+        if !dir.is_empty() && (std.sys.Fs.exists(std.path.join(dir, prog)) ?? false) {
+            return true
+        }
+    }
+    false
+}
+
+/// Detect the preferred native OS clipboard CLI tool without spawning subprocesses.
+pub fn detect_native_clipboard() -> NativeClipboard needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(w) && !w.is_empty()
+        && command_in_path("wl-copy") && command_in_path("wl-paste") {
+        return .WlClipboard
+    }
+    if std.sys.Env.var("DISPLAY") is .Some(d) && !d.is_empty() {
+        if command_in_path("xclip") {
+            return .Xclip
+        }
+        if command_in_path("xsel") {
+            return .Xsel
+        }
+    }
+    if command_in_path("pbcopy") && command_in_path("pbpaste") {
+        return .Pbcopy
+    }
+    .None
+}
+
+/// Write `text` to the native OS clipboard tool, if available.
+pub fn write_native_clipboard(prov: NativeClipboard, text: str) -> bool needs { std.sys.Process } {
+    let (prog, args): (str, Vec<str>) = match prov {
+        .None => return false,
+        .WlClipboard => ("wl-copy", []),
+        .Xclip => ("xclip", ["-selection", "clipboard"]),
+        .Xsel => ("xsel", ["--clipboard", "--input"]),
+        .Pbcopy => ("pbcopy", []),
+    }
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    cmd.timeout_ns = CLIPBOARD_TIMEOUT_NS
+    let .Ok(child) = (try std.sys.spawn_stdin(cmd)) else {
+        return false
+    }
+    let bytes = std.bytes.of_str(text)
+    let wrote_ok = (try child.write_all(bytes.view_of())).is_ok()
+    child.close_stdin()
+    match try child.close() {
+        .Ok(out) => wrote_ok && !out.timed_out && out.status == (std.sys.Exit.Code { code: 0 }),
+        .Err(_) => false,
+    }
+}
+
+/// Read text from the native OS clipboard tool, if available.
+pub fn read_native_clipboard(prov: NativeClipboard) -> Option<str> needs { std.sys.Process } {
+    let (prog, args): (str, Vec<str>) = match prov {
+        .None => return .None,
+        .WlClipboard => ("wl-paste", ["--no-newline"]),
+        .Xclip => ("xclip", ["-selection", "clipboard", "-o"]),
+        .Xsel => ("xsel", ["--clipboard", "--output"]),
+        .Pbcopy => ("pbpaste", []),
+    }
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    cmd.timeout_ns = CLIPBOARD_TIMEOUT_NS
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if res is .Some(out) && !out.timed_out { .Some(out.stdout) } else { .None }
+}

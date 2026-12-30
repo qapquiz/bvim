@@ -617,3 +617,19 @@ test "bracketed multiline paste with CR and CRLF renders as separate indented li
     assert grid_row_text(g, 1).contains("  second")
     assert grid_row_text(g, 2).contains("    third")
 }
+
+test "base64 and osc52 sequence encoding" {
+    let b1 = std.bytes.of_str("hello")
+    assert base64_encode(b1.view_of()) == "aGVsbG8="
+    let b2 = std.bytes.of_str("Man")
+    assert base64_encode(b2.view_of()) == "TWFu"
+    let b3 = std.bytes.of_str("Ma")
+    assert base64_encode(b3.view_of()) == "TWE="
+    let b4 = std.bytes.of_str("M")
+    assert base64_encode(b4.view_of()) == "TQ=="
+
+    let plain = osc52_sequence("hello", false)
+    assert plain == "\x1b]52;c;aGVsbG8=\x07"
+    let tmux = osc52_sequence("hello", true)
+    assert tmux == "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\"
+}

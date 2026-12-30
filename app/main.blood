@@ -52,6 +52,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let term_focused: bool = false
         let term_insert: bool = true
         let term_ctrl_bslash: bool = false
+        let clip_provider = detect_native_clipboard()
+        let in_tmux = std.sys.Env.var("TMUX") is .Some(tv) && !tv.is_empty()
         let last_shape = cursor_shape_for_mode(ed.mode)
         let _ = host.set_cursor_shape(last_shape)
 
@@ -449,6 +451,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                             let state = if cfg_rt.settings.format.format_on_save { "ON" } else { "OFF" }
                                             ed.set_message("Format on save: $state", false)
                                         },
+                                        .ClipboardRead { after, count, reg } => {
+                                            let sys_text = read_native_clipboard(clip_provider) ?? ""
+                                            ed.paste_clipboard(sys_text, after, count, reg)
+                                        },
                                         .Open { path } => {
                                             open_file_into(mut ed, path)
                                             plugin_mgr.broadcast_event("BufOpen", build_plugin_context(ed))
@@ -480,6 +486,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                                 break
                                             }
                                         },
+                                    }
+                                    if ed.take_clipboard_write() is .Some(clip_text) {
+                                        let osc = osc52_sequence(clip_text, in_tmux)
+                                        if !osc.is_empty() {
+                                            let osc_b = std.bytes.of_str(osc)
+                                            let _ = host.write(osc_b.view_of())
+                                        }
+                                        let _ = write_native_clipboard(clip_provider, clip_text)
                                     }
                                     if !running {
                                         break
