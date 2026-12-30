@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 env:
-  BLOOD_VERSION: "0.0.26"
+  BLOOD_VERSION: "0.0.28"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
