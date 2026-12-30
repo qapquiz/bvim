@@ -270,4 +270,11 @@ test "rich completion items and signature help parsing" {
 
     assert parse_signature_help_result("null") is .None
     assert parse_signature_help_result("{\"signatures\":[]}") is .None
+
+    assert server_for_language("py") == .Some(("ty", ["server"]))
+    assert server_for_language("python") == .Some(("ty", ["server"]))
+    assert lsp_language_id("py") == "python"
+    assert lsp_language_id("rs") == "rust"
+    assert lsp_language_id("ts") == "typescript"
+    assert lsp_language_id("blood") == "blood"
 }
