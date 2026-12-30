@@ -1,0 +1,165 @@
+namespace bvim.core
+
+/// Rectangular selection bounds for Visual-Block (`<C-v>`) mode.
+@derive(std.Eq, std.Show, Copy)
+pub struct BlockRect {
+    pub start_line: u64,
+    pub end_line: u64,
+    pub start_col: u64,
+    pub end_col: u64,
+    pub extend_eol: bool,
+}
+
+/// Active multi-line insert state for Visual-Block `I`, `A`, and `c`.
+@derive(std.Eq, std.Show, Copy)
+pub struct PendingBlockInsert {
+    pub start_line: u64,
+    pub end_line: u64,
+    pub col: u64,
+    pub append_eol: bool,
+    pub is_append: bool,
+    pub insert_start_byte: u64,
+}
+
+/// Convert a 0-based char column on `line_s` (starting at `line_start`) to a byte offset.
+pub fn char_col_to_byte(line_s: str, line_start: u64, col: u64) -> u64 {
+    let i: u64 = 0
+    let c: u64 = 0
+    while i < line_s.len() && c < col {
+        let d = std.text.decode_char(line_s, i)
+        i += d.len
+        c += 1
+    }
+    line_start + i
+}
+
+/// Count UTF-8 characters in `line_s`.
+pub fn line_char_count(line_s: str) -> u64 {
+    let i: u64 = 0
+    let c: u64 = 0
+    while i < line_s.len() {
+        let d = std.text.decode_char(line_s, i)
+        i += d.len
+        c += 1
+    }
+    c
+}
+
+/// Compute the byte span `[start, end)` selected by `rect` on a single `line_s`.
+pub fn block_line_byte_span(line_s: str, line_start: u64, rect: BlockRect) -> (u64, u64) {
+    let s = char_col_to_byte(line_s, line_start, rect.start_col)
+    let e: u64 = if rect.extend_eol {
+        line_start + line_s.len()
+    } else {
+        char_col_to_byte(line_s, line_start, rect.end_col + 1)
+    }
+    (s, e)
+}
+
+/// Return the line-comment token for `path` based on its file extension or basename.
+pub fn comment_prefix_for_path(path: Option<str>) -> str {
+    let .Some(p) = path else {
+        return "//"
+    }
+    let out = std.bytes.Bytes.with_capacity(p.len())
+    let i: u64 = 0
+    while i < p.len() {
+        let b = p.byte(i)
+        out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+        i += 1
+    }
+    let lower = out.to_str() ?? p.clone()
+    if lower.ends_with(".py")
+        || lower.ends_with(".sh")
+        || lower.ends_with(".bash")
+        || lower.ends_with(".zsh")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".toml")
+        || lower.ends_with(".rb")
+        || lower.ends_with(".pl")
+        || lower.ends_with(".conf")
+        || lower.ends_with(".ini")
+        || lower.ends_with("makefile")
+        || lower.ends_with("dockerfile") {
+        return "#"
+    }
+    if lower.ends_with(".sql") || lower.ends_with(".lua") || lower.ends_with(".hs") || lower.ends_with(".elm") {
+        return "--"
+    }
+    if lower.ends_with(".vim") {
+        return "\""
+    }
+    if lower.ends_with(".lisp") || lower.ends_with(".clj") || lower.ends_with(".scm") || lower.ends_with(".asm") {
+        return ";"
+    }
+    "//"
+}
+
+/// Toggle line comments across `start_line ..= end_line` using Neovim-compatible semantics:
+/// ignore blank lines when deciding comment vs. uncomment, uncomment if all non-blank lines
+/// start with `prefix`, otherwise comment at the minimum non-blank indentation as one undo group.
+pub fn toggle_comment_lines(mut ed: Editor, start_line: u64, end_line: u64) {
+    let lc = ed.buffers[ed.active_buf].buf.rope.line_count()
+    let l0 = clamp_line(start_line, lc)
+    let l1 = clamp_line(end_line, lc)
+    let lo = if l0 <= l1 { l0 } else { l1 }
+    let hi = if l0 <= l1 { l1 } else { l0 }
+
+    let prefix = comment_prefix_for_path(ed.buffers[ed.active_buf].path)
+    let non_blank: u64 = 0
+    let all_commented: bool = true
+    let min_indent: u64 = 0
+
+    let ln = lo
+    while ln <= hi {
+        let line_s = ed.buffers[ed.active_buf].buf.rope.line_str(ln)
+        let ws = leading_whitespace(line_s).len()
+        if ws < line_s.len() {
+            if non_blank == 0 || ws < min_indent {
+                min_indent = ws
+            }
+            non_blank += 1
+            let rest_v: view str = line_s[ws..line_s.len()]
+            if !rest_v.to_owned().starts_with(prefix) {
+                all_commented = false
+            }
+        }
+        ln += 1
+    }
+
+    let before = ed.cursor
+    ed.buffers[ed.active_buf].buf.begin_group(before)
+
+    if non_blank == 0 {
+        let sol = ed.buffers[ed.active_buf].buf.rope.line_to_byte(lo)
+        let ins = "$prefix "
+        let _ = ed.buffers[ed.active_buf].buf.replace_range(sol, sol, ins, before, sol + ins.len())
+    } else {
+        let ins = "$prefix "
+        let i = lo
+        while i <= hi {
+            let line_s = ed.buffers[ed.active_buf].buf.rope.line_str(i)
+            let ws = leading_whitespace(line_s).len()
+            if ws < line_s.len() {
+                let sol = ed.buffers[ed.active_buf].buf.rope.line_to_byte(i)
+                if all_commented {
+                    let rem_len = prefix.len()
+                    if ws + rem_len < line_s.len() && line_s.byte(ws + rem_len) == 32 {
+                        rem_len += 1
+                    }
+                    let _ = ed.buffers[ed.active_buf].buf.replace_range(sol + ws, sol + ws + rem_len, "", before, sol + ws)
+                } else {
+                    let _ = ed.buffers[ed.active_buf].buf.replace_range(sol + min_indent, sol + min_indent, ins, before, sol + min_indent)
+                }
+            }
+            i += 1
+        }
+    }
+
+    let first_nb = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, lo)
+    ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, first_nb)
+    ed.buffers[ed.active_buf].buf.commit_group(ed.cursor)
+    update_desired_col(mut ed)
+    refresh_search_marks(mut ed)
+}

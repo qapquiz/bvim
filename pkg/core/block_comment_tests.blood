@@ -1,0 +1,81 @@
+namespace bvim.core
+
+test "visual block mode supports delete yank blockwise paste replace insert append and change" {
+    // 1. <C-v> rectangular delete and single-step undo
+    let ed = Editor.from_str("abcd\nefgh\nijkl\n", .None)
+    let _ = ed.feed_keys("l<C-v>2jl")
+    assert ed.mode == .VisualBlock
+    assert ed.visual_block_rect() == .Some(BlockRect {
+        start_line: 0,
+        end_line: 2,
+        start_col: 1,
+        end_col: 2,
+        extend_eol: false,
+    })
+    let _ = ed.feed_keys("d")
+    assert ed.mode == .Normal
+    assert ed.text() == "ad\neh\nil\n"
+    let _ = ed.feed_keys("u")
+    assert ed.text() == "abcd\nefgh\nijkl\n"
+
+    // 2. <C-v> yank + blockwise paste
+    let ed2 = Editor.from_str("1234\n5678\n", .None)
+    let _ = ed2.feed_keys("<C-v>jly")
+    assert ed2.mode == .Normal
+    let _ = ed2.feed_keys("$$p")
+    assert ed2.text() == "123412\n567856\n"
+
+    // 3. <C-v>I multi-line insert with single-step undo
+    let ed3 = Editor.from_str("alpha\nbeta\ngamma\n", .None)
+    let _ = ed3.feed_keys("<C-v>2jIpub <Esc>")
+    assert ed3.mode == .Normal
+    assert ed3.text() == "pub alpha\npub beta\npub gamma\n"
+    let _ = ed3.feed_keys("u")
+    assert ed3.text() == "alpha\nbeta\ngamma\n"
+
+    // 4. <C-v>$A append at end of ragged lines
+    let ed4 = Editor.from_str("a\nbbb\ncc\n", .None)
+    let _ = ed4.feed_keys("<C-v>2j$$A;<Esc>")
+    assert ed4.text() == "a;\nbbb;\ncc;\n"
+
+    // 5. <C-v>c change block and <C-v>r replace block chars
+    let ed5 = Editor.from_str("foo_1\nfoo_2\n", .None)
+    let _ = ed5.feed_keys("<C-v>j2lcbar<Esc>")
+    assert ed5.text() == "bar_1\nbar_2\n"
+
+    let ed6 = Editor.from_str("abcd\nefgh\n", .None)
+    let _ = ed6.feed_keys("l<C-v>jlrX")
+    assert ed6.text() == "aXXd\neXXh\n"
+}
+
+test "commenting supports gcc gc-motion visual gc and leader slash across filetypes" {
+    // 1. Blood/C-like (`//`): gcc and <Space>/ toggle + dot-repeat + undo
+    let ed = Editor.from_str("    let x = 1\n    let y = 2\n", .Some("demo.blood"))
+    let _ = ed.feed_keys("gcc")
+    assert ed.text() == "    // let x = 1\n    let y = 2\n"
+    let _ = ed.feed_keys("gcc")
+    assert ed.text() == "    let x = 1\n    let y = 2\n"
+
+    // <Space>/ toggles current line; 2<Space>/ toggles 2 lines; dot repeats
+    let _ = ed.feed_keys("<Space>/")
+    assert ed.text() == "    // let x = 1\n    let y = 2\n"
+    let _ = ed.feed_keys("j.")
+    assert ed.text() == "    // let x = 1\n    // let y = 2\n"
+    let _ = ed.feed_keys("gg2<Space>/")
+    assert ed.text() == "    let x = 1\n    let y = 2\n"
+
+    // 2. Python (`#`): mixed indentation aligns comment to minimum indent and skips blank lines
+    let py = Editor.from_str("  def f():\n      return 1\n\n  x = 2\n", .Some("app.py"))
+    let _ = py.feed_keys("gc3j")
+    assert py.text() == "  # def f():\n  #     return 1\n\n  # x = 2\n"
+    let _ = py.feed_keys("V3j<Space>/")
+    assert py.text() == "  def f():\n      return 1\n\n  x = 2\n"
+
+    // 3. Visual-Block `<Space>/` and Visual `gc` on SQL (`--`)
+    let sql = Editor.from_str("SELECT 1\nFROM t\n", .Some("q.sql"))
+    let _ = sql.feed_keys("<C-v>j<Space>/")
+    assert sql.mode == .Normal
+    assert sql.text() == "-- SELECT 1\n-- FROM t\n"
+    let _ = sql.feed_keys("Vjgc")
+    assert sql.text() == "SELECT 1\nFROM t\n"
+}

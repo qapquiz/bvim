@@ -285,6 +285,7 @@ priv fn encode_mode(m: Mode) -> u8 {
         .Insert => 1,
         .Visual => 2,
         .VisualLine => 3,
+        .VisualBlock => 7,
         .Command => 4,
         .SearchForward => 5,
         .SearchBackward => 5,

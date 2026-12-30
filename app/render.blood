@@ -49,6 +49,7 @@ priv fn style_for_mode(mode: bvim.core.Mode, palette: Palette) -> terminal.Style
         .Insert => palette.status_insert,
         .Visual => palette.status_visual,
         .VisualLine => palette.status_visual,
+        .VisualBlock => palette.status_visual,
         .Command => palette.status_command,
         .SearchForward => palette.status_command,
         .SearchBackward => palette.status_command,
@@ -630,6 +631,7 @@ priv fn render_pane(
     }
     let cur_pos = ed.buffers[buf_idx].buf.rope.byte_to_position(clamped_cur)
     let vis_opt: Option<bvim.core.Range> = if is_active { ed.visual_range() } else { .None }
+    let block_opt: Option<bvim.core.BlockRect> = if is_active { ed.visual_block_rect() } else { .None }
 
     let vis_start_byte = ed.buffers[buf_idx].buf.rope.line_to_byte(win_top)
     let last_vis_line = win_top + text_rows
@@ -704,11 +706,19 @@ priv fn render_pane(
         let line_text = ed.buffers[buf_idx].buf.rope.line_str(line_idx)
         bvim.highlight.lex_line_into(mut lexer, line_text, mut syn_spans)
         let i: u64 = 0
+        let char_col: u64 = 0
         let col_offset: u64 = 0
         while i < line_text.len() && col_offset < text_w {
             let d = std.text.decode_char(line_text, i)
             let abs_byte = line_start + i
-            let in_sel = match vis_opt {
+            let in_block = match block_opt {
+                .Some(br) => line_idx >= br.start_line
+                    && line_idx <= br.end_line
+                    && char_col >= br.start_col
+                    && (br.extend_eol || char_col <= br.end_col),
+                .None => false,
+            }
+            let in_sel = in_block || match vis_opt {
                 .Some(vr) => abs_byte >= vr.start && abs_byte < vr.end,
                 .None => false,
             }
@@ -743,6 +753,7 @@ priv fn render_pane(
                 col_offset = if next_x > text_x { next_x - text_x } else { col_offset + 1 }
             }
             i += d.len
+            char_col += 1
         }
         screen_row += 1
     }
