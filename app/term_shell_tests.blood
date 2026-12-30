@@ -633,3 +633,17 @@ test "base64 and osc52 sequence encoding" {
     let tmux = osc52_sequence("hello", true)
     assert tmux == "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\"
 }
+
+test "render_editor shows live substitute preview highlight and match summary badge" {
+    let ed = bvim.core.Editor.from_str("foo bar foo\nfoo\n", .Some("demo.blood"))
+    ed.set_viewport(8, 60)
+    let _ = ed.feed_keys(":%s/foo/baz/g")
+    let g = terminal.new_grid(60, 10)
+    let pal = dark_palette()
+    render_editor(mut g, ed, pal)
+    let cmd_row = grid_row_text(g, 9)
+    assert cmd_row.contains(":%s/foo/baz/g")
+    assert cmd_row.contains("[3 matches on 2 lines]")
+    // Gutter width is 5 for 2 lines, so "foo" starts at col 5 and should have search/preview style
+    assert terminal.cell_style(g, 5, 0) == pal.search
+}

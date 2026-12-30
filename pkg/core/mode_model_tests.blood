@@ -288,6 +288,7 @@ priv fn encode_mode(m: Mode) -> u8 {
         .Command => 4,
         .SearchForward => 5,
         .SearchBackward => 5,
+        .ConfirmSubstitute => 6,
     }
 }
 

@@ -2,6 +2,7 @@ namespace bvim.core
 
 pub const SEARCH_MARK_NS: u32 = 1
 pub const DIAG_MARK_NS: u32 = 2
+pub const SUBSTITUTE_MARK_NS: u32 = 3
 
 @derive(std.Eq, std.Show, Copy)
 pub enum Mode {
@@ -12,6 +13,7 @@ pub enum Mode {
     Command,
     SearchForward,
     SearchBackward,
+    ConfirmSubstitute,
 }
 
 pub fn Mode.label(m: Mode) -> str {
@@ -23,6 +25,7 @@ pub fn Mode.label(m: Mode) -> str {
         .Command => "COMMAND",
         .SearchForward => "SEARCH",
         .SearchBackward => "SEARCH",
+        .ConfirmSubstitute => "CONFIRM",
     }
 }
 
@@ -134,6 +137,7 @@ pub struct Editor {
     pub viewport_cols: u64,
     pub options: EditorOptions,
     pub cmdline: str,
+    pub sub_preview_summary: str,
     pub status_msg: str,
     pub status_is_err: bool,
     pub search_pattern: str,
@@ -158,6 +162,8 @@ pub struct Editor {
     priv macro_depth: u64,
     priv macro_steps: u64,
     priv pending_clipboard_write: Option<str>,
+    priv last_visual_lines: Option<(u64, u64)>,
+    priv confirm_sub: Option<ConfirmSubState>,
 }
 
 pub fn Editor.new() -> Editor {
@@ -186,6 +192,7 @@ pub fn Editor.from_str(text: str, path: Option<str>) -> Editor {
         viewport_cols: 80,
         options: EditorOptions {},
         cmdline: "",
+        sub_preview_summary: "",
         status_msg: "",
         status_is_err: false,
         search_pattern: "",
@@ -210,6 +217,8 @@ pub fn Editor.from_str(text: str, path: Option<str>) -> Editor {
         macro_depth: 0,
         macro_steps: 0,
         pending_clipboard_write: .None,
+        last_visual_lines: .None,
+        confirm_sub: .None,
     }
 }
 
@@ -777,6 +786,7 @@ pub fn Editor.handle_key(mut ed: Editor, key: KeyEvent) -> IoRequest {
         .Command => handle_cmdline(mut ed, key),
         .SearchForward => handle_cmdline(mut ed, key),
         .SearchBackward => handle_cmdline(mut ed, key),
+        .ConfirmSubstitute => handle_confirm_substitute(mut ed, key),
     }
     ed.sync_viewport()
     sync_active_window(mut ed)
@@ -2053,6 +2063,20 @@ priv fn handle_visual(mut ed: Editor, key: KeyEvent) -> IoRequest {
             update_desired_col(mut ed)
             return .None
         }
+        if ch == 58 {
+            // ':' in visual mode: save visual line range and pre-fill `'<,'>`
+            if ed.visual_range() is .Some(rng) {
+                let l0 = ed.buffers[ed.active_buf].buf.rope.byte_to_line(rng.start)
+                let end_byte = if rng.end > rng.start { rng.end - 1 } else { rng.start }
+                let l1 = ed.buffers[ed.active_buf].buf.rope.byte_to_line(end_byte)
+                ed.last_visual_lines = .Some((l0, l1))
+            }
+            ed.mode = .Command
+            ed.cmdline = "'<,'>"
+            clear_pending(mut ed)
+            refresh_substitute_preview(mut ed)
+            return .None
+        }
         // Visual operators: d, x, c, y, >, <
         if ch == 100 || ch == 120 || ch == 99 || ch == 121 || ch == 62 || ch == 60 {
             if ed.visual_range() is .Some(rng) {
@@ -2143,25 +2167,225 @@ priv fn handle_normal_visual_motion(mut ed: Editor, key: KeyEvent) -> bool {
     false
 }
 
+priv fn clear_substitute_preview(mut ed: Editor) {
+    ed.buffers[ed.active_buf].buf.marks.clear_namespace(SUBSTITUTE_MARK_NS)
+    ed.sub_preview_summary = ""
+}
+
+priv fn add_sub_preview_mark(mut ed: Editor, s: u64, e: u64) {
+    let end_hi = if e > s {
+        e
+    } else if s < ed.buffers[ed.active_buf].buf.rope.byte_len() {
+        ed.buffers[ed.active_buf].buf.rope.next_char_boundary(s)
+    } else {
+        s
+    }
+    let _ = ed.buffers[ed.active_buf].buf.marks.add(SUBSTITUTE_MARK_NS, s, end_hi, .SubstitutePreview, true)
+}
+
+priv fn refresh_substitute_preview(mut ed: Editor) {
+    ed.buffers[ed.active_buf].buf.marks.clear_namespace(SUBSTITUTE_MARK_NS)
+    ed.sub_preview_summary = ""
+    if ed.mode != .Command {
+        return
+    }
+    let cur_line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+    let lc = ed.buffers[ed.active_buf].buf.rope.line_count()
+    let .Some(spec) = parse_substitute_cmd(ed.cmdline, cur_line, lc, ed.last_visual_lines, ed.search_pattern) else {
+        return
+    }
+    if find_substitute_matches(ed.buffers[ed.active_buf].buf.rope, spec, MAX_SUB_PREVIEW_MATCHES) is .Ok(matches) {
+        for m in matches {
+            add_sub_preview_mark(mut ed, m.start, m.end)
+        }
+        ed.sub_preview_summary = if matches.is_empty() {
+            "0 matches"
+        } else {
+            format_sub_summary(matches, "match", "matches")
+        }
+    }
+}
+
+priv fn show_confirm_prompt(mut ed: Editor) {
+    ed.buffers[ed.active_buf].buf.marks.clear_namespace(SUBSTITUTE_MARK_NS)
+    let info: Option<(u64, u64, str)> = match ed.confirm_sub {
+        .Some(st) => {
+            if st.idx < st.matches.len() {
+                let m = st.matches[st.idx]
+                let s = (m.start.to_i64() + st.byte_delta).to_u64()
+                let e = (m.end.to_i64() + st.byte_delta).to_u64()
+                .Some((s, e, m.replacement.clone()))
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+    match info {
+        .Some((s, e, repl)) => {
+            add_sub_preview_mark(mut ed, s, e)
+            ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, s)
+            update_desired_col(mut ed)
+            ed.set_message("replace with '$repl' (y/n/a/q/l)?", false)
+        },
+        .None => finish_confirm_substitute(mut ed),
+    }
+}
+
+priv fn finish_confirm_substitute(mut ed: Editor) {
+    ed.buffers[ed.active_buf].buf.marks.clear_namespace(SUBSTITUTE_MARK_NS)
+    ed.mode = .Normal
+    let taken = std.mem.replace(mut ed.confirm_sub, .None)
+    if taken is .Some(st) {
+        ed.buffers[ed.active_buf].buf.commit_group(ed.cursor)
+        if st.replaced == 0 {
+            ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, st.original_cursor)
+            update_desired_col(mut ed)
+            ed.set_message("0 substitutions", false)
+        } else {
+            let word = if st.replaced == 1 { "substitution" } else { "substitutions" }
+            ed.set_message("${st.replaced} $word", false)
+        }
+        refresh_search_marks(mut ed)
+    }
+}
+
+priv fn apply_confirm_one(mut ed: Editor) {
+    let taken = std.mem.replace(mut ed.confirm_sub, .None)
+    let .Some(st) = move taken else {
+        return
+    }
+    if st.idx < st.matches.len() {
+        let m = st.matches[st.idx]
+        let s = (m.start.to_i64() + st.byte_delta).to_u64()
+        let e = (m.end.to_i64() + st.byte_delta).to_u64()
+        let before = ed.cursor
+        let _ = ed.buffers[ed.active_buf].buf.replace_range(s, e, m.replacement, before, s + m.replacement.len())
+        st.byte_delta += m.replacement.len().to_i64() - (e - s).to_i64()
+        st.replaced += 1
+        ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, s)
+        update_desired_col(mut ed)
+        st.idx += 1
+    }
+    ed.confirm_sub = .Some(move st)
+}
+
+priv fn handle_confirm_substitute(mut ed: Editor, key: KeyEvent) -> IoRequest {
+    if key.code == .Escape {
+        finish_confirm_substitute(mut ed)
+        return .None
+    }
+    if key.code is .Char { ch } && !key.ctrl && !key.alt {
+        if ch == 121 {
+            // 'y': replace this match and advance
+            apply_confirm_one(mut ed)
+            show_confirm_prompt(mut ed)
+            return .None
+        }
+        if ch == 110 {
+            // 'n': skip this match and advance
+            let taken = std.mem.replace(mut ed.confirm_sub, .None)
+            if taken is .Some(st) {
+                st.idx += 1
+                ed.confirm_sub = .Some(move st)
+            }
+            show_confirm_prompt(mut ed)
+            return .None
+        }
+        if ch == 108 {
+            // 'l': replace this match and stop
+            apply_confirm_one(mut ed)
+            finish_confirm_substitute(mut ed)
+            return .None
+        }
+        if ch == 97 {
+            // 'a': replace all remaining matches
+            while ed.confirm_sub is .Some(st) && st.idx < st.matches.len() {
+                apply_confirm_one(mut ed)
+            }
+            finish_confirm_substitute(mut ed)
+            return .None
+        }
+        if ch == 113 {
+            // 'q': stop confirming
+            finish_confirm_substitute(mut ed)
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn execute_substitute(mut ed: Editor, spec: SubSpec) {
+    match find_substitute_matches(ed.buffers[ed.active_buf].buf.rope, spec, 0) {
+        .Err(emsg) => {
+            ed.set_message(emsg, true)
+        },
+        .Ok(matches) => {
+            if matches.is_empty() {
+                ed.set_message("Pattern not found: ${spec.pattern}", true)
+                return
+            }
+            if spec.count_only {
+                ed.set_message(format_sub_summary(matches, "match", "matches"), false)
+                return
+            }
+            if spec.confirm {
+                let orig = ed.cursor
+                ed.buffers[ed.active_buf].buf.begin_group(orig)
+                ed.confirm_sub = .Some(ConfirmSubState {
+                    matches: move matches,
+                    idx: 0,
+                    replaced: 0,
+                    byte_delta: 0,
+                    original_cursor: orig,
+                })
+                ed.mode = .ConfirmSubstitute
+                show_confirm_prompt(mut ed)
+                return
+            }
+            let summary = format_sub_summary(matches, "substitution", "substitutions")
+            let before = ed.cursor
+            let last_line = matches[matches.len() - 1].line
+            ed.buffers[ed.active_buf].buf.begin_group(before)
+            let i = matches.len()
+            while i > 0 {
+                i -= 1
+                let m = matches[i]
+                let _ = ed.buffers[ed.active_buf].buf.replace_range(m.start, m.end, m.replacement, before, m.start)
+            }
+            let new_cur = line_first_non_blank(ed.buffers[ed.active_buf].buf.rope, clamp_line(last_line, ed.buffers[ed.active_buf].buf.rope.line_count()))
+            ed.cursor = clamp_normal_cursor(ed.buffers[ed.active_buf].buf.rope, new_cur)
+            ed.buffers[ed.active_buf].buf.commit_group(ed.cursor)
+            update_desired_col(mut ed)
+            refresh_search_marks(mut ed)
+            ed.set_message(summary, false)
+        },
+    }
+}
+
 priv fn handle_cmdline(mut ed: Editor, key: KeyEvent) -> IoRequest {
     if key.code == .Escape {
         ed.cmdline = ""
+        clear_substitute_preview(mut ed)
         ed.mode = .Normal
         return .None
     }
     if key.code == .Backspace {
         if ed.cmdline.is_empty() {
+            clear_substitute_preview(mut ed)
             ed.mode = .Normal
         } else {
             let cut = ed.cmdline.floor_char_boundary(ed.cmdline.len() - 1)
             let v: view str = ed.cmdline[0..cut]
             ed.cmdline = v.to_owned()
+            refresh_substitute_preview(mut ed)
         }
         return .None
     }
     if key.code == .Enter {
         let input = std.mem.replace(mut ed.cmdline, "")
         let was_mode = ed.mode
+        clear_substitute_preview(mut ed)
         ed.mode = .Normal
         ed.set_message("", false)
         if was_mode == .Command {
@@ -2179,6 +2403,7 @@ priv fn handle_cmdline(mut ed: Editor, key: KeyEvent) -> IoRequest {
     }
     if key.code is .Char { ch } && !key.ctrl && !key.alt {
         ed.cmdline.push(scalar_to_str(ch))
+        refresh_substitute_preview(mut ed)
     }
     .None
 }
@@ -2407,6 +2632,12 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "FormatToggle" {
         return .ToggleFormatOnSave
+    }
+    let cur_line = ed.buffers[ed.active_buf].buf.rope.byte_to_line(ed.cursor)
+    let lc = ed.buffers[ed.active_buf].buf.rope.line_count()
+    if parse_substitute_cmd(cmd, cur_line, lc, ed.last_visual_lines, ed.search_pattern) is .Some(spec) {
+        execute_substitute(mut ed, spec)
+        return .None
     }
     let (pname, pargs) = split_ex_command_name(cmd)
     .PluginCommand { name: pname, args: pargs }

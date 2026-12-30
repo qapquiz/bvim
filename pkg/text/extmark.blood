@@ -14,6 +14,7 @@ pub enum MarkKind {
     GitChange,
     GitDelete,
     Selection,
+    SubstitutePreview,
     User,
 }
 

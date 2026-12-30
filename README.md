@@ -305,7 +305,7 @@ See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete 
 | **File Explorer (`mini.files`)** | `<Space>ee` (from cwd), `<Space>ef` / `-` / `:Ex` (from current file), `j/k` move, `l`/`Enter` open/drill, `h`/`-` parent, `v`/`s` split, `a` create, `r` rename, `d` delete, `H` hidden, `q`/`<Esc>` close |
 | **LSP** | `K` / `:Hover`, `gd` / `:Def`, `gr` / `:Refs` (find references), `<C-n>` / `<C-Space>` (Insert completion), `]d` / `[d` (next/prev diagnostic) |
 | **Formatter** | `<Space>fm` / `:Format` / `:fmt` (format active buffer), `:FormatToggle` (toggle format-on-save), `:w!` (save without formatting) |
-| **Search & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set clipboard=unnamedplus\|off`, `:set theme=light\|dark\|ansi`, `:reload` |
+| **Search, Substitute & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:[range]s/pat/repl/[g][i][c][n]` (with live preview & `:'<,'>s`), `:w [file]`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set clipboard=unnamedplus\|off`, `:set theme=light\|dark\|ansi`, `:reload` |
 | **Embedded Terminal** | `:term [cmd]` / `:terminal [cmd]`, `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close), `<Esc>` (focus editor) |
 | **Plugins** | `:Plugins` (list loaded plugins & commands), plus any plugin-registered `:Command [args]` (e.g. `:WordCount`, `:SortLines`) |
 

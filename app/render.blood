@@ -52,6 +52,7 @@ priv fn style_for_mode(mode: bvim.core.Mode, palette: Palette) -> terminal.Style
         .Command => palette.status_command,
         .SearchForward => palette.status_command,
         .SearchBackward => palette.status_command,
+        .ConfirmSubstitute => palette.status_command,
     }
 }
 
@@ -74,7 +75,7 @@ priv fn style_for_syntax_tone(tone: syntax.Tone, palette: Palette) -> terminal.S
 
 priv fn byte_in_search(byte_off: u64, marks: Vec<bvim.text.Extmark>) -> bool {
     for m in marks {
-        if m.kind == .SearchMatch && byte_off >= m.start && byte_off < m.end {
+        if (m.kind == .SearchMatch || m.kind == .SubstitutePreview) && byte_off >= m.start && byte_off < m.end {
             return true
         }
     }
@@ -200,6 +201,13 @@ pub fn render_editor_full(
         }
         let prompt = "$prefix${ed.cmdline}"
         let _ = terminal.put_str_clipped(mut g, 0, cmd_row, cols, prompt, palette.cmdline)
+        if ed.mode == .Command && !ed.sub_preview_summary.is_empty() {
+            let badge = " [${ed.sub_preview_summary}]"
+            if cols > prompt.len() + badge.len() + 1 {
+                let bx = cols - badge.len()
+                let _ = terminal.put_str_clipped(mut g, bx, cmd_row, badge.len(), badge, palette.info_msg)
+            }
+        }
         let cx: u64 = if prompt.len() < cols { prompt.len() } else { cols - 1 }
         terminal.set_cursor(mut g, cx, cmd_row, true)
     } else {

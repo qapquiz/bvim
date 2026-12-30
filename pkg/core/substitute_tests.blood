@@ -1,0 +1,81 @@
+namespace bvim.core
+
+test "ex substitute supports current line percent visual range custom delimiter captures and flags" {
+    // 1. Current line (first match only vs /g)
+    let ed = Editor.from_str("foo bar foo\nfoo baz foo\n", .None)
+    let _ = ed.feed_keys(":s/foo/qux/<CR>")
+    assert ed.text() == "qux bar foo\nfoo baz foo\n"
+    let _ = ed.feed_keys("u")
+    assert ed.text() == "foo bar foo\nfoo baz foo\n"
+
+    // 2. Whole-file %s with /g and single-step undo
+    let _ = ed.feed_keys(":%s/foo/qux/g<CR>")
+    assert ed.text() == "qux bar qux\nqux baz qux\n"
+    assert ed.status_msg == "4 substitutions on 2 lines"
+    let _ = ed.feed_keys("u")
+    assert ed.text() == "foo bar foo\nfoo baz foo\n"
+
+    // 3. Visual range `:'<,'>s` pre-filled by pressing `:` in VisualLine mode
+    let ed2 = Editor.from_str("aaa\naaa\naaa\n", .None)
+    let _ = ed2.feed_keys("jV:")
+    assert ed2.mode == .Command
+    assert ed2.cmdline == "'<,'>"
+    let _ = ed2.feed_keys("s/a/b/g<CR>")
+    assert ed2.text() == "aaa\nbbb\naaa\n"
+
+    // 4. Custom delimiter `#`, case-insensitive `/i`, capture groups `\1`, and `&`
+    let ed3 = Editor.from_str("Hello World\nhello world\n", .None)
+    let _ = ed3.feed_keys(":%s#(hello) (\\w+)#\\2:[&]#gi<CR>")
+    assert ed3.text() == "World:[Hello World]\nworld:[hello world]\n"
+
+    // 5. Dry-run `/n` flag counts matches without mutating buffer
+    let ed4 = Editor.from_str("x y x\nx\n", .None)
+    let _ = ed4.feed_keys(":%s/x/z/gn<CR>")
+    assert ed4.text() == "x y x\nx\n"
+    assert ed4.status_msg == "3 matches on 2 lines"
+}
+
+test "ex substitute live preview updates extmarks while typing and clears on escape" {
+    let ed = Editor.from_str("cat dog cat\nbird cat\n", .None)
+    let _ = ed.feed_keys(":%s/cat")
+    assert ed.mode == .Command
+    assert ed.sub_preview_summary == "2 matches on 2 lines"
+    let marks = ed.buffers[ed.active_buf].buf.marks.marks_in_range(0, ed.buffers[ed.active_buf].buf.rope.byte_len())
+    let sub_cnt: u64 = 0
+    for m in marks {
+        if m.ns == SUBSTITUTE_MARK_NS {
+            sub_cnt += 1
+        }
+    }
+    assert sub_cnt == 2
+    let _ = ed.feed_keys("/fox/g")
+    assert ed.sub_preview_summary == "3 matches on 2 lines"
+    let _ = ed.feed_keys("<Esc>")
+    assert ed.mode == .Normal
+    assert ed.sub_preview_summary.is_empty()
+    let cleared = ed.buffers[ed.active_buf].buf.marks.marks_in_range(0, ed.buffers[ed.active_buf].buf.rope.byte_len())
+    assert cleared.is_empty()
+}
+
+test "ex substitute confirm flag y n l a q with single undo group" {
+    let ed = Editor.from_str("a a a a", .None)
+    let _ = ed.feed_keys(":%s/a/BB/gc<CR>")
+    assert ed.mode == .ConfirmSubstitute
+    let _ = ed.feed_keys("y") // replace #1 -> "BB a a a"
+    assert ed.mode == .ConfirmSubstitute
+    let _ = ed.feed_keys("n") // skip #2
+    assert ed.mode == .ConfirmSubstitute
+    let _ = ed.feed_keys("l") // replace #3 and stop -> "BB a BB a"
+    assert ed.mode == .Normal
+    assert ed.text() == "BB a BB a"
+    // Single undo reverts all confirmed replacements together
+    let _ = ed.feed_keys("u")
+    assert ed.text() == "a a a a"
+
+    // Confirm 'a' replaces all remaining
+    let _ = ed.feed_keys(":%s/a/X/gc<CR>")
+    let _ = ed.feed_keys("n")
+    let _ = ed.feed_keys("a")
+    assert ed.mode == .Normal
+    assert ed.text() == "a X X X"
+}

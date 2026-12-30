@@ -1,0 +1,312 @@
+namespace bvim.core
+
+/// Parsed `:s` / `:%s` / `:'<,'>s` substitute command specification.
+@derive(std.Eq, std.Show)
+pub struct SubSpec {
+    pub start_line: u64,
+    pub end_line: u64,
+    pub pattern: str,
+    pub replacement: str,
+    pub global: bool,
+    pub ignore_case: bool,
+    pub confirm: bool,
+    pub count_only: bool,
+}
+
+/// One resolved match span and its expanded replacement text in the buffer.
+@derive(std.Eq, std.Show)
+pub struct SubMatch {
+    pub line: u64,
+    pub start: u64,
+    pub end: u64,
+    pub replacement: str,
+}
+
+/// Interactive confirmation state for `:s/.../.../c`.
+pub struct ConfirmSubState {
+    pub matches: Vec<SubMatch>,
+    pub idx: u64,
+    pub replaced: u64,
+    pub byte_delta: i64,
+    pub original_cursor: u64,
+}
+
+priv const MAX_SUB_PREVIEW_MATCHES: u64 = 5000
+
+priv fn clamp_line(ln: u64, line_count: u64) -> u64 {
+    if ln >= line_count { line_count - 1 } else { ln }
+}
+
+/// Parse one Ex line address (`.`, `$`, `'<`, `'>`, or 1-based number) starting at `pos`.
+priv fn parse_ex_addr(
+    s: str,
+    pos: u64,
+    cur_line: u64,
+    line_count: u64,
+    last_vis: Option<(u64, u64)>,
+) -> Option<(u64, u64)> {
+    let n = s.len()
+    if pos >= n {
+        return .None
+    }
+    let b = s.byte(pos)
+    if b == 46 {
+        return .Some((clamp_line(cur_line, line_count), pos + 1))
+    }
+    if b == 36 {
+        return .Some((line_count - 1, pos + 1))
+    }
+    if b == 39 && pos + 1 < n {
+        let next = s.byte(pos + 1)
+        if next == 60 || next == 62 {
+            let ln = match last_vis {
+                .Some((l0, l1)) => clamp_line(if next == 60 { l0 } else { l1 }, line_count),
+                .None => clamp_line(cur_line, line_count),
+            }
+            return .Some((ln, pos + 2))
+        }
+    }
+    if b >= 48 && b <= 57 {
+        let j = pos
+        while j < n && s.byte(j) >= 48 && s.byte(j) <= 57 {
+            j += 1
+        }
+        let slice: view str = s[pos..j]
+        if (try std.num.parse_u64(slice.to_owned())).ok() is .Some(num) {
+            let ln = if num == 0 { 0 } else { clamp_line(num - 1, line_count) }
+            return .Some((ln, j))
+        }
+    }
+    .None
+}
+
+/// Scan a delimiter-terminated segment from `pos`, unescaping `\<delim>` while preserving other escapes.
+priv fn scan_delimited(s: str, pos: u64, delim: u8) -> (str, u64, bool) {
+    let buf = std.bytes.Bytes.with_capacity(32)
+    let n = s.len()
+    let i = pos
+    while i < n {
+        let b = s.byte(i)
+        if b == 92 && i + 1 < n {
+            let next = s.byte(i + 1)
+            if next != delim {
+                buf.push_byte(b)
+            }
+            buf.push_byte(next)
+            i += 2
+            continue
+        }
+        if b == delim {
+            return (buf.to_str() ?? "", i + 1, true)
+        }
+        buf.push_byte(b)
+        i += 1
+    }
+    (buf.to_str() ?? "", i, false)
+}
+
+/// Parse an Ex substitute command (`:[range]s/pat/repl/[flags]`).
+pub fn parse_substitute_cmd(
+    raw: str,
+    cur_line: u64,
+    line_count: u64,
+    last_vis: Option<(u64, u64)>,
+    last_search: str,
+) -> Option<SubSpec> {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0 || line_count == 0 {
+        return .None
+    }
+
+    let pos: u64 = 0
+    let start_line = clamp_line(cur_line, line_count)
+    let end_line = start_line
+
+    if s.byte(pos) == 37 {
+        start_line = 0
+        end_line = line_count - 1
+        pos += 1
+    } else if parse_ex_addr(s, pos, cur_line, line_count, last_vis) is .Some((a0, p1)) {
+        start_line = a0
+        end_line = a0
+        pos = p1
+        if pos < n && (s.byte(pos) == 44 || s.byte(pos) == 59) {
+            let .Some((a1, p2)) = parse_ex_addr(s, pos + 1, cur_line, line_count, last_vis) else {
+                return .None
+            }
+            end_line = a1
+            pos = p2
+        }
+        if start_line > end_line {
+            let tmp = start_line
+            start_line = end_line
+            end_line = tmp
+        }
+    }
+
+    while pos < n && s.byte(pos) == 32 {
+        pos += 1
+    }
+    if pos >= n {
+        return .None
+    }
+
+    let rest_v: view str = s[pos..n]
+    if rest_v.to_owned().starts_with("substitute") {
+        pos += 10
+    } else if s.byte(pos) == 115 {
+        pos += 1
+    } else {
+        return .None
+    }
+    if pos >= n {
+        return .None
+    }
+
+    let delim = s.byte(pos)
+    let is_alnum = (delim >= 48 && delim <= 57) || (delim >= 65 && delim <= 90) || (delim >= 97 && delim <= 122) || delim == 95
+    if is_alnum || delim == 92 || delim == 32 || delim == 9 {
+        return .None
+    }
+
+    let (raw_pat, p_after_pat, found_delim2) = scan_delimited(s, pos + 1, delim)
+    let pattern = if raw_pat.is_empty() { last_search.clone() } else { raw_pat }
+    if pattern.is_empty() {
+        return .None
+    }
+
+    let (replacement, p_after_repl, _) = if found_delim2 {
+        scan_delimited(s, p_after_pat, delim)
+    } else {
+        ("", p_after_pat, false)
+    }
+
+    let global: bool = false
+    let ignore_case: bool = false
+    let confirm: bool = false
+    let count_only: bool = false
+    let fpos = p_after_repl
+    while fpos < n {
+        match s.byte(fpos) {
+            103 => { global = true },
+            105 => { ignore_case = true },
+            73 => { ignore_case = false },
+            99 => { confirm = true },
+            110 => { count_only = true },
+            32 => {},
+            _ => return .None,
+        }
+        fpos += 1
+    }
+
+    .Some(SubSpec { start_line, end_line, pattern, replacement, global, ignore_case, confirm, count_only })
+}
+
+/// Expand Vim replacement tokens (`&`, `\0`, `\1`..`\9`, `\n`, `\r`, `\t`, `\\`, `\&`).
+pub fn expand_substitute_replacement(
+    repl: str,
+    hay: str,
+    caps: regex.Captures,
+    match_start: u64,
+    match_end: u64,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(repl.len() + 16)
+    let i: u64 = 0
+    let n = repl.len()
+    while i < n {
+        let b = repl.byte(i)
+        if b == 38 {
+            let mv: view str = hay[match_start..match_end]
+            out.push_str(mv.to_owned())
+            i += 1
+        } else if b == 92 && i + 1 < n {
+            let next = repl.byte(i + 1)
+            if next == 48 {
+                let mv: view str = hay[match_start..match_end]
+                out.push_str(mv.to_owned())
+            } else if next >= 49 && next <= 57 {
+                if caps.text(hay, (next - 48).to_u64()) is .Some(gt) {
+                    out.push_str(gt)
+                }
+            } else if next == 110 || next == 114 {
+                out.push_byte(10)
+            } else if next == 116 {
+                out.push_byte(9)
+            } else {
+                out.push_byte(next)
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Find all matches for `spec` across `spec.start_line ..= spec.end_line`.
+pub fn find_substitute_matches(
+    rope: bvim.text.Rope,
+    spec: SubSpec,
+    max_matches: u64,
+) -> Result<Vec<SubMatch>, str> {
+    let out: Vec<SubMatch> = []
+    if spec.pattern.is_empty() {
+        return .Ok(move out)
+    }
+    let eff_pat = if spec.ignore_case { "(?i)${spec.pattern}" } else { spec.pattern.clone() }
+    let matcher = match try regex.Matcher.compile(eff_pat, regex.CompileOptions {}) {
+        .Ok(m) => move m,
+        .Err(_) => return .Err("Invalid regex: ${spec.pattern}"),
+    }
+
+    let lc = rope.line_count()
+    let ln = clamp_line(spec.start_line, lc)
+    let l1 = clamp_line(spec.end_line, lc)
+    while ln <= l1 {
+        let line_str = rope.line_str(ln)
+        let line_start = rope.line_to_byte(ln)
+        let line_caps: Vec<regex.Captures> = if spec.global {
+            matcher.captures_all(line_str)
+        } else if matcher.captures(line_str) is .Some(c) {
+            [move c]
+        } else {
+            []
+        }
+        for cap in line_caps {
+            if cap.get(0) is .Some(sp) {
+                let repl = expand_substitute_replacement(spec.replacement, line_str, cap, sp.lo, sp.hi)
+                out.push(SubMatch {
+                    line: ln,
+                    start: line_start + sp.lo,
+                    end: line_start + sp.hi,
+                    replacement: repl,
+                })
+                if max_matches > 0 && out.len() >= max_matches {
+                    return .Ok(move out)
+                }
+            }
+        }
+        ln += 1
+    }
+    .Ok(move out)
+}
+
+/// Format `"<n> <singular|plural> on <m> <line|lines>"` for substitute summaries.
+pub fn format_sub_summary(matches: Vec<SubMatch>, singular: str, plural: str) -> str {
+    let total = matches.len()
+    let lines: u64 = 0
+    let have_last: bool = false
+    let last_ln: u64 = 0
+    for m in matches {
+        if !have_last || m.line != last_ln {
+            lines += 1
+            last_ln = m.line
+            have_last = true
+        }
+    }
+    let mword = if total == 1 { singular } else { plural }
+    let lword = if lines == 1 { "line" } else { "lines" }
+    "$total $mword on $lines $lword"
+}
