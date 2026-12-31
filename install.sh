@@ -27,7 +27,7 @@ Usage: install.sh [options]
 Options:
   --version TAG      Release tag to install (default: latest)
   --dir DIR          Install directory (default: ~/.local/bin)
-  --no-plugins       Install only bvim (skip bvim-wordcount)
+  --no-plugins       Install only bvim (skip bundled plugins)
   --repo OWNER/REPO  GitHub repository (default: qapquiz/bvim)
   -h, --help         Show this help
 
@@ -170,8 +170,12 @@ main() {
   mkdir -p "$INSTALL_DIR"
   install_bin "${src_dir}/bvim" "bvim"
 
-  if [ "$WITH_PLUGINS" = "1" ] && [ -x "${src_dir}/bvim-wordcount" ]; then
-    install_bin "${src_dir}/bvim-wordcount" "bvim-wordcount"
+  if [ "$WITH_PLUGINS" = "1" ]; then
+    for plug in bvim-wordcount bvim-agent; do
+      if [ -x "${src_dir}/${plug}" ]; then
+        install_bin "${src_dir}/${plug}" "${plug}"
+      fi
+    done
   fi
 
   case ":${PATH:-}:" in
