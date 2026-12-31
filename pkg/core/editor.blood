@@ -162,6 +162,7 @@ pub struct Editor {
     pub sub_preview_summary: str,
     pub status_msg: str,
     pub status_is_err: bool,
+    pub status_msg_rev: u64,
     pub search_pattern: str,
     pub search_forward: bool,
     pub search_matches: Vec<Range>,
@@ -220,6 +221,7 @@ pub fn Editor.from_str(text: str, path: Option<str>) -> Editor {
         sub_preview_summary: "",
         status_msg: "",
         status_is_err: false,
+        status_msg_rev: 0,
         search_pattern: "",
         search_forward: true,
         search_matches: [],
@@ -817,6 +819,7 @@ pub fn Editor.recording_macro_reg(ed: Editor) -> Option<u32> {
 pub fn Editor.set_message(mut ed: Editor, msg: str, is_err: bool) {
     ed.status_msg = msg.clone()
     ed.status_is_err = is_err
+    ed.status_msg_rev += 1
 }
 
 /// Load fresh text from host FS after an `IoRequest.Open`.

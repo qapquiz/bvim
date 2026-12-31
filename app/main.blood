@@ -1,5 +1,33 @@
 namespace bvim
 
+/// Track status message updates and auto-clear transient messages after `ttl_ms` milliseconds (`0` disables).
+/// Returns `true` when an expired message was cleared.
+pub fn sync_status_msg_timeout(
+    mut ed: bvim.core.Editor,
+    mut last_rev: u64,
+    mut due: u64,
+    ttl_ms: u64,
+    now_ns: u64,
+) -> bool {
+    if ttl_ms == 0 || ed.status_msg.is_empty() || ed.mode == .ConfirmSubstitute {
+        last_rev = ed.status_msg_rev
+        due = 0
+        return false
+    }
+    if ed.status_msg_rev != last_rev {
+        last_rev = ed.status_msg_rev
+        due = now_ns + ttl_ms * 1_000_000
+        return false
+    }
+    if due > 0 && now_ns >= due {
+        ed.set_message("", false)
+        last_rev = ed.status_msg_rev
+        due = 0
+        return true
+    }
+    false
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     provide { terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, walk.DarwinBulkSys } {
         let cwd = std.sys.Env.var("PWD") ?? "."
@@ -72,6 +100,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let grep_debounce_due: u64 = 0
         let preview_debounce_due: u64 = 0
         let complete_debounce_due: u64 = 0
+        let last_status_rev: u64 = 0
+        let status_msg_due: u64 = 0
         let last_rendered_rev: u64 = 0
         let last_plugin_buf_id: u64 = ed.active_buf_id().id
         let last_plugin_buf_rev: u64 = ed.buffers[ed.active_buf].buf.rev
@@ -211,6 +241,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                     scr.dirty = true
                 }
             }
+            if sync_status_msg_timeout(
+                mut ed,
+                mut last_status_rev,
+                mut status_msg_due,
+                cfg_rt.settings.message_timeout_ms,
+                now_tick,
+            ) {
+                rev += 1
+                scr.dirty = true
+            }
 
             let cur_shape = if picker is .Some(_) {
                 terminal.CursorShape.Bar
@@ -286,6 +326,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             let km_due = keymap_matcher.deadline()
             if km_due > 0 && (poll_due == 0 || km_due < poll_due) {
                 poll_due = km_due
+            }
+            if status_msg_due > 0 && (poll_due == 0 || status_msg_due < poll_due) {
+                poll_due = status_msg_due
             }
             let deadline = scr.wait_deadline(poll_due)
             let n = host.read(deadline, mut read_buf.items.slice_mut(0, 4096))

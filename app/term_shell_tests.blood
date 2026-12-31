@@ -1062,3 +1062,45 @@ test "multi-key keymap matcher supports plugin sequences prefixes precedence tim
     let step_override = m.feed(user_settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(99), 300)
     assert step_override == .Emit { keys: bvim.core.parse_key_seq(":MyCustom<CR>") }
 }
+
+test "status message auto-clears after configured timeout and resets on repeat" {
+    let ed = bvim.core.Editor.from_str("alpha\nbeta\n", .Some("a.txt"))
+    let last_rev: u64 = 0
+    let due: u64 = 0
+    let ttl_ms: u64 = 8000
+    let ttl_ns: u64 = 8_000_000_000
+
+    let _ = ed.feed_keys("v2l<Space>ay")
+    assert ed.status_msg == "Copied 1 line"
+    assert !sync_status_msg_timeout(mut ed, mut last_rev, mut due, ttl_ms, 1_000)
+    assert due == 1_000 + ttl_ns
+
+    // Still visible just before deadline
+    assert !sync_status_msg_timeout(mut ed, mut last_rev, mut due, ttl_ms, 1_000 + ttl_ns - 1)
+    assert ed.status_msg == "Copied 1 line"
+
+    // Repeating the exact same message extends the deadline
+    let _ = ed.feed_keys("v2l<Space>ay")
+    assert !sync_status_msg_timeout(mut ed, mut last_rev, mut due, ttl_ms, 5_000_000_000)
+    assert due == 5_000_000_000 + ttl_ns
+    assert !sync_status_msg_timeout(mut ed, mut last_rev, mut due, ttl_ms, 1_000 + ttl_ns)
+    assert ed.status_msg == "Copied 1 line"
+
+    // Clears at the refreshed deadline
+    assert sync_status_msg_timeout(mut ed, mut last_rev, mut due, ttl_ms, 5_000_000_000 + ttl_ns)
+    assert ed.status_msg.is_empty()
+    assert due == 0
+
+    // Setting ttl_ms = 0 disables auto-clear
+    let _ = ed.feed_keys("v2l<Space>ay")
+    assert !sync_status_msg_timeout(mut ed, mut last_rev, mut due, 0, 10_000_000_000)
+    assert due == 0
+    assert ed.status_msg == "Copied 1 line"
+
+    // Interactive ConfirmSubstitute prompt does not auto-clear
+    let _ = ed.feed_keys(":%s/alpha/omega/gc<CR>")
+    assert ed.mode == .ConfirmSubstitute
+    assert !sync_status_msg_timeout(mut ed, mut last_rev, mut due, ttl_ms, 20_000_000_000)
+    assert due == 0
+    assert !ed.status_msg.is_empty()
+}

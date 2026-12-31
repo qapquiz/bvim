@@ -67,6 +67,7 @@ scrolloff = 3
 eob = "~"      # end-of-buffer marker ("~" by default; " " or "" to hide)
 clipboard = "" # "" (default) or "unnamedplus" (sync unnamed register with OS/OSC 52 clipboard)
 theme = "dark" # "dark", "light", or "ansi"
+message_timeout_ms = 8000 # auto-clear status messages after N ms (0 disables; max 600000)
 
 [lsp.blood]
 command = "blood"

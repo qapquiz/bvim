@@ -122,6 +122,7 @@ pub struct Settings {
     pub eob: str,
     pub clipboard: ClipboardMode,
     pub theme: ThemeChoice,
+    pub message_timeout_ms: u64 = 8000,
     pub lsp_servers: Map<str, LspServerConfig>,
     pub normal_keymaps: Vec<KeymapEntry>,
     pub insert_keymaps: Vec<KeymapEntry>,
@@ -142,6 +143,7 @@ pub fn Settings.default() -> Settings {
         eob: "~",
         clipboard: .Off,
         theme: .Dark,
+        message_timeout_ms: 8000,
         lsp_servers: Map.new<str, LspServerConfig>(),
         normal_keymaps: [],
         insert_keymaps: [],
@@ -282,6 +284,12 @@ priv fn parse_editor_section(mut settings: Settings, val: toml.Value) fails { Er
             } else {
                 fail Error { message: "unknown editor.theme '$name' (expected 'dark', 'light', or 'ansi')" }
             }
+        } else if entry.key == "message_timeout_ms" {
+            let ms = expect_u64("editor.message_timeout_ms", entry.value)?
+            if ms > 600_000 {
+                fail Error { message: "editor.message_timeout_ms must be between 0 and 600000" }
+            }
+            settings.message_timeout_ms = ms
         } else {
             fail Error { message: "unknown key editor.${entry.key}" }
         }
