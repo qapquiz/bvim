@@ -125,6 +125,7 @@ pub struct Settings {
     pub lsp_servers: Map<str, LspServerConfig>,
     pub normal_keymaps: Vec<KeymapEntry>,
     pub insert_keymaps: Vec<KeymapEntry>,
+    pub visual_keymaps: Vec<KeymapEntry> = [],
     pub plugins: Vec<PluginConfig>,
     pub format: FormatSettings,
     pub tabline: TablineSettings,
@@ -144,6 +145,7 @@ pub fn Settings.default() -> Settings {
         lsp_servers: Map.new<str, LspServerConfig>(),
         normal_keymaps: [],
         insert_keymaps: [],
+        visual_keymaps: [],
         plugins: [],
         format: FormatSettings.default(),
         tabline: TablineSettings.default(),
@@ -333,6 +335,14 @@ priv fn parse_keys_section(mut settings: Settings, val: toml.Value) fails { Erro
             for b in binds {
                 let rhs = expect_str("keys.insert.${b.key}", b.value)?
                 settings.insert_keymaps.push(KeymapEntry { lhs: b.key.clone(), rhs })
+            }
+        } else if mode_entry.key == "visual" {
+            let toml.Value.Table { entries: binds } = mode_entry.value else {
+                fail Error { message: "[keys.visual] must be a table" }
+            }
+            for b in binds {
+                let rhs = expect_str("keys.visual.${b.key}", b.value)?
+                settings.visual_keymaps.push(KeymapEntry { lhs: b.key.clone(), rhs })
             }
         } else {
             fail Error { message: "unknown keymap mode [keys.${mode_entry.key}]" }

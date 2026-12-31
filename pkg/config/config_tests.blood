@@ -199,3 +199,12 @@ test "editor.theme accepts ansi" {
     let s = parse_settings("[editor]\ntheme = \"ansi\"")?
     assert s.theme == .Ansi
 }
+
+test "keys.visual parses multi-key visual bindings" {
+    let s = parse_settings("[keys.normal]\n\"<Space>wc\" = \":WordCount<CR>\"\n[keys.visual]\n\"<Space>sl\" = \":SortLines<CR>\"\n")?
+    assert s.normal_keymaps.len() == 1
+    assert s.normal_keymaps[0].lhs == "<Space>wc"
+    assert s.visual_keymaps.len() == 1
+    assert s.visual_keymaps[0].lhs == "<Space>sl"
+    assert s.visual_keymaps[0].rhs == ":SortLines<CR>"
+}

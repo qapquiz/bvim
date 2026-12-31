@@ -94,7 +94,7 @@ Runners:
 |---|---|---|
 | `Manifest` | `name`, `version`, `commands: Vec<CommandSpec>`, `events: Vec<str>`, `keymaps: Vec<KeymapSpec> = []` | Returned automatically on `plugin/init` |
 | `CommandSpec` | `name: str`, `description: str` | Invoked as `:<name> [args]` or `:'<,'>Name` |
-| `KeymapSpec` | `mode: str`, `lhs: str`, `rhs: str`, `description: str = ""` | `mode`: `"normal"`, `"insert"`, or `"visual"` (user `config.toml` keymaps win) |
+| `KeymapSpec` | `mode: str`, `lhs: str`, `rhs: str`, `description: str = ""` | `mode`: `"normal"`, `"insert"`, or `"visual"`; `lhs` supports single-key and multi-key sequences (e.g. `"<Space>wc"`, `"<Leader>sl"`); user `config.toml` keymaps win |
 | `InitParams` | `version: u64`, `cwd: str`, `config: Map<str, str>` | Passed to `on_init` on `plugin/init` |
 | `Context` | `buf_id`, `path`, `line`, `col`, `text`, `cwd`, `filetype`, `mode`, `selection: Option<Selection>` | Helpers: `.lines()`, `.current_line()`, `.word_under_cursor()`, `.selected_text()` |
 | `Action.Notify` | `{ message: str, is_error: bool }` | Status bar message |

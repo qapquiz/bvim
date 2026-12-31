@@ -795,6 +795,11 @@ pub fn Editor.register_kind(ed: Editor, reg: u32) -> Option<RegisterKind> {
     }
 }
 
+/// Whether the editor is currently waiting for a follow-up key in a built-in prefix or operator.
+pub fn Editor.is_awaiting_key(ed: Editor) -> bool {
+    ed.awaiting != .None || ed.pending_op is .Some(_)
+}
+
 /// Store `text` in the unnamed (`"`), yank (`0`), and clipboard (`+`) registers with `kind`,
 /// and queue it for system clipboard emission.
 pub fn Editor.store_clipboard_register(mut ed: Editor, text: str, kind: RegisterKind) {

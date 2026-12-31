@@ -106,50 +106,182 @@ pub fn ConfigRuntime.reload(mut rt: ConfigRuntime, mut ed: bvim.core.Editor, ann
     }
 }
 
-/// Look up a single-key user keymap for the current editor mode.
-pub fn lookup_custom_keymap(
-    settings: bvim.config.Settings,
-    mode: bvim.core.Mode,
-    key: bvim.core.KeyEvent,
-) -> Option<Vec<bvim.core.KeyEvent>> {
-    let list: Vec<bvim.config.KeymapEntry> = match mode {
-        .Normal => settings.normal_keymaps.clone(),
-        .Insert => settings.insert_keymaps.clone(),
-        _ => return .None,
-    }
-    for entry in list {
-        let lhs_keys = bvim.core.parse_key_seq(entry.lhs)
-        if lhs_keys.len() == 1 && lhs_keys[0] == key {
-            return .Some(bvim.core.parse_key_seq(entry.rhs))
-        }
-    }
-    .None
+/// Default timeout (1s) before an ambiguous or incomplete multi-key mapping flushes.
+pub const KEYMAP_TIMEOUT_NS: u64 = 1_000_000_000
+
+/// Result of feeding one key into `KeymapMatcher`.
+@derive(std.Eq, std.Show)
+pub enum KeymapStep {
+    /// Buffered as a prefix of at least one multi-key binding; wait for another key or timeout.
+    Pending,
+    /// Emit this key sequence directly into the editor (either a matched RHS or flushed raw keys).
+    Emit { keys: Vec<bvim.core.KeyEvent> },
 }
 
-/// Look up a single-key declarative keymap exported by an active plugin.
-pub fn lookup_plugin_keymap(
-    keymaps: Vec<bvim.plugin.KeymapSpec>,
+priv struct ParsedBinding {
+    lhs: Vec<bvim.core.KeyEvent>,
+    rhs: Vec<bvim.core.KeyEvent>,
+}
+
+priv fn collect_mode_bindings(
+    settings: bvim.config.Settings,
+    plugin_keymaps: Vec<bvim.plugin.KeymapSpec>,
     mode: bvim.core.Mode,
-    key: bvim.core.KeyEvent,
-) -> Option<Vec<bvim.core.KeyEvent>> {
-    let want_mode: str = match mode {
-        .Normal => "normal",
-        .Insert => "insert",
-        .Visual => "visual",
-        .VisualLine => "visual",
-        .VisualBlock => "visual",
-        _ => return .None,
+) -> Vec<ParsedBinding> {
+    let (want_mode, user_list): (str, Vec<bvim.config.KeymapEntry>) = match mode {
+        .Normal => ("normal", settings.normal_keymaps.clone()),
+        .Insert => ("insert", settings.insert_keymaps.clone()),
+        .Visual => ("visual", settings.visual_keymaps.clone()),
+        .VisualLine => ("visual", settings.visual_keymaps.clone()),
+        .VisualBlock => ("visual", settings.visual_keymaps.clone()),
+        _ => return [],
     }
-    for km in keymaps {
+    let out: Vec<ParsedBinding> = []
+    for entry in user_list {
+        let lhs = bvim.core.parse_key_seq(entry.lhs)
+        if !lhs.is_empty() {
+            out.push(ParsedBinding { lhs: move lhs, rhs: bvim.core.parse_key_seq(entry.rhs) })
+        }
+    }
+    for km in plugin_keymaps {
         if km.mode != want_mode {
             continue
         }
-        let lhs_keys = bvim.core.parse_key_seq(km.lhs)
-        if lhs_keys.len() == 1 && lhs_keys[0] == key {
-            return .Some(bvim.core.parse_key_seq(km.rhs))
+        let lhs = bvim.core.parse_key_seq(km.lhs)
+        if !lhs.is_empty() {
+            out.push(ParsedBinding { lhs: move lhs, rhs: bvim.core.parse_key_seq(km.rhs) })
         }
     }
-    .None
+    out
+}
+
+priv fn match_bindings_prefix(
+    bindings: Vec<ParsedBinding>,
+    buf: Vec<bvim.core.KeyEvent>,
+    n: u64,
+) -> (Option<Vec<bvim.core.KeyEvent>>, bool) {
+    let exact: Option<Vec<bvim.core.KeyEvent>> = .None
+    let has_longer: bool = false
+    for b in bindings {
+        if b.lhs.len() < n {
+            continue
+        }
+        let eq = for i in 0u64..n {
+            if b.lhs[i] != buf[i] { break false }
+        } else {
+            true
+        }
+        if !eq {
+            continue
+        }
+        if b.lhs.len() == n {
+            if exact is .None {
+                exact = .Some(b.rhs.clone())
+            }
+        } else {
+            has_longer = true
+        }
+    }
+    (exact, has_longer)
+}
+
+priv fn resolve_longest_prefix_or_raw(
+    bindings: Vec<ParsedBinding>,
+    buf: Vec<bvim.core.KeyEvent>,
+    max_prefix: u64,
+) -> Vec<bvim.core.KeyEvent> {
+    let p = max_prefix
+    while p > 0 {
+        let (exact, _) = match_bindings_prefix(bindings, buf, p)
+        if exact is .Some(rhs) {
+            let out = move rhs
+            for i in p..buf.len() {
+                out.push(buf[i])
+            }
+            return out
+        }
+        p -= 1
+    }
+    buf.clone()
+}
+
+/// Stateful multi-key keymap resolver for user `[keys.*]` and plugin `Manifest.keymaps`.
+/// User bindings take precedence over plugin bindings; partial prefixes buffer up to `KEYMAP_TIMEOUT_NS`.
+pub struct KeymapMatcher {
+    priv buf: Vec<bvim.core.KeyEvent>,
+    priv mode: Option<bvim.core.Mode>,
+    priv deadline_ns: u64,
+}
+
+pub fn KeymapMatcher.new() -> KeymapMatcher {
+    KeymapMatcher { buf: [], mode: .None, deadline_ns: 0 }
+}
+
+pub fn KeymapMatcher.deadline(m: KeymapMatcher) -> u64 {
+    if m.buf.is_empty() { 0 } else { m.deadline_ns }
+}
+
+pub fn KeymapMatcher.reset(mut m: KeymapMatcher) {
+    m.buf.clear()
+    m.mode = .None
+    m.deadline_ns = 0
+}
+
+/// Feed a single key press in `mode` at `now_ns`.
+/// When `editor_awaiting` is true and no prefix is buffered, bypasses keymap matching so built-in
+/// prefixes/operators (e.g. `r<ch>`, `f<ch>`, `<Space>af`) are never shadowed.
+pub fn KeymapMatcher.feed(
+    mut m: KeymapMatcher,
+    settings: bvim.config.Settings,
+    plugin_keymaps: Vec<bvim.plugin.KeymapSpec>,
+    mode: bvim.core.Mode,
+    editor_awaiting: bool,
+    key: bvim.core.KeyEvent,
+    now_ns: u64,
+) -> KeymapStep {
+    if m.mode is .Some(prev_mode) && prev_mode != mode {
+        m.reset()
+    }
+    if m.buf.is_empty() && editor_awaiting {
+        return .Emit { keys: [key] }
+    }
+    let bindings = collect_mode_bindings(settings, plugin_keymaps, mode)
+    if bindings.is_empty() {
+        m.reset()
+        return .Emit { keys: [key] }
+    }
+    m.buf.push(key)
+    m.mode = .Some(mode)
+    let len = m.buf.len()
+    let (exact, has_longer) = match_bindings_prefix(bindings, m.buf, len)
+    if has_longer {
+        m.deadline_ns = now_ns + KEYMAP_TIMEOUT_NS
+        return .Pending
+    }
+    if exact is .Some(rhs) {
+        m.reset()
+        return .Emit { keys: move rhs }
+    }
+    let out = resolve_longest_prefix_or_raw(bindings, m.buf, len - 1)
+    m.reset()
+    .Emit { keys: move out }
+}
+
+/// Flush any buffered prefix whose timeout has elapsed at `now_ns`.
+pub fn KeymapMatcher.flush_timeout(
+    mut m: KeymapMatcher,
+    settings: bvim.config.Settings,
+    plugin_keymaps: Vec<bvim.plugin.KeymapSpec>,
+    now_ns: u64,
+) -> Option<Vec<bvim.core.KeyEvent>> {
+    if m.buf.is_empty() || now_ns < m.deadline_ns {
+        return .None
+    }
+    let mode = m.mode ?? .Normal
+    let bindings = collect_mode_bindings(settings, plugin_keymaps, mode)
+    let out = resolve_longest_prefix_or_raw(bindings, m.buf, m.buf.len())
+    m.reset()
+    .Some(move out)
 }
 
 /// Resolve the LSP server command for `lang`, preferring `[lsp.<lang>]` overrides from `config.toml`.

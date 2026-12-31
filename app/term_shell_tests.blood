@@ -203,8 +203,9 @@ test "MemFs config hot-reload applies options theme keymaps and preserves last-g
         assert rt.settings.theme == .Light
 
         // Custom <C-s> keymap expands to :w<CR>
-        let mapped = lookup_custom_keymap(rt.settings, .Normal, bvim.core.KeyEvent.ctrl_ch(115))
-        assert mapped is .Some(keys) && keys.len() == 3
+        let km = KeymapMatcher.new()
+        let mapped = km.feed(rt.settings, [], .Normal, false, bvim.core.KeyEvent.ctrl_ch(115), 0)
+        assert mapped is .Emit { keys } && keys.len() == 3
 
         // Invalid TOML edit keeps last-good settings and sets error message
         std.sys.write_text("config.toml", "[editor]\ntheme = \"broken\"")?
@@ -826,8 +827,10 @@ test "plugin v2 context actions picker extmarks status badge clipboard and keyma
 
         // Plugin keymap lookup respects mode
         let kms: Vec<bvim.plugin.KeymapSpec> = [bvim.plugin.KeymapSpec { mode: "normal", lhs: "<C-t>", rhs: ":FindTodos<CR>" }]
-        assert lookup_plugin_keymap(kms, .Normal, bvim.core.KeyEvent.ctrl_ch(116)) is .Some(_)
-        assert lookup_plugin_keymap(kms, .Insert, bvim.core.KeyEvent.ctrl_ch(116)) is .None
+        let km = KeymapMatcher.new()
+        let empty_cfg = bvim.config.Settings.default()
+        assert km.feed(empty_cfg, kms, .Normal, false, bvim.core.KeyEvent.ctrl_ch(116), 0) == .Emit { keys: bvim.core.parse_key_seq(":FindTodos<CR>") }
+        assert km.feed(empty_cfg, kms, .Insert, false, bvim.core.KeyEvent.ctrl_ch(116), 0) == .Emit { keys: [bvim.core.KeyEvent.ctrl_ch(116)] }
     }
 }
 
@@ -1005,4 +1008,57 @@ test "agent copy path formatting dynamic fences language mapping and host handle
         std.sys.write_text("/winbin/win32yank.exe", "")?
         assert detect_native_clipboard() == .Win32Yank
     }
+}
+
+test "multi-key keymap matcher supports plugin sequences prefixes precedence timeout and fallback" {
+    let settings = bvim.config.Settings.default()
+    let plug_kms: Vec<bvim.plugin.KeymapSpec> = [
+        bvim.plugin.KeymapSpec { mode: "normal", lhs: "<Space>wc", rhs: ":WordCount<CR>" },
+        bvim.plugin.KeymapSpec { mode: "normal", lhs: "<Space>w", rhs: ":w<CR>" },
+        bvim.plugin.KeymapSpec { mode: "visual", lhs: "<Leader>sl", rhs: ":SortLines<CR>" },
+    ]
+    let m = KeymapMatcher.new()
+
+    // Multi-key plugin binding in Normal mode: <Space>wc
+    assert m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(32), 100) == .Pending
+    assert m.deadline() == 100 + KEYMAP_TIMEOUT_NS
+    assert m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(119), 200) == .Pending
+    let step_wc = m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(99), 300)
+    assert step_wc == .Emit { keys: bvim.core.parse_key_seq(":WordCount<CR>") }
+    assert m.deadline() == 0
+
+    // Ambiguous prefix: <Space>w followed by non-matching 'j' emits <Space>w RHS + 'j'
+    assert m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(32), 100) == .Pending
+    assert m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(119), 200) == .Pending
+    let step_wj = m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(106), 300)
+    assert step_wj == .Emit { keys: bvim.core.parse_key_seq(":w<CR>j") }
+
+    // Timeout on <Space>w flushes the exact match <Space>w RHS
+    assert m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(32), 100) == .Pending
+    assert m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(119), 200) == .Pending
+    assert m.flush_timeout(settings, plug_kms, 200 + KEYMAP_TIMEOUT_NS - 1) == .None
+    assert m.flush_timeout(settings, plug_kms, 200 + KEYMAP_TIMEOUT_NS) == .Some(bvim.core.parse_key_seq(":w<CR>"))
+
+    // Timeout on incomplete prefix <Space> flushes raw [<Space>]
+    assert m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(32), 500) == .Pending
+    assert m.flush_timeout(settings, plug_kms, 500 + KEYMAP_TIMEOUT_NS) == .Some([bvim.core.KeyEvent.ch(32)])
+
+    // Mismatch on built-in <Space>af flushes [<Space>, 'a'], then awaiting bypasses matcher for 'f'
+    assert m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(32), 600) == .Pending
+    let step_sa = m.feed(settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(97), 650)
+    assert step_sa == .Emit { keys: [bvim.core.KeyEvent.ch(32), bvim.core.KeyEvent.ch(97)] }
+    assert m.feed(settings, plug_kms, .Normal, true, bvim.core.KeyEvent.ch(102), 700) == .Emit { keys: [bvim.core.KeyEvent.ch(102)] }
+
+    // Visual multi-key plugin binding (<Leader>sl) works in VisualLine and not Normal
+    assert m.feed(settings, plug_kms, .VisualLine, false, bvim.core.KeyEvent.ch(32), 100) == .Pending
+    assert m.feed(settings, plug_kms, .VisualLine, false, bvim.core.KeyEvent.ch(115), 200) == .Pending
+    let step_sl = m.feed(settings, plug_kms, .VisualLine, false, bvim.core.KeyEvent.ch(108), 300)
+    assert step_sl == .Emit { keys: bvim.core.parse_key_seq(":SortLines<CR>") }
+
+    // User [keys.normal] takes precedence over plugin keymap for the same multi-key LHS
+    let user_settings = bvim.config.parse_settings("[keys.normal]\n\"<Space>wc\" = \":MyCustom<CR>\"\n")?
+    assert m.feed(user_settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(32), 100) == .Pending
+    assert m.feed(user_settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(119), 200) == .Pending
+    let step_override = m.feed(user_settings, plug_kms, .Normal, false, bvim.core.KeyEvent.ch(99), 300)
+    assert step_override == .Emit { keys: bvim.core.parse_key_seq(":MyCustom<CR>") }
 }

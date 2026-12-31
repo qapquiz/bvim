@@ -78,6 +78,9 @@ args = ["lsp"]
 [keys.insert]
 "<C-s>" = "<Esc>:w<CR>"
 
+[keys.visual]
+"<Space>sl" = ":SortLines<CR>"
+
 [[plugins]]
 name = "wordcount"
 command = "./plugins/wordcount/wordcount"
@@ -288,7 +291,7 @@ command = "./plugins/hello/hello"
 - **Runners:**
   - `bvim.plugin.run_stdio(manifest, on_command, on_event)` — stateless plugins.
   - `bvim.plugin.run_stdio_stateful<S>(manifest, mut state, on_init, on_command, on_event)` — stateful plugins receiving `InitParams { version, cwd, config }` (from `[[plugins]].config`) and able to emit startup actions.
-- **`Manifest` fields:** `name`, `version`, `commands: Vec<CommandSpec>`, `events: Vec<str>`, and optional `keymaps: Vec<KeymapSpec>` (`mode`: `"normal"|"insert"|"visual"`, `lhs`, `rhs`, `description`; user `[keys.*]` entries in `config.toml` always take precedence).
+- **`Manifest` fields:** `name`, `version`, `commands: Vec<CommandSpec>`, `events: Vec<str>`, and optional `keymaps: Vec<KeymapSpec>` (`mode`: `"normal"|"insert"|"visual"`, `lhs` supporting single-key and multi-key sequences such as `"<Space>wc"` or `"<Leader>sl"`, `rhs`, `description`; user `[keys.*]` entries in `config.toml` always take precedence).
 - **`Context` fields** passed to command and event handlers (with helpers `ctx.lines()`, `ctx.current_line()`, `ctx.word_under_cursor()`, `ctx.selected_text()`):
   - `buf_id: u64`, `path: Option<str>`, `line: u64`, `col: u64`, `text: str`
   - `cwd: str`, `filetype: str`, `mode: str`, `selection: Option<Selection>` (`{ start_byte, end_byte, text }`, populated automatically for visual selections and `:'<,'>Command`)

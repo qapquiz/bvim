@@ -56,6 +56,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let term_ctrl_bslash: bool = false
         let clip_provider = detect_native_clipboard()
         let in_tmux = std.sys.Env.var("TMUX") is .Some(tv) && !tv.is_empty()
+        let keymap_matcher = KeymapMatcher.new()
         let last_shape = cursor_shape_for_mode(ed.mode)
         let _ = host.set_cursor_shape(last_shape)
 
@@ -282,6 +283,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             if complete_debounce_due > 0 && (poll_due == 0 || complete_debounce_due < poll_due) {
                 poll_due = complete_debounce_due
             }
+            let km_due = keymap_matcher.deadline()
+            if km_due > 0 && (poll_due == 0 || km_due < poll_due) {
+                poll_due = km_due
+            }
             let deadline = scr.wait_deadline(poll_due)
             let n = host.read(deadline, mut read_buf.items.slice_mut(0, 4096))
             if n < 0 && n != terminal.HOST_READ_SHORT_BUF {
@@ -294,7 +299,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             let picker_query_dirty: bool = false
             let picker_sel_dirty: bool = false
             let picker_refresh_req: bool = false
+            let flushed_timeout = keymap_matcher.flush_timeout(cfg_rt.settings, plugin_mgr.keymaps(), now)
             loop {
+                let seq: Vec<bvim.core.KeyEvent> = []
+                let run_editor_seq: bool = false
+                if std.mem.replace(mut flushed_timeout, .None) is .Some(fkeys) {
+                    rev += 1
+                    scr.dirty = true
+                    seq = move fkeys
+                    run_editor_seq = true
+                } else {
                 let ev = scr.read_event_at(input_slice, now)
                 match ev {
                     .None => break,
@@ -308,6 +322,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                             if lsp_ui.hover is .Some(_) {
                                 lsp_ui.hover = .None
                                 if ke.code == .Escape {
+                                    keymap_matcher.reset()
                                     continue
                                 }
                             }
@@ -398,282 +413,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                         continue
                                     }
                                 }
-                                let mapped: Option<Vec<bvim.core.KeyEvent>> = match lookup_custom_keymap(cfg_rt.settings, ed.mode, ke) {
-                                    .Some(keys) => .Some(move keys),
-                                    .None => lookup_plugin_keymap(plugin_mgr.keymaps(), ed.mode, ke),
-                                }
-                                let seq: Vec<bvim.core.KeyEvent> = match move mapped {
-                                    .Some(keys) => move keys,
-                                    .None => [ke],
-                                }
-                                for step_key in seq {
-                                    let was_insert = ed.mode == .Insert
-                                    let was_command = ed.mode == .Command
-                                    let req = ed.handle_key(step_key)
-                                    let triggered_completion: bool = req is .LspCompletion
-                                    match req {
-                                        .OpenPicker { kind: pk } => {
-                                            grep_debounce_due = 0
-                                            preview_debounce_due = 0
-                                            if pk == 1 {
-                                                let st = bvim.picker.State.open_buffers(buffer_picker_items(ed))
-                                                sync_picker_preview(ed, mut st)
-                                                picker = .Some(move st)
-                                            } else if pk == 2 {
-                                                let st = bvim.picker.State.open_grep_async(".")
-                                                if !cached_files_complete && cached_walk_gen == 0 {
-                                                    let g = picker_gen.fetch_add(1, .Relaxed) + 1
-                                                    cached_files.clear()
-                                                    cached_walk_gen = g
-                                                    let _ = picker_req.send(.Walk {
-                                                        root: ".",
-                                                        limit: bvim.picker.DEFAULT_FILES_LIMIT,
-                                                        gen: g,
-                                                    })
-                                                }
-                                                picker = .Some(move st)
-                                            } else if cached_files_complete {
-                                                let st = bvim.picker.State.open_files_cached(".", cached_files.clone())
-                                                sync_picker_preview(ed, mut st)
-                                                picker = .Some(move st)
-                                            } else {
-                                                let g = picker_gen.fetch_add(1, .Relaxed) + 1
-                                                cached_files.clear()
-                                                cached_walk_gen = g
-                                                let st = bvim.picker.State.open_files_streaming(".", g)
-                                                let _ = picker_req.send(.Walk {
-                                                    root: ".",
-                                                    limit: bvim.picker.DEFAULT_FILES_LIMIT,
-                                                    gen: g,
-                                                })
-                                                picker = .Some(move st)
-                                            }
-                                        },
-                                        .LspHover => {
-                                            lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 0)
-                                        },
-                                        .LspDefinition => {
-                                            lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 1)
-                                        },
-                                        .LspReferences => {
-                                            lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 3)
-                                        },
-                                        .LspCompletion => {
-                                            let _ = refresh_insert_completion(ed, mut lsp_ui, cfg_rt.settings.complete, cwd, true)
-                                            lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
-                                            complete_debounce_due = 0
-                                        },
-                                        .LspNextDiag => {
-                                            jump_diagnostic(mut ed, lsp_ui, true)
-                                        },
-                                        .LspPrevDiag => {
-                                            jump_diagnostic(mut ed, lsp_ui, false)
-                                        },
-                                        .LspRename { new_name } => {
-                                            lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .Rename { new_name: new_name.clone() }, lsp_ui)
-                                        },
-                                        .LspCodeAction { start_line, start_col, end_line, end_col } => {
-                                            let rng = bvim.lsp.Range {
-                                                start: bvim.lsp.Position { line: start_line, character: start_col },
-                                                end: bvim.lsp.Position { line: end_line, character: end_col },
-                                            }
-                                            lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .CodeAction { range: rng }, lsp_ui)
-                                        },
-                                        .LspDocumentSymbols => {
-                                            lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .DocumentSymbols, lsp_ui)
-                                        },
-                                        .LspWorkspaceSymbols { query } => {
-                                            lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .WorkspaceSymbols { query: query.clone() }, lsp_ui)
-                                        },
-                                        .OpenDiagnosticsPicker => {
-                                            let items = build_diagnostics_picker_items(ed, lsp_ui, cwd)
-                                            if items.is_empty() {
-                                                ed.set_message("No diagnostics", false)
-                                            } else {
-                                                let st = bvim.picker.State.open_list(.Diagnostics, move items)
-                                                sync_picker_preview(ed, mut st)
-                                                picker = .Some(move st)
-                                            }
-                                        },
-                                        .LspDiagnosticFloat => {
-                                            if !show_line_diagnostic_float(ed, mut lsp_ui) {
-                                                ed.set_message("No diagnostics on current line", false)
-                                            }
-                                        },
-                                        .WriteAll => {
-                                            let saved_cnt = write_all_dirty_buffers(mut ed, mut lsp_client, mut plugin_mgr, cwd)
-                                            if saved_cnt == 0 {
-                                                ed.set_message("No modified named buffers to save", false)
-                                            } else {
-                                                let w = if saved_cnt == 1 { "file" } else { "files" }
-                                                ed.set_message("Saved $saved_cnt $w", false)
-                                            }
-                                        },
-                                        .ReloadConfig => {
-                                            cfg_rt.last_raw = ""
-                                            if cfg_rt.reload(mut ed, true) {
-                                                palette = palette_for_theme(cfg_rt.settings.theme)
-                                                lsp_ui.ghost_text_enabled = cfg_rt.settings.complete.ghost_text
-                                            }
-                                        },
-                                        .SetTheme { mode } => {
-                                            cfg_rt.settings.theme = match mode {
-                                                1 => .Light,
-                                                2 => .Ansi,
-                                                _ => .Dark,
-                                            }
-                                            palette = palette_for_theme(cfg_rt.settings.theme)
-                                        },
-                                        .SetTabline { mode } => {
-                                            if mode == 0 {
-                                                cfg_rt.settings.tabline.show = .Never
-                                                ed.set_message("Tabline: never", false)
-                                            } else if mode == 2 {
-                                                cfg_rt.settings.tabline.show = .Always
-                                                ed.set_message("Tabline: always", false)
-                                            } else {
-                                                cfg_rt.settings.tabline.show = .Auto
-                                                ed.set_message("Tabline: auto", false)
-                                            }
-                                        },
-                                        .OpenExplorer { from_file } => {
-                                            explorer = .Some(open_explorer_for_editor(ed, cwd, from_file))
-                                        },
-                                        .OpenTerminal { cmd } => {
-                                            match move term_pane {
-                                                .Some(old_tp) => old_tp.close(),
-                                                .None => {},
-                                            }
-                                            let th = compute_term_height(scr.rows.to_u64(), true)
-                                            let body_r: u16 = if th > 1 { (th - 1).to_u16() } else { 4 }
-                                            let spawned_tp = try bvim.term_pane.Pane.spawn_shell(cmd, cwd, body_r, scr.cols)
-                                            match move spawned_tp {
-                                                .Ok(tp) => {
-                                                    term_pane = .Some(move tp)
-                                                    term_focused = true
-                                                    term_insert = true
-                                                    term_ctrl_bslash = false
-                                                },
-                                                .Err(_) => {
-                                                    term_pane = .None
-                                                    ed.set_message("Failed to open :terminal", true)
-                                                },
-                                            }
-                                        },
-                                        .Write { path, quit_after } => {
-                                            let fmt_err: Option<str> = if cfg_rt.settings.format.format_on_save {
-                                                format_active_buffer(mut ed, cfg_rt.settings.format, cwd, true)
-                                            } else {
-                                                .None
-                                            }
-                                            let should_quit = execute_io_request(mut ed, .Write { path: path.clone(), quit_after })
-                                            if !should_quit {
-                                                if fmt_err is .Some(emsg) {
-                                                    ed.set_message(emsg, true)
-                                                }
-                                            }
-                                            lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
-                                            plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed, cwd, false))
-                                            if should_quit {
-                                                running = false
-                                                break
-                                            }
-                                        },
-                                        .WriteNoFormat { path } => {
-                                            let _ = execute_io_request(mut ed, .WriteNoFormat { path: path.clone() })
-                                            lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
-                                            plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed, cwd, false))
-                                        },
-                                        .FormatBuffer => {
-                                            let _ = format_active_buffer(mut ed, cfg_rt.settings.format, cwd, false)
-                                        },
-                                        .ToggleFormatOnSave => {
-                                            cfg_rt.settings.format.format_on_save = !cfg_rt.settings.format.format_on_save
-                                            let state = if cfg_rt.settings.format.format_on_save { "ON" } else { "OFF" }
-                                            ed.set_message("Format on save: $state", false)
-                                        },
-                                        .ClipboardRead { after, count, reg } => {
-                                            let sys_text = read_native_clipboard(clip_provider) ?? ""
-                                            ed.paste_clipboard(sys_text, after, count, reg)
-                                        },
-                                        .CopyPathRef { absolute } => {
-                                            handle_copy_path_ref(mut ed, cwd, home, absolute)
-                                        },
-                                        .CopyCodeBlock { start_line, end_line } => {
-                                            handle_copy_code_block(mut ed, cwd, home, start_line, end_line)
-                                        },
-                                        .Open { path } => {
-                                            open_file_into(mut ed, path)
-                                            plugin_mgr.broadcast_event("BufOpen", build_plugin_context(ed, cwd, false))
-                                        },
-                                        .ListPlugins => {
-                                            let _ = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
-                                            lsp_ui.hover = .Some(HoverPopup { title: "Plugins", text: plugin_mgr.summary_text() })
-                                        },
-                                        .PluginCommand { name, args, has_range } => {
-                                            let _ = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
-                                            if plugin_mgr.dispatch_command(name, args, build_plugin_context(ed, cwd, has_range)) {
-                                                let _ = drain_plugin_actions(mut plugin_mgr, 50_000_000, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
-                                            } else {
-                                                ed.set_message("Not an editor command: $name", true)
-                                            }
-                                        },
-                                        _ => {
-                                            if execute_io_request(mut ed, req) {
-                                                running = false
-                                                break
-                                            }
-                                        },
-                                    }
-                                    if ed.mode != .Insert {
-                                        lsp_ui.complete.close()
-                                        lsp_ui.signature = .None
-                                        complete_debounce_due = 0
-                                    } else if was_insert && !triggered_completion {
-                                        if cfg_rt.settings.complete.signature_help {
-                                            if step_key.code is .Char { ch } && !step_key.ctrl && !step_key.alt {
-                                                if ch == 40 || ch == 44 {
-                                                    lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 4)
-                                                } else if ch == 41 {
-                                                    lsp_ui.signature = .None
-                                                }
-                                            }
-                                        }
-                                        if cfg_rt.settings.complete.auto_show {
-                                            if is_complete_typing_key(step_key) {
-                                                let (need_lsp, imm) = refresh_insert_completion(ed, mut lsp_ui, cfg_rt.settings.complete, cwd, false)
-                                                if need_lsp {
-                                                    if imm {
-                                                        lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
-                                                        complete_debounce_due = 0
-                                                    } else {
-                                                        complete_debounce_due = now + 60_000_000
-                                                    }
-                                                } else {
-                                                    complete_debounce_due = 0
-                                                }
-                                            } else {
-                                                lsp_ui.complete.close()
-                                                complete_debounce_due = 0
-                                            }
-                                        }
-                                    }
-                                    if ed.mode != .Command {
-                                        lsp_ui.cmdline_complete.close()
-                                    } else if was_command && lsp_ui.cmdline_complete.open && cfg_rt.settings.complete.cmdline {
-                                        refresh_cmdline_completion(ed, mut lsp_ui, plugin_mgr.command_names(), cwd)
-                                    }
-                                    if ed.take_clipboard_write() is .Some(clip_text) {
-                                        write_system_clipboard(mut host, mut ed, clip_provider, in_tmux, clip_text)
-                                    }
-                                    if !running {
-                                        break
-                                    }
+                                match keymap_matcher.feed(
+                                    cfg_rt.settings,
+                                    plugin_mgr.keymaps(),
+                                    ed.mode,
+                                    ed.is_awaiting_key(),
+                                    ke,
+                                    now,
+                                ) {
+                                    .Pending => continue,
+                                    .Emit { keys } => {
+                                        seq = move keys
+                                        run_editor_seq = true
+                                    },
                                 }
                             }
                         }
                     },
                     .Paste { span } => {
+                        keymap_matcher.reset()
                         if span.len > 0 && span.off + span.len <= scr.rx.len() {
                             let raw_bytes = scr.rx.view_of()[span.off..(span.off + span.len)]
                             lsp_ui.hover = .None
@@ -720,6 +478,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                         }
                     },
                     .Mouse { kind, button, col, row, .. } => {
+                        keymap_matcher.reset()
                         if kind == terminal.MOUSE_PRESS && button == 0 && row == 0
                             && picker is .None && explorer is .None
                             && tabline_visible(ed, cfg_rt.settings.tabline, scr.rows.to_u64()) {
@@ -763,6 +522,276 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                         scr.dirty = true
                     },
                     _ => {},
+                }
+                }
+                if run_editor_seq {
+                    for step_key in seq {
+                        let was_insert = ed.mode == .Insert
+                        let was_command = ed.mode == .Command
+                        let req = ed.handle_key(step_key)
+                        let triggered_completion: bool = req is .LspCompletion
+                        match req {
+                            .OpenPicker { kind: pk } => {
+                                grep_debounce_due = 0
+                                preview_debounce_due = 0
+                                if pk == 1 {
+                                    let st = bvim.picker.State.open_buffers(buffer_picker_items(ed))
+                                    sync_picker_preview(ed, mut st)
+                                    picker = .Some(move st)
+                                } else if pk == 2 {
+                                    let st = bvim.picker.State.open_grep_async(".")
+                                    if !cached_files_complete && cached_walk_gen == 0 {
+                                        let g = picker_gen.fetch_add(1, .Relaxed) + 1
+                                        cached_files.clear()
+                                        cached_walk_gen = g
+                                        let _ = picker_req.send(.Walk {
+                                            root: ".",
+                                            limit: bvim.picker.DEFAULT_FILES_LIMIT,
+                                            gen: g,
+                                        })
+                                    }
+                                    picker = .Some(move st)
+                                } else if cached_files_complete {
+                                    let st = bvim.picker.State.open_files_cached(".", cached_files.clone())
+                                    sync_picker_preview(ed, mut st)
+                                    picker = .Some(move st)
+                                } else {
+                                    let g = picker_gen.fetch_add(1, .Relaxed) + 1
+                                    cached_files.clear()
+                                    cached_walk_gen = g
+                                    let st = bvim.picker.State.open_files_streaming(".", g)
+                                    let _ = picker_req.send(.Walk {
+                                        root: ".",
+                                        limit: bvim.picker.DEFAULT_FILES_LIMIT,
+                                        gen: g,
+                                    })
+                                    picker = .Some(move st)
+                                }
+                            },
+                            .LspHover => {
+                                lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 0)
+                            },
+                            .LspDefinition => {
+                                lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 1)
+                            },
+                            .LspReferences => {
+                                lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 3)
+                            },
+                            .LspCompletion => {
+                                let _ = refresh_insert_completion(ed, mut lsp_ui, cfg_rt.settings.complete, cwd, true)
+                                lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
+                                complete_debounce_due = 0
+                            },
+                            .LspNextDiag => {
+                                jump_diagnostic(mut ed, lsp_ui, true)
+                            },
+                            .LspPrevDiag => {
+                                jump_diagnostic(mut ed, lsp_ui, false)
+                            },
+                            .LspRename { new_name } => {
+                                lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .Rename { new_name: new_name.clone() }, lsp_ui)
+                            },
+                            .LspCodeAction { start_line, start_col, end_line, end_col } => {
+                                let rng = bvim.lsp.Range {
+                                    start: bvim.lsp.Position { line: start_line, character: start_col },
+                                    end: bvim.lsp.Position { line: end_line, character: end_col },
+                                }
+                                lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .CodeAction { range: rng }, lsp_ui)
+                            },
+                            .LspDocumentSymbols => {
+                                lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .DocumentSymbols, lsp_ui)
+                            },
+                            .LspWorkspaceSymbols { query } => {
+                                lsp_client = send_lsp_extra_request(mut ed, move lsp_client, cwd, .WorkspaceSymbols { query: query.clone() }, lsp_ui)
+                            },
+                            .OpenDiagnosticsPicker => {
+                                let items = build_diagnostics_picker_items(ed, lsp_ui, cwd)
+                                if items.is_empty() {
+                                    ed.set_message("No diagnostics", false)
+                                } else {
+                                    let st = bvim.picker.State.open_list(.Diagnostics, move items)
+                                    sync_picker_preview(ed, mut st)
+                                    picker = .Some(move st)
+                                }
+                            },
+                            .LspDiagnosticFloat => {
+                                if !show_line_diagnostic_float(ed, mut lsp_ui) {
+                                    ed.set_message("No diagnostics on current line", false)
+                                }
+                            },
+                            .WriteAll => {
+                                let saved_cnt = write_all_dirty_buffers(mut ed, mut lsp_client, mut plugin_mgr, cwd)
+                                if saved_cnt == 0 {
+                                    ed.set_message("No modified named buffers to save", false)
+                                } else {
+                                    let w = if saved_cnt == 1 { "file" } else { "files" }
+                                    ed.set_message("Saved $saved_cnt $w", false)
+                                }
+                            },
+                            .ReloadConfig => {
+                                cfg_rt.last_raw = ""
+                                if cfg_rt.reload(mut ed, true) {
+                                    palette = palette_for_theme(cfg_rt.settings.theme)
+                                    lsp_ui.ghost_text_enabled = cfg_rt.settings.complete.ghost_text
+                                }
+                            },
+                            .SetTheme { mode } => {
+                                cfg_rt.settings.theme = match mode {
+                                    1 => .Light,
+                                    2 => .Ansi,
+                                    _ => .Dark,
+                                }
+                                palette = palette_for_theme(cfg_rt.settings.theme)
+                            },
+                            .SetTabline { mode } => {
+                                if mode == 0 {
+                                    cfg_rt.settings.tabline.show = .Never
+                                    ed.set_message("Tabline: never", false)
+                                } else if mode == 2 {
+                                    cfg_rt.settings.tabline.show = .Always
+                                    ed.set_message("Tabline: always", false)
+                                } else {
+                                    cfg_rt.settings.tabline.show = .Auto
+                                    ed.set_message("Tabline: auto", false)
+                                }
+                            },
+                            .OpenExplorer { from_file } => {
+                                explorer = .Some(open_explorer_for_editor(ed, cwd, from_file))
+                            },
+                            .OpenTerminal { cmd } => {
+                                match move term_pane {
+                                    .Some(old_tp) => old_tp.close(),
+                                    .None => {},
+                                }
+                                let th = compute_term_height(scr.rows.to_u64(), true)
+                                let body_r: u16 = if th > 1 { (th - 1).to_u16() } else { 4 }
+                                let spawned_tp = try bvim.term_pane.Pane.spawn_shell(cmd, cwd, body_r, scr.cols)
+                                match move spawned_tp {
+                                    .Ok(tp) => {
+                                        term_pane = .Some(move tp)
+                                        term_focused = true
+                                        term_insert = true
+                                        term_ctrl_bslash = false
+                                    },
+                                    .Err(_) => {
+                                        term_pane = .None
+                                        ed.set_message("Failed to open :terminal", true)
+                                    },
+                                }
+                            },
+                            .Write { path, quit_after } => {
+                                let fmt_err: Option<str> = if cfg_rt.settings.format.format_on_save {
+                                    format_active_buffer(mut ed, cfg_rt.settings.format, cwd, true)
+                                } else {
+                                    .None
+                                }
+                                let should_quit = execute_io_request(mut ed, .Write { path: path.clone(), quit_after })
+                                if !should_quit {
+                                    if fmt_err is .Some(emsg) {
+                                        ed.set_message(emsg, true)
+                                    }
+                                }
+                                lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
+                                plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed, cwd, false))
+                                if should_quit {
+                                    running = false
+                                    break
+                                }
+                            },
+                            .WriteNoFormat { path } => {
+                                let _ = execute_io_request(mut ed, .WriteNoFormat { path: path.clone() })
+                                lsp_client = notify_lsp_saved(move lsp_client, resolve_abs_path(cwd, path))
+                                plugin_mgr.broadcast_event("BufSave", build_plugin_context(ed, cwd, false))
+                            },
+                            .FormatBuffer => {
+                                let _ = format_active_buffer(mut ed, cfg_rt.settings.format, cwd, false)
+                            },
+                            .ToggleFormatOnSave => {
+                                cfg_rt.settings.format.format_on_save = !cfg_rt.settings.format.format_on_save
+                                let state = if cfg_rt.settings.format.format_on_save { "ON" } else { "OFF" }
+                                ed.set_message("Format on save: $state", false)
+                            },
+                            .ClipboardRead { after, count, reg } => {
+                                let sys_text = read_native_clipboard(clip_provider) ?? ""
+                                ed.paste_clipboard(sys_text, after, count, reg)
+                            },
+                            .CopyPathRef { absolute } => {
+                                handle_copy_path_ref(mut ed, cwd, home, absolute)
+                            },
+                            .CopyCodeBlock { start_line, end_line } => {
+                                handle_copy_code_block(mut ed, cwd, home, start_line, end_line)
+                            },
+                            .Open { path } => {
+                                open_file_into(mut ed, path)
+                                plugin_mgr.broadcast_event("BufOpen", build_plugin_context(ed, cwd, false))
+                            },
+                            .ListPlugins => {
+                                let _ = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
+                                lsp_ui.hover = .Some(HoverPopup { title: "Plugins", text: plugin_mgr.summary_text() })
+                            },
+                            .PluginCommand { name, args, has_range } => {
+                                let _ = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
+                                if plugin_mgr.dispatch_command(name, args, build_plugin_context(ed, cwd, has_range)) {
+                                    let _ = drain_plugin_actions(mut plugin_mgr, 50_000_000, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
+                                } else {
+                                    ed.set_message("Not an editor command: $name", true)
+                                }
+                            },
+                            _ => {
+                                if execute_io_request(mut ed, req) {
+                                    running = false
+                                    break
+                                }
+                            },
+                        }
+                        if ed.mode != .Insert {
+                            lsp_ui.complete.close()
+                            lsp_ui.signature = .None
+                            complete_debounce_due = 0
+                        } else if was_insert && !triggered_completion {
+                            if cfg_rt.settings.complete.signature_help {
+                                if step_key.code is .Char { ch } && !step_key.ctrl && !step_key.alt {
+                                    if ch == 40 || ch == 44 {
+                                        lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 4)
+                                    } else if ch == 41 {
+                                        lsp_ui.signature = .None
+                                    }
+                                }
+                            }
+                            if cfg_rt.settings.complete.auto_show {
+                                if is_complete_typing_key(step_key) {
+                                    let (need_lsp, imm) = refresh_insert_completion(ed, mut lsp_ui, cfg_rt.settings.complete, cwd, false)
+                                    if need_lsp {
+                                        if imm {
+                                            lsp_client = send_lsp_cursor_request(ed, move lsp_client, cwd, 2)
+                                            complete_debounce_due = 0
+                                        } else {
+                                            complete_debounce_due = now + 60_000_000
+                                        }
+                                    } else {
+                                        complete_debounce_due = 0
+                                    }
+                                } else {
+                                    lsp_ui.complete.close()
+                                    complete_debounce_due = 0
+                                }
+                            }
+                        }
+                        if ed.mode != .Command {
+                            lsp_ui.cmdline_complete.close()
+                        } else if was_command && lsp_ui.cmdline_complete.open && cfg_rt.settings.complete.cmdline {
+                            refresh_cmdline_completion(ed, mut lsp_ui, plugin_mgr.command_names(), cwd)
+                        }
+                        if ed.take_clipboard_write() is .Some(clip_text) {
+                            write_system_clipboard(mut host, mut ed, clip_provider, in_tmux, clip_text)
+                        }
+                        if !running {
+                            break
+                        }
+                    }
+                    if !running {
+                        break
+                    }
                 }
             }
             picker = match move picker {
