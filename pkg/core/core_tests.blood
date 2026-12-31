@@ -569,3 +569,89 @@ test "LSP rename code action symbols diagnostics and wa keybindings" {
     assert ed.feed_keys("<C-w>d") == .LspDiagnosticFloat
     assert ed.feed_keys(":wa<CR>") == .WriteAll
 }
+
+test "agent copy path and code block keymaps emit requests and warn on unnamed buffers" {
+    let unnamed = Editor.from_str("hello\nworld\n", .None)
+    assert unnamed.feed_keys("<Space>af") == .None
+    assert unnamed.status_msg == "Buffer is not backed by a file"
+    assert unnamed.status_is_err
+
+    unnamed.set_message("", false)
+    assert unnamed.feed_keys("<Space>aF") == .None
+    assert unnamed.status_msg == "Buffer is not backed by a file"
+    assert unnamed.status_is_err
+
+    unnamed.set_message("", false)
+    assert unnamed.feed_keys("V<Space>ac") == .None
+    assert unnamed.status_msg == "Buffer is not backed by a file"
+    assert unnamed.status_is_err
+
+    let ed = Editor.from_str("line1\nline2\nline3", .Some("src/a.blood"))
+    assert ed.feed_keys("<Space>af") == .CopyPathRef { absolute: false }
+    assert ed.feed_keys("j<Space>aF") == .CopyPathRef { absolute: true }
+
+    // Downward visual-line selection
+    assert ed.feed_keys("Vj<Space>ac") == .CopyCodeBlock { start_line: 1, end_line: 2 }
+    assert ed.mode == .Normal
+
+    // Upward visual-line selection normalizes start_line <= end_line
+    assert ed.feed_keys("GVk<Space>ac") == .CopyCodeBlock { start_line: 1, end_line: 2 }
+    assert ed.mode == .Normal
+
+    // Charwise single-line selection
+    assert ed.feed_keys("v2l<Space>ac") == .CopyCodeBlock { start_line: 1, end_line: 1 }
+    assert ed.mode == .Normal
+
+    // Blockwise multi-line selection
+    assert ed.feed_keys("<C-v>j<Space>ac") == .CopyCodeBlock { start_line: 1, end_line: 2 }
+    assert ed.mode == .Normal
+}
+
+test "visual clipboard yank Space+ay and Space+y across charwise linewise and blockwise modes" {
+    // Charwise with notification (<Space>ay) and silent (<Space>y)
+    let ed = Editor.from_str("alpha\nbeta\ngamma", .Some("a.txt"))
+    let _ = ed.feed_keys("v2l<Space>ay")
+    assert ed.mode == .Normal
+    assert ed.register_text(34) == "alp"
+    assert ed.register_kind(34) == .Some(.Charwise)
+    assert ed.take_clipboard_write() == .Some("alp")
+    assert ed.status_msg == "Copied 1 line"
+    assert !ed.status_is_err
+
+    ed.set_message("", false)
+    let _ = ed.feed_keys("0v2l<Space>y")
+    assert ed.mode == .Normal
+    assert ed.register_text(34) == "alp"
+    assert ed.register_kind(34) == .Some(.Charwise)
+    assert ed.take_clipboard_write() == .Some("alp")
+    assert ed.status_msg.is_empty()
+
+    // Linewise (<Space>ay) preserves Linewise kind and notifies line count
+    let _ = ed.feed_keys("0Vj<Space>ay")
+    assert ed.mode == .Normal
+    assert ed.register_kind(34) == .Some(.Linewise)
+    assert ed.take_clipboard_write() == .Some("alpha\nbeta\n")
+    assert ed.status_msg == "Copied 2 lines"
+
+    // Linewise on final line without trailing newline still appends '\n' to clipboard text
+    ed.set_message("", false)
+    let _ = ed.feed_keys("GV<Space>y")
+    assert ed.mode == .Normal
+    assert ed.register_kind(34) == .Some(.Linewise)
+    assert ed.take_clipboard_write() == .Some("gamma\n")
+    assert ed.status_msg.is_empty()
+    // Paste verifies Linewise register behavior inside the editor
+    let _ = ed.feed_keys("ggp")
+    assert ed.text() == "alpha\ngamma\nbeta\ngamma"
+
+    // Blockwise (<C-v> + <Space>ay) preserves Blockwise kind and pastes blockwise
+    let ed_blk = Editor.from_str("abcd\nefgh\nijkl", .Some("b.txt"))
+    let _ = ed_blk.feed_keys("<C-v>jl<Space>ay")
+    assert ed_blk.mode == .Normal
+    assert ed_blk.register_text(34) == "ab\nef"
+    assert ed_blk.register_kind(34) == .Some(.Blockwise)
+    assert ed_blk.take_clipboard_write() == .Some("ab\nef")
+    assert ed_blk.status_msg == "Copied 2 lines"
+    let _ = ed_blk.feed_keys("gg$$p")
+    assert ed_blk.text() == "abcdab\nefghef\nijkl"
+}

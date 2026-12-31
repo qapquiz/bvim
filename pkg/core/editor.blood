@@ -58,6 +58,7 @@ priv enum Awaiting {
     LeaderExplore,
     LeaderRename,
     LeaderCode,
+    LeaderAgent,
     BracketNext,
     BracketPrev,
     MacroRecord,
@@ -124,6 +125,8 @@ pub enum IoRequest {
     ToggleFormatOnSave,
     WriteNoFormat { path: str },
     ClipboardRead { after: bool, count: u64, reg: u32 },
+    CopyPathRef { absolute: bool },
+    CopyCodeBlock { start_line: u64, end_line: u64 },
 }
 
 @derive(Copy)
@@ -784,6 +787,23 @@ pub fn Editor.register_text(ed: Editor, reg: u32) -> str {
     }
 }
 
+/// Register kind (`Charwise`, `Linewise`, or `Blockwise`) stored in `reg`, if populated.
+pub fn Editor.register_kind(ed: Editor, reg: u32) -> Option<RegisterKind> {
+    match ed.registers.get_view(reg) {
+        .Some(r) => .Some(r.kind),
+        .None => .None,
+    }
+}
+
+/// Store `text` in the unnamed (`"`), yank (`0`), and clipboard (`+`) registers with `kind`,
+/// and queue it for system clipboard emission.
+pub fn Editor.store_clipboard_register(mut ed: Editor, text: str, kind: RegisterKind) {
+    ed.registers.insert(34, Register { text: text.clone(), kind })
+    ed.registers.insert(48, Register { text: text.clone(), kind })
+    ed.registers.insert(43, Register { text: text.clone(), kind })
+    ed.pending_clipboard_write = .Some(text.clone())
+}
+
 /// Active macro register (`'a'..'z'`) while recording with `q{reg}`, or `None`.
 pub fn Editor.recording_macro_reg(ed: Editor) -> Option<u32> {
     ed.recording_macro
@@ -1276,10 +1296,28 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                     ed.awaiting = .LeaderCode
                     return .None
                 }
+                if ch == 97 {
+                    // <Space>a: agent / copy prefix (<Space>af, <Space>aF)
+                    ed.awaiting = .LeaderAgent
+                    return .None
+                }
                 if ch == 100 {
                     // <Space>d: show full diagnostic float for current line
                     return .LspDiagnosticFloat
                 }
+            }
+            return .None
+        },
+        .LeaderAgent => {
+            ed.awaiting = .None
+            clear_pending(mut ed)
+            if key.code is .Char { ch } && !key.ctrl && !key.alt && (ch == 102 || ch == 70) {
+                // <Space>af (relative) / <Space>aF (absolute): copy path#L<line>
+                if !(ed.buffers[ed.active_buf].path is .Some(p) && !p.is_empty()) {
+                    ed.set_message("Buffer is not backed by a file", true)
+                    return .None
+                }
+                return .CopyPathRef { absolute: ch == 70 }
             }
             return .None
         },
@@ -2399,6 +2437,38 @@ priv fn visual_selected_lines(ed: Editor) -> Option<(u64, u64)> {
     .None
 }
 
+priv fn visual_clipboard_yank(mut ed: Editor, notify: bool) {
+    let (text, kind, line_cnt): (str, RegisterKind, u64) = if ed.mode == .VisualBlock {
+        let .Some(br) = ed.visual_block_rect() else {
+            return
+        }
+        (yank_and_maybe_delete_block(mut ed, br, false), .Blockwise, br.end_line - br.start_line + 1)
+    } else {
+        let .Some(rng) = ed.visual_range() else {
+            return
+        }
+        let lc: u64 = match visual_selected_lines(ed) {
+            .Some((l0, l1)) => l1 - l0 + 1,
+            .None => 1,
+        }
+        let raw = ed.buffers[ed.active_buf].buf.rope.slice_to_str(rng.start, rng.end)
+        if rng.linewise {
+            let with_nl = if raw.ends_with("\n") { raw } else { "$raw\n" }
+            (with_nl, .Linewise, lc)
+        } else {
+            (raw, .Charwise, lc)
+        }
+    }
+    ed.store_clipboard_register(text, kind)
+    ed.mode = .Normal
+    ed.block_extend_eol = false
+    clear_pending(mut ed)
+    if notify {
+        let unit = if line_cnt == 1 { "line" } else { "lines" }
+        ed.set_message("Copied $line_cnt $unit", false)
+    }
+}
+
 priv fn handle_visual(mut ed: Editor, key: KeyEvent) -> IoRequest {
     if key.code == .Escape {
         ed.mode = .Normal
@@ -2446,6 +2516,42 @@ priv fn handle_visual(mut ed: Editor, key: KeyEvent) -> IoRequest {
             }
             if ch == 99 {
                 ed.awaiting = .LeaderCode
+                return .None
+            }
+            if ch == 97 {
+                // <Space>a in Visual: agent copy prefix (<Space>ac, <Space>ay)
+                ed.awaiting = .LeaderAgent
+                return .None
+            }
+            if ch == 121 {
+                // <Space>y in Visual: yank selection to clipboard (silent)
+                visual_clipboard_yank(mut ed, false)
+                return .None
+            }
+        }
+        return .None
+    }
+    if ed.awaiting == .LeaderAgent {
+        ed.awaiting = .None
+        if key.code is .Char { ch } && !key.ctrl && !key.alt {
+            if ch == 99 {
+                // <Space>ac in Visual: copy selected whole lines as fenced markdown code block
+                if !(ed.buffers[ed.active_buf].path is .Some(p) && !p.is_empty()) {
+                    ed.set_message("Buffer is not backed by a file", true)
+                    return .None
+                }
+                let .Some((l0, l1)) = visual_selected_lines(ed) else {
+                    ed.set_message("No selection to copy", true)
+                    return .None
+                }
+                ed.mode = .Normal
+                ed.block_extend_eol = false
+                clear_pending(mut ed)
+                return .CopyCodeBlock { start_line: l0, end_line: l1 }
+            }
+            if ch == 121 {
+                // <Space>ay in Visual: yank selection to clipboard and notify line count
+                visual_clipboard_yank(mut ed, true)
                 return .None
             }
         }
