@@ -94,6 +94,23 @@ detect_target() {
   esac
 }
 
+resolve_latest_version() {
+  resolved=$(curl -fsSLI -o /dev/null -w '%{url_effective}' --proto '=https' --tlsv1.2 \
+    "https://github.com/${REPO}/releases/latest")
+  case "$resolved" in
+    */releases/tag/*)
+      tag=${resolved#*/releases/tag/}
+      tag=${tag%%\?*}
+      tag=${tag%%#*}
+      [ -n "$tag" ] || die "could not determine latest release tag for ${REPO}"
+      printf '%s\n' "$tag"
+      ;;
+    *)
+      die "could not determine latest release for ${REPO}"
+      ;;
+  esac
+}
+
 verify_sha256() {
   file=$1
   sums=$2
@@ -128,6 +145,10 @@ main() {
 
   command -v curl >/dev/null 2>&1 || die "curl is required"
   command -v tar  >/dev/null 2>&1 || die "tar is required"
+
+  if [ "$VERSION" = "latest" ]; then
+    VERSION=$(resolve_latest_version)
+  fi
 
   target=$(detect_target)
   archive="bvim-${target}.tar.gz"
