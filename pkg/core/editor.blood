@@ -119,6 +119,7 @@ pub enum IoRequest {
     SetTabline { mode: u8 },
     OpenTerminal { cmd: Option<str>, vertical: bool = false },
     FocusTerminal,
+    FocusEdge { dir: u8 },
     OpenExplorer { from_file: bool },
     PluginCommand { name: str, args: str, has_range: bool = false },
     ListPlugins,
@@ -1316,8 +1317,7 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                 // <C-w>t: focus open terminal split
                 return .FocusTerminal
             }
-            handle_window_command(mut ed, key)
-            return .None
+            return handle_window_command(mut ed, key)
         },
         .Leader => {
             ed.awaiting = .None
@@ -1550,10 +1550,10 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
                 ed.awaiting = .WinCmd
                 return .None
             }
-            if focus_neighbor_by_char(mut ed, ch) {
-                // <C-h/j/k/l>: focus neighboring split
+            if focus_neighbor_by_char(mut ed, ch) is .Some(nav_req) {
+                // <C-h/j/k/l>: focus neighboring split (or report edge for docked terminal)
                 clear_pending(mut ed)
-                return .None
+                return nav_req
             }
             if ch == 111 {
                 // <C-o>: jump backward
@@ -3736,60 +3736,62 @@ priv fn sync_viewport_for_active_pane(mut ed: Editor) {
     sync_active_window(mut ed)
 }
 
-priv fn focus_neighbor_by_char(mut ed: Editor, ch: u32) -> bool {
-    let dir: NavDir = if ch == 104 {
-        .Left
+priv fn focus_neighbor_by_char(mut ed: Editor, ch: u32) -> Option<IoRequest> {
+    let (dir, dir_code): (NavDir, u8) = if ch == 104 {
+        (.Left, 0)
     } else if ch == 106 {
-        .Down
+        (.Down, 1)
     } else if ch == 107 {
-        .Up
+        (.Up, 2)
     } else if ch == 108 {
-        .Right
+        (.Right, 3)
     } else {
-        return false
+        return .None
     }
     let rects = ed.window_rects(ed.viewport_cols, ed.viewport_rows + 1)
     if find_neighbor(rects, ed.active_win_id(), dir) is .Some(target_id) {
         if ed.find_window_by_id(target_id) is .Some(target_idx) {
             ed.focus_window_idx(target_idx)
         }
+        return .Some(.None)
     }
-    true
+    .Some(.FocusEdge { dir: dir_code })
 }
 
-priv fn handle_window_command(mut ed: Editor, key: KeyEvent) {
+priv fn handle_window_command(mut ed: Editor, key: KeyEvent) -> IoRequest {
     let .Char { ch } = key.code else {
-        return
+        return .None
     }
     if ch == 118 {
         // v: vertical split
         ed.split_active_window(.Vertical)
-        return
+        return .None
     }
     if ch == 115 {
         // s: horizontal split
         ed.split_active_window(.Horizontal)
-        return
+        return .None
     }
     if ch == 113 || ch == 99 {
         // q / c: close split
         let _ = ed.close_active_window()
-        return
+        return .None
     }
     if ch == 61 {
         // =: equalize splits
         ed.layout.equalize()
-        return
+        return .None
     }
     if ch == 119 {
-        // w: cycle next window
+        // w: cycle next window (or focus docked terminal if single editor window)
         let n = ed.windows.len()
         if n > 1 {
             ed.focus_window_idx((ed.active_win + 1) % n)
+            return .None
         }
-        return
+        return .FocusTerminal
     }
-    let _ = focus_neighbor_by_char(mut ed, ch)
+    focus_neighbor_by_char(mut ed, ch) ?? .None
 }
 
 priv fn cycle_buffer(mut ed: Editor, forward: bool, count: u64) {

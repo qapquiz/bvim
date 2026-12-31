@@ -245,6 +245,9 @@ test "LSP keybindings emit hover definition completion and diagnostic requests" 
     assert ed.feed_keys(":vterm<CR>") == .OpenTerminal { cmd: .None, vertical: true }
     assert ed.feed_keys(":vterm agy<CR>") == .OpenTerminal { cmd: .Some("agy"), vertical: true }
     assert ed.feed_keys("<C-w>t") == .FocusTerminal
+    assert ed.feed_keys("<C-l>") == .FocusEdge { dir: 3 }
+    assert ed.feed_keys("<C-j>") == .FocusEdge { dir: 1 }
+    assert ed.feed_keys("<C-w>w") == .FocusTerminal
     assert ed.feed_keys(" ff") == .OpenPicker { kind: 0 }
     assert ed.feed_keys(" fb") == .OpenPicker { kind: 1 }
     assert ed.feed_keys(" fw") == .OpenPicker { kind: 2 }

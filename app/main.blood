@@ -741,6 +741,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                     ed.set_message("No open terminal split", false)
                                 }
                             },
+                            .FocusEdge { dir } => {
+                                if term_pane is .Some(_) && ((dir == 3 && term_flags.vertical) || (dir == 1 && !term_flags.vertical)) {
+                                    term_flags.focused = true
+                                    term_flags.insert = true
+                                    term_flags.ctrl_bslash = false
+                                }
+                            },
                             .Write { path, quit_after } => {
                                 let fmt_err: Option<str> = if cfg_rt.settings.format.format_on_save {
                                     format_active_buffer(mut ed, cfg_rt.settings.format, cwd, true)
@@ -1070,6 +1077,13 @@ priv fn handle_term_pane_key(
             flags.focused = false
             return .None
         }
+        return .Some(move tp)
+    }
+
+    // <C-h> (right vertical split) or <C-k> (bottom horizontal split) jumps back to the editor
+    // from both Terminal-Insert and Terminal-Normal modes.
+    if key.ctrl && ((flags.vertical && key.code == (.Char { ch: 104 })) || (!flags.vertical && key.code == (.Char { ch: 107 }))) {
+        flags.focused = false
         return .Some(move tp)
     }
 
