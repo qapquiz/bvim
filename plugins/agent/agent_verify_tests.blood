@@ -1,0 +1,326 @@
+namespace bvim_agent
+
+// Exhaustive `pkg/verify` model check + live `MemFs` SUT conformance + mutation proof for
+// `WatchState` baseline/poll/diff/reset, plus property checks for `shell_single_quote` and
+// unified patch roundtrips (`diff.apply_unified`).
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct WatchModelState {
+    a_base: u8, // 0 = v0, 1 = v1
+    a_disk: u8,
+    a_seen: u8,
+    b_base: u8, // 0 = absent, 1 = present
+    b_disk: u8,
+    b_seen: u8,
+    last_newly_cnt: u8,
+    last_badge_changed: bool,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum WatchAct {
+    EditA,
+    RevertA,
+    CreateB,
+    DeleteB,
+    Poll,
+    ResetBaseline,
+}
+
+@derive(Copy)
+priv struct WatchModel {
+    bug_stale_last_seen: bool,
+}
+
+priv fn watch_badge_sig(a0: u8, a1: u8, b0: u8, b1: u8) -> (u8, u8, u8) {
+    let n: u8 = 0
+    let add: u8 = 0
+    let del: u8 = 0
+    if a0 != a1 {
+        n += 1
+        add += 1
+        del += 1
+    }
+    if b0 != b1 {
+        n += 1
+        if b0 == 0 { add += 1 } else { del += 1 }
+    }
+    (n, add, del)
+}
+
+impl verify.Named<WatchAct> for WatchModel {
+    fn action_name(_m: Self, a: WatchAct) -> str {
+        match a {
+            .EditA => "edit_a",
+            .RevertA => "revert_a",
+            .CreateB => "create_b",
+            .DeleteB => "delete_b",
+            .Poll => "poll",
+            .ResetBaseline => "reset_baseline",
+        }
+    }
+}
+
+impl verify.Model<WatchModelState, WatchAct> for WatchModel {
+    fn init(_m: Self, mut out: Vec<WatchModelState>) {
+        out.push(WatchModelState {
+            a_base: 0,
+            a_disk: 0,
+            a_seen: 0,
+            b_base: 0,
+            b_disk: 0,
+            b_seen: 0,
+            last_newly_cnt: 0,
+            last_badge_changed: false,
+        })
+    }
+
+    fn actions(_m: Self, s: WatchModelState, mut out: Vec<WatchAct>) {
+        if s.a_disk == 0 { out.push(.EditA) } else { out.push(.RevertA) }
+        if s.b_disk == 0 { out.push(.CreateB) } else { out.push(.DeleteB) }
+        out.push(.Poll)
+        out.push(.ResetBaseline)
+    }
+
+    fn step(m: Self, s: WatchModelState, a: WatchAct) -> Option<WatchModelState> {
+        match a {
+            .EditA => .Some(WatchModelState { a_disk: 1, ..s }),
+            .RevertA => .Some(WatchModelState { a_disk: 0, ..s }),
+            .CreateB => .Some(WatchModelState { b_disk: 1, ..s }),
+            .DeleteB => .Some(WatchModelState { b_disk: 0, ..s }),
+            .ResetBaseline => .Some(WatchModelState {
+                a_base: s.a_disk,
+                a_disk: s.a_disk,
+                a_seen: s.a_disk,
+                b_base: s.b_disk,
+                b_disk: s.b_disk,
+                b_seen: s.b_disk,
+                last_newly_cnt: 0,
+                last_badge_changed: false,
+            }),
+            .Poll => {
+                let prev_sig = watch_badge_sig(s.a_base, s.a_seen, s.b_base, s.b_seen)
+                let cur_sig = watch_badge_sig(s.a_base, s.a_disk, s.b_base, s.b_disk)
+                let (newly, _, _) = watch_badge_sig(s.a_seen, s.a_disk, s.b_seen, s.b_disk)
+                let next_a_seen = if m.bug_stale_last_seen { s.a_seen } else { s.a_disk }
+                let next_b_seen = if m.bug_stale_last_seen { s.b_seen } else { s.b_disk }
+                .Some(WatchModelState {
+                    a_base: s.a_base,
+                    a_disk: s.a_disk,
+                    a_seen: next_a_seen,
+                    b_base: s.b_base,
+                    b_disk: s.b_disk,
+                    b_seen: next_b_seen,
+                    last_newly_cnt: newly,
+                    last_badge_changed: cur_sig != prev_sig,
+                })
+            },
+        }
+    }
+
+    fn check(m: Self, s: WatchModelState, mut broken: Vec<verify.FailureId>) {
+        // Polling twice with no FS changes must be quiet (no duplicate notifications/reloads).
+        if verify.Model.step(m, s, .Poll) is .Some(after1) {
+            if verify.Model.step(m, after1, .Poll) is .Some(after2) {
+                if after2.last_newly_cnt != 0 || after2.last_badge_changed {
+                    broken.push(verify.FailureId.invariant("idle_poll_quiet", .Custom("poll_spam")))
+                }
+            }
+        }
+        // ResetBaseline followed by Poll must report zero changes.
+        if verify.Model.step(m, s, .ResetBaseline) is .Some(reset) {
+            if verify.Model.step(m, reset, .Poll) is .Some(after) {
+                let (n_after, _, _) = watch_badge_sig(after.a_base, after.a_seen, after.b_base, after.b_seen)
+                if n_after != 0 {
+                    broken.push(verify.FailureId.invariant("reset_clears_diff", .Custom("stale_after_reset")))
+                }
+            }
+        }
+    }
+}
+
+priv struct WatchSut {
+    ws: WatchState,
+    a_base: u8,
+    a_disk: u8,
+    a_seen: u8,
+    b_base: u8,
+    b_disk: u8,
+    b_seen: u8,
+    last_newly_cnt: u8,
+    last_badge_changed: bool,
+}
+
+priv fn write_sut_files(a_disk: u8, b_disk: u8) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all("/ws")
+    let a_txt = if a_disk == 0 { "a0\n" } else { "a1\n" }
+    let _ = try std.sys.write_text("/ws/a.blood", a_txt)
+    if b_disk == 1 {
+        let _ = try std.sys.write_text("/ws/b.blood", "b1\n")
+    } else if (try std.sys.Fs.exists("/ws/b.blood")).ok() == .Some(true) {
+        let _ = try std.sys.Fs.remove("/ws/b.blood")
+    }
+}
+
+impl verify.Sut<WatchModelState, WatchAct> for WatchSut {
+    fn reset(mut sut: Self) {
+        sut.a_base = 0
+        sut.a_disk = 0
+        sut.a_seen = 0
+        sut.b_base = 0
+        sut.b_disk = 0
+        sut.b_seen = 0
+        sut.last_newly_cnt = 0
+        sut.last_badge_changed = false
+        provide { std.sys.MemFs } {
+            write_sut_files(0, 0)
+            watch_capture_baseline(mut sut.ws, "/ws")
+        }
+    }
+
+    fn apply(mut sut: Self, a: WatchAct) fails { verify.Refused } {
+        match a {
+            .EditA => { sut.a_disk = 1 },
+            .RevertA => { sut.a_disk = 0 },
+            .CreateB => { sut.b_disk = 1 },
+            .DeleteB => { sut.b_disk = 0 },
+            .ResetBaseline => {
+                provide { std.sys.MemFs } {
+                    write_sut_files(sut.a_disk, sut.b_disk)
+                    watch_capture_baseline(mut sut.ws, "/ws")
+                }
+                sut.a_base = sut.a_disk
+                sut.a_seen = sut.a_disk
+                sut.b_base = sut.b_disk
+                sut.b_seen = sut.b_disk
+                sut.last_newly_cnt = 0
+                sut.last_badge_changed = false
+                if !watch_build_unified_diff(sut.ws, .None).is_empty() {
+                    fail verify.Refused {}
+                }
+            },
+            .Poll => {
+                let res = provide { std.sys.MemFs } {
+                    write_sut_files(sut.a_disk, sut.b_disk)
+                    watch_poll(mut sut.ws)
+                }
+                sut.a_seen = sut.a_disk
+                sut.b_seen = sut.b_disk
+                sut.last_newly_cnt = res.newly_changed.len().to_u8()
+                sut.last_badge_changed = res.badge_changed
+                let (want_all_u8, _, _) = watch_badge_sig(sut.a_base, sut.a_disk, sut.b_base, sut.b_disk)
+                let want_all = want_all_u8.to_u64()
+                if res.all_changes.len() != want_all {
+                    fail verify.Refused {}
+                }
+                let patch = watch_build_unified_diff(sut.ws, .None)
+                if (want_all == 0) != patch.is_empty() {
+                    fail verify.Refused {}
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> WatchModelState {
+        WatchModelState {
+            a_base: sut.a_base,
+            a_disk: sut.a_disk,
+            a_seen: sut.a_seen,
+            b_base: sut.b_base,
+            b_disk: sut.b_disk,
+            b_seen: sut.b_seen,
+            last_newly_cnt: sut.last_newly_cnt,
+            last_badge_changed: sut.last_badge_changed,
+        }
+    }
+}
+
+test "model check WatchState baseline poll revert reset and MemFs SUT conformance" {
+    let sp = verify.spec<WatchModel, WatchModelState, WatchAct>(WatchModel { bug_stale_last_seen: false })
+    let space = sp.explore(.{ name: "bvim_agent_watch", deadlock: true })
+    assert space.is_exhausted()
+
+    let sut = WatchSut {
+        ws: WatchState { root: "/ws" },
+        a_base: 0,
+        a_disk: 0,
+        a_seen: 0,
+        b_base: 0,
+        b_disk: 0,
+        b_seen: 0,
+        last_newly_cnt: 0,
+        last_badge_changed: false,
+    }
+    sp.conform(space, mut sut, .{ name: "bvim_agent_watch" })
+
+    // Mutation gate: forgetting to update last_seen on poll must violate idle_poll_quiet.
+    let mutant = verify.spec<WatchModel, WatchModelState, WatchAct>(WatchModel { bug_stale_last_seen: true })
+        .try_explore(.{ name: "bvim_agent_watch_mutant", deadlock: true }).verdict
+    verify.breaks("stale_last_seen_spam", mutant, .{
+        op: .Some("idle_poll_quiet"),
+        kind: .Some(.Custom("poll_spam")),
+    }).assert_caught()
+}
+
+/// POSIX single-quote unescaper used as an inverse oracle for `shell_single_quote`.
+priv fn unquote_posix_single(quoted: str) -> Option<str> {
+    if quoted.len() < 2 || quoted.byte(0) != 39 || quoted.byte(quoted.len() - 1) != 39 {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    let end = quoted.len() - 1
+    while i < end {
+        if quoted.byte(i) == 39 {
+            // Only valid interior single-quote sequence is '\''
+            if i + 3 < end && quoted.byte(i + 1) == 92 && quoted.byte(i + 2) == 39 && quoted.byte(i + 3) == 39 {
+                out.push_byte(39)
+                i += 4
+            } else {
+                return .None
+            }
+        } else {
+            out.push_byte(quoted.byte(i))
+            i += 1
+        }
+    }
+    (try out.to_str()).ok()
+}
+
+priv fn random_lines_doc(mut t: std.Tape) -> str {
+    let vocab: Vec<str> = ["alpha", "beta", "gamma", "delta", "let x = 1", "fn f() {}", ""]
+    let n = t.uint_span(1, 10)
+    let out = std.bytes.Bytes.new()
+    for _ in 0u64..n {
+        out.push_str(vocab[t.pick(vocab.len())])
+        out.push_byte(10)
+    }
+    out.to_str() ?? ""
+}
+
+test "property check shell_single_quote roundtrip and unified diff apply_unified reconstruction" {
+    verify.property(.{ name: "agent_shell_quote_roundtrip", seed: 303, trials: 150 }) { mut t =>
+        let chars: Vec<str> = ["a", " ", "'", "\"", "$", "`", "\\", "\n", ";", "|", "&", "(", ")", "ก"]
+        let n = t.uint_span(0, 32)
+        let b = std.bytes.Bytes.new()
+        for _ in 0u64..n {
+            b.push_str(chars[t.pick(chars.len())])
+        }
+        let raw = b.to_str() ?? ""
+        unquote_posix_single(shell_single_quote(raw)) == .Some(raw)
+    }
+
+    verify.property(.{ name: "agent_unified_diff_roundtrip", seed: 404, trials: 120 }) { mut t =>
+        let before = random_lines_doc(mut t)
+        let after = random_lines_doc(mut t)
+        let a_vec = std.bytes.of_str(before)
+        let b_vec = std.bytes.of_str(after)
+        let patch = diff.format_unified(a_vec.view_of(), b_vec.view_of(), "a/f.blood", "b/f.blood", 3)
+        if before == after {
+            return patch.is_empty()
+        }
+        match try diff.apply_unified(a_vec.view_of(), patch.view_of()) {
+            .Ok(reconstructed) => (try reconstructed.to_str()).ok() == .Some(after),
+            .Err(_) => false,
+        }
+    }
+}

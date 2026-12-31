@@ -1,0 +1,323 @@
+namespace bvim.core
+
+// Exhaustive `pkg/verify` model + SUT conformance + property tests for viewport scrolling
+// (`Editor.scroll_lines`, `<C-e>`, `<C-y>`, `scrolloff` stability) and clean/dirty buffer reload
+// (`Editor.reload_buffer_at_idx`).
+
+priv const SCROLL_TOTAL_LINES: u64 = 10
+priv const SCROLL_PANE_ROWS: u64 = 4
+priv const SCROLL_OFF: u64 = 1 // eff_off for scrolloff=3 on 4-row pane
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv struct ScrollState {
+    top_line: u64,
+    cur_line: u64,
+    dirty: bool,
+    disk_ver: u8, // 0 = 10 lines, 1 = 10 lines edited, 2 = 3 lines (shorter)
+    buf_ver: u8,
+}
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum ScrollAct {
+    ScrollDown3,
+    ScrollUp3,
+    CtrlE,
+    CtrlY,
+    MoveDown,
+    MoveUp,
+    LocalEdit,
+    UndoEdit,
+    DiskV1,
+    DiskShort,
+    ReloadDisk,
+}
+
+@derive(Copy)
+priv struct ScrollModel {
+    bug_skip_scrolloff: bool,
+}
+
+priv fn model_line_count(ver: u8) -> u64 {
+    if ver == 2 { 3 } else { SCROLL_TOTAL_LINES }
+}
+
+priv fn model_eff_off(vis_h: u64) -> u64 {
+    if 3 * 2 >= vis_h { (vis_h - 1) / 2 } else { 3 }
+}
+
+priv fn model_sync_top(top: u64, cur: u64, vis_h: u64) -> u64 {
+    let eff = model_eff_off(vis_h)
+    if cur < top + eff {
+        if cur > eff { cur - eff } else { 0 }
+    } else if cur + eff >= top + vis_h {
+        let want = cur + eff + 1
+        if want > vis_h { want - vis_h } else { 0 }
+    } else {
+        top
+    }
+}
+
+priv fn model_apply_scroll(m: ScrollModel, s: ScrollState, delta: i64) -> ScrollState {
+    let max_top = model_line_count(s.buf_ver).saturating_sub(1)
+    let eff: u64 = if m.bug_skip_scrolloff { 0 } else { SCROLL_OFF }
+    let max_scroll = max_top.saturating_sub(eff)
+    let new_top: u64 = if delta > 0 {
+        std.num.min(max_scroll, s.top_line.saturating_add(delta.to_u64()))
+    } else {
+        s.top_line.saturating_sub(delta.unsigned_abs())
+    }
+    if new_top == s.top_line {
+        return s
+    }
+    let min_cur = std.num.min(max_top, new_top + eff)
+    let max_cur = std.num.min(max_top, new_top + SCROLL_PANE_ROWS - eff - 1)
+    let new_cur = std.num.clamp(s.cur_line, min_cur, max_cur)
+    ScrollState { top_line: new_top, cur_line: new_cur, dirty: s.dirty, disk_ver: s.disk_ver, buf_ver: s.buf_ver }
+}
+
+impl verify.Named<ScrollAct> for ScrollModel {
+    fn action_name(_m: Self, a: ScrollAct) -> str {
+        match a {
+            .ScrollDown3 => "scroll_down_3",
+            .ScrollUp3 => "scroll_up_3",
+            .CtrlE => "ctrl_e",
+            .CtrlY => "ctrl_y",
+            .MoveDown => "j",
+            .MoveUp => "k",
+            .LocalEdit => "local_edit",
+            .UndoEdit => "undo",
+            .DiskV1 => "disk_v1",
+            .DiskShort => "disk_short",
+            .ReloadDisk => "reload_disk",
+        }
+    }
+}
+
+impl verify.Model<ScrollState, ScrollAct> for ScrollModel {
+    fn init(_m: Self, mut out: Vec<ScrollState>) {
+        out.push(ScrollState { top_line: 0, cur_line: 0, dirty: false, disk_ver: 0, buf_ver: 0 })
+    }
+
+    fn actions(_m: Self, s: ScrollState, mut out: Vec<ScrollAct>) {
+        out.push(.ScrollDown3)
+        out.push(.ScrollUp3)
+        out.push(.CtrlE)
+        out.push(.CtrlY)
+        out.push(.MoveDown)
+        out.push(.MoveUp)
+        if !s.dirty {
+            out.push(.LocalEdit)
+        } else {
+            out.push(.UndoEdit)
+        }
+        if s.disk_ver != 1 {
+            out.push(.DiskV1)
+        }
+        if s.disk_ver != 2 {
+            out.push(.DiskShort)
+        }
+        out.push(.ReloadDisk)
+    }
+
+    fn step(m: Self, s: ScrollState, a: ScrollAct) -> Option<ScrollState> {
+        let max_top = model_line_count(s.buf_ver).saturating_sub(1)
+        match a {
+            .ScrollDown3 => .Some(model_apply_scroll(m, s, 3)),
+            .ScrollUp3 => .Some(model_apply_scroll(m, s, -3)),
+            .CtrlE => .Some(model_apply_scroll(m, s, 1)),
+            .CtrlY => .Some(model_apply_scroll(m, s, -1)),
+            .MoveDown => {
+                let nc = std.num.min(max_top, s.cur_line + 1)
+                let nt = model_sync_top(s.top_line, nc, SCROLL_PANE_ROWS)
+                .Some(ScrollState { top_line: nt, cur_line: nc, dirty: s.dirty, disk_ver: s.disk_ver, buf_ver: s.buf_ver })
+            },
+            .MoveUp => {
+                let nc = s.cur_line.saturating_sub(1)
+                let nt = model_sync_top(s.top_line, nc, SCROLL_PANE_ROWS)
+                .Some(ScrollState { top_line: nt, cur_line: nc, dirty: s.dirty, disk_ver: s.disk_ver, buf_ver: s.buf_ver })
+            },
+            .LocalEdit => {
+                let nt = model_sync_top(s.top_line, s.cur_line, SCROLL_PANE_ROWS)
+                .Some(ScrollState { top_line: nt, cur_line: s.cur_line, dirty: true, disk_ver: s.disk_ver, buf_ver: s.buf_ver })
+            },
+            .UndoEdit => {
+                let nt = model_sync_top(s.top_line, s.cur_line, SCROLL_PANE_ROWS)
+                .Some(ScrollState { top_line: nt, cur_line: s.cur_line, dirty: false, disk_ver: s.disk_ver, buf_ver: s.buf_ver })
+            },
+            .DiskV1 => .Some(ScrollState { top_line: s.top_line, cur_line: s.cur_line, dirty: s.dirty, disk_ver: 1, buf_ver: s.buf_ver }),
+            .DiskShort => .Some(ScrollState { top_line: s.top_line, cur_line: s.cur_line, dirty: s.dirty, disk_ver: 2, buf_ver: s.buf_ver }),
+            .ReloadDisk => {
+                if s.dirty || s.disk_ver == s.buf_ver {
+                    return .Some(s)
+                }
+                let new_max = model_line_count(s.disk_ver).saturating_sub(1)
+                let nc = std.num.min(s.cur_line, new_max)
+                let nt = model_sync_top(std.num.min(s.top_line, new_max), nc, SCROLL_PANE_ROWS)
+                .Some(ScrollState { top_line: nt, cur_line: nc, dirty: false, disk_ver: s.disk_ver, buf_ver: s.disk_ver })
+            },
+        }
+    }
+
+    fn check(m: Self, s: ScrollState, mut broken: Vec<verify.FailureId>) {
+        let max_top = model_line_count(s.buf_ver).saturating_sub(1)
+        if s.top_line > max_top || s.cur_line > max_top {
+            broken.push(verify.FailureId.invariant("scroll_bounds", .Custom("line_oob")))
+        }
+        // After any Ctrl-E scroll, sync_viewport must NOT snap top_line back!
+        let after = model_apply_scroll(m, s, 1)
+        if model_sync_top(after.top_line, after.cur_line, SCROLL_PANE_ROWS) != after.top_line {
+            broken.push(verify.FailureId.invariant("scrolloff_no_snapback", .Custom("viewport_snapped_back")))
+        }
+        // Dirty buffers must never be overwritten by ReloadDisk.
+        if s.dirty && s.disk_ver != s.buf_ver {
+            if verify.Model.step(m, s, .ReloadDisk) is .Some(after) && after.buf_ver != s.buf_ver {
+                broken.push(verify.FailureId.invariant("dirty_reload_refused", .Custom("clobbered_dirty")))
+            }
+        }
+    }
+}
+
+priv fn disk_text_for_ver(ver: u8) -> str {
+    if ver == 0 {
+        "L0\nL1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9"
+    } else if ver == 1 {
+        "M0\nM1\nM2\nM3\nM4\nM5\nM6\nM7\nM8\nM9"
+    } else {
+        "S0\nS1\nS2"
+    }
+}
+
+priv struct ScrollSut {
+    ed: Editor,
+    disk_ver: u8,
+    buf_ver: u8,
+}
+
+priv fn make_scroll_sut() -> ScrollSut {
+    let ed = Editor.from_str(disk_text_for_ver(0), .Some("demo.blood"))
+    ed.set_viewport(SCROLL_PANE_ROWS, 40)
+    ScrollSut { ed, disk_ver: 0, buf_ver: 0 }
+}
+
+impl verify.Sut<ScrollState, ScrollAct> for ScrollSut {
+    fn reset(mut sut: Self) {
+        let fresh = make_scroll_sut()
+        sut.ed = move fresh.ed
+        sut.disk_ver = 0
+        sut.buf_ver = 0
+    }
+
+    fn apply(mut sut: Self, a: ScrollAct) fails { verify.Refused } {
+        match a {
+            .ScrollDown3 => { let _ = sut.ed.scroll_lines(sut.ed.active_win, 3, SCROLL_PANE_ROWS) },
+            .ScrollUp3 => { let _ = sut.ed.scroll_lines(sut.ed.active_win, -3, SCROLL_PANE_ROWS) },
+            .CtrlE => { let _ = sut.ed.feed_keys("<C-e>") },
+            .CtrlY => { let _ = sut.ed.feed_keys("<C-y>") },
+            .MoveDown => { let _ = sut.ed.feed_keys("j") },
+            .MoveUp => { let _ = sut.ed.feed_keys("k") },
+            .LocalEdit => { let _ = sut.ed.feed_keys("rX") },
+            .UndoEdit => { let _ = sut.ed.feed_keys("u") },
+            .DiskV1 => { sut.disk_ver = 1 },
+            .DiskShort => { sut.disk_ver = 2 },
+            .ReloadDisk => {
+                let prev_rev = sut.ed.buffers[sut.ed.active_buf].buf.rev
+                let reloaded = sut.ed.reload_buffer_at_idx(sut.ed.active_buf, disk_text_for_ver(sut.disk_ver))
+                if reloaded {
+                    if sut.ed.buffers[sut.ed.active_buf].buf.rev != prev_rev + 1 {
+                        fail verify.Refused {}
+                    }
+                    sut.buf_ver = sut.disk_ver
+                }
+            },
+        }
+        let rope = sut.ed.buffers[sut.ed.active_buf].buf.rope
+        if sut.ed.cursor > rope.byte_len() || !rope.is_char_boundary(sut.ed.cursor) {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(sut: Self) -> ScrollState {
+        ScrollState {
+            top_line: sut.ed.top_line,
+            cur_line: sut.ed.cursor_position().line,
+            dirty: sut.ed.is_dirty(),
+            disk_ver: sut.disk_ver,
+            buf_ver: sut.buf_ver,
+        }
+    }
+}
+
+test "model check Editor scrolling scrolloff stability and clean vs dirty reload conformance" {
+    let sp = verify.spec<ScrollModel, ScrollState, ScrollAct>(ScrollModel { bug_skip_scrolloff: false })
+    let space = sp.explore(.{ name: "bvim_scroll", deadlock: true })
+    assert space.is_exhausted()
+
+    let sut = make_scroll_sut()
+    sp.conform(space, mut sut, .{ name: "bvim_scroll" })
+
+    // Mutation gate: omitting scrolloff clamping in scroll_lines must be caught by scrolloff_no_snapback.
+    let mutant = verify.spec<ScrollModel, ScrollState, ScrollAct>(ScrollModel { bug_skip_scrolloff: true })
+        .try_explore(.{ name: "bvim_scroll_mutant", deadlock: true }).verdict
+    verify.breaks("scrolloff_snapback_bug", mutant, .{
+        op: .Some("scrolloff_no_snapback"),
+        kind: .Some(.Custom("viewport_snapped_back")),
+    }).assert_caught()
+}
+
+test "property check Editor.scroll_lines and reload_buffer_at_idx across random viewports and scrolloffs" {
+    verify.property(.{ name: "editor_scroll_props", seed: 2026, trials: 120 }) { mut t =>
+        let n_lines = t.uint_span(1, 40)
+        let pane_rows = t.uint_span(1, 15)
+        let scrolloff = t.uint_span(0, 12)
+        let buf = std.bytes.Bytes.new()
+        for i in 0u64..n_lines {
+            if i > 0 { buf.push_byte(10) }
+            buf.push_str("row_")
+            buf.push_u64(i)
+        }
+        let ed = Editor.from_str(buf.to_str() ?? "", .Some("prop.txt"))
+        ed.options.scrolloff = scrolloff
+        ed.set_viewport(pane_rows, 40)
+
+        let steps = t.uint_span(1, 25)
+        for _ in 0u64..steps {
+            let act = t.pick(4)
+            if act == 0 {
+                let d = t.uint_span(1, 10).to_i64()
+                let _ = ed.scroll_lines(0, d, pane_rows)
+                let top_after = ed.top_line
+                ed.sync_viewport()
+                if ed.top_line != top_after {
+                    return false
+                }
+            } else if act == 1 {
+                let d = t.uint_span(1, 10).to_i64()
+                let _ = ed.scroll_lines(0, 0i64 - d, pane_rows)
+                let top_after = ed.top_line
+                ed.sync_viewport()
+                if ed.top_line != top_after {
+                    return false
+                }
+            } else if act == 2 {
+                let new_n = t.uint_span(1, 30)
+                let nb = std.bytes.Bytes.new()
+                for j in 0u64..new_n {
+                    if j > 0 { nb.push_byte(10) }
+                    nb.push_str("new_")
+                    nb.push_u64(j)
+                }
+                let _ = ed.reload_buffer_at_idx(0, nb.to_str() ?? "")
+            } else {
+                let _ = ed.feed_keys(if t.pick(2) == 0 { "j" } else { "k" })
+            }
+            let rope = ed.buffers[0].buf.rope
+            if ed.cursor > rope.byte_len() || !rope.is_char_boundary(ed.cursor) {
+                return false
+            }
+            if ed.top_line >= rope.line_count() {
+                return false
+            }
+        }
+        true
+    }
+}

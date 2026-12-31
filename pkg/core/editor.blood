@@ -488,27 +488,26 @@ pub fn Editor.reload_buffer_at_idx(mut ed: Editor, idx: u64, text: str) -> bool 
     let max_b = ed.buffers[idx].buf.rope.byte_len()
     let max_l = ed.buffers[idx].buf.rope.line_count()
     if idx == ed.active_buf {
-        if ed.cursor > max_b {
-            ed.cursor = max_b
+        if ed.mode == .Insert {
+            if ed.cursor > max_b { ed.cursor = max_b }
+        } else {
+            ed.cursor = clamp_normal_cursor(ed.buffers[idx].buf.rope, ed.cursor)
         }
         if ed.top_line >= max_l && max_l > 0 {
             ed.top_line = max_l - 1
         }
+        ed.sync_viewport()
         refresh_search_marks(mut ed)
         sync_active_window(mut ed)
     } else {
-        if ed.buffers[idx].saved_cursor > max_b {
-            ed.buffers[idx].saved_cursor = max_b
-        }
+        ed.buffers[idx].saved_cursor = clamp_normal_cursor(ed.buffers[idx].buf.rope, ed.buffers[idx].saved_cursor)
         if ed.buffers[idx].saved_top_line >= max_l && max_l > 0 {
             ed.buffers[idx].saved_top_line = max_l - 1
         }
     }
     for w in mut ed.windows {
         if w.buf_idx == idx {
-            if w.cursor > max_b {
-                w.cursor = max_b
-            }
+            w.cursor = clamp_normal_cursor(ed.buffers[idx].buf.rope, w.cursor)
             if w.top_line >= max_l && max_l > 0 {
                 w.top_line = max_l - 1
             }
@@ -911,17 +910,18 @@ pub fn Editor.scroll_lines(mut ed: Editor, win_idx: u64, delta: i64, pane_rows: 
     let buf_idx = if is_active { ed.active_buf } else { ed.windows[win_idx].buf_idx }
     let total_lines = ed.buffers[buf_idx].buf.rope.line_count()
     let max_top = total_lines.saturating_sub(1)
+    let vis_h = std.num.max(pane_rows, 1)
+    let eff_off = if ed.options.scrolloff * 2 >= vis_h { (vis_h - 1) / 2 } else { ed.options.scrolloff }
+    let max_scroll = max_top.saturating_sub(eff_off)
     let old_top = if is_active { ed.top_line } else { ed.windows[win_idx].top_line }
     let new_top: u64 = if delta > 0 {
-        std.num.min(max_top, old_top.saturating_add(delta.to_u64()))
+        std.num.min(max_scroll, old_top.saturating_add(delta.to_u64()))
     } else {
-        old_top.saturating_sub(delta.unsigned_abs())
+        std.num.min(max_scroll, old_top.saturating_sub(delta.unsigned_abs()))
     }
     if new_top == old_top {
         return false
     }
-    let vis_h = std.num.max(pane_rows, 1)
-    let eff_off = if ed.options.scrolloff * 2 >= vis_h { (vis_h - 1) / 2 } else { ed.options.scrolloff }
     let min_cur = std.num.min(max_top, new_top + eff_off)
     let max_cur = std.num.min(max_top, new_top + vis_h - eff_off - 1)
     let cur_byte = if is_active { ed.cursor } else { ed.windows[win_idx].cursor }
