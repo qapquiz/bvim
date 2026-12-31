@@ -83,6 +83,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let clip_provider = detect_native_clipboard()
         let in_tmux = std.sys.Env.var("TMUX") is .Some(tv) && !tv.is_empty()
         let keymap_matcher = KeymapMatcher.new()
+        let plug_env = PluginHostEnv { clip_provider, in_tmux, cwd: cwd.clone() }
         let last_shape = cursor_shape_for_mode(ed.mode)
         let _ = host.set_cursor_shape(last_shape)
 
@@ -111,7 +112,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         lsp_client = maybe_start_lsp(ed, move lsp_client, mut lsp_ui, cfg_rt.settings, cwd)
         start_configured_plugins(mut plugin_mgr, cfg_rt.settings, cwd, mut ed)
         if !plugin_mgr.is_empty() {
-            let _ = drain_plugin_actions(mut plugin_mgr, 25_000_000, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
+            let (next_tp0, _) = drain_plugin_actions(mut plugin_mgr, 25_000_000, mut ed, mut lsp_ui, mut picker, move term_pane, mut term_flags, mut host, plug_env, scr.cols.to_u64(), scr.rows.to_u64(), cfg_rt.settings.tabline)
+            term_pane = move next_tp0
             if plugin_mgr.has_event_subscribers("BufOpen") {
                 plugin_mgr.broadcast_event("BufOpen", build_plugin_context(ed, cwd, false))
             }
@@ -132,7 +134,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                 scr.dirty = true
             }
 
-            if drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux) {
+            let (next_tp_plug, plug_changed) = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, move term_pane, mut term_flags, mut host, plug_env, scr.cols.to_u64(), scr.rows.to_u64(), cfg_rt.settings.tabline)
+            term_pane = move next_tp_plug
+            if plug_changed {
                 rev += 1
                 scr.dirty = true
             }
@@ -784,13 +788,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                 plugin_mgr.broadcast_event("BufOpen", build_plugin_context(ed, cwd, false))
                             },
                             .ListPlugins => {
-                                let _ = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
+                                let (next_tp_lp, _) = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, move term_pane, mut term_flags, mut host, plug_env, scr.cols.to_u64(), scr.rows.to_u64(), cfg_rt.settings.tabline)
+                                term_pane = move next_tp_lp
                                 lsp_ui.hover = .Some(HoverPopup { title: "Plugins", text: plugin_mgr.summary_text() })
                             },
                             .PluginCommand { name, args, has_range } => {
-                                let _ = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
+                                let (next_tp_p1, _) = drain_plugin_actions(mut plugin_mgr, 0, mut ed, mut lsp_ui, mut picker, move term_pane, mut term_flags, mut host, plug_env, scr.cols.to_u64(), scr.rows.to_u64(), cfg_rt.settings.tabline)
+                                term_pane = move next_tp_p1
                                 if plugin_mgr.dispatch_command(name, args, build_plugin_context(ed, cwd, has_range)) {
-                                    let _ = drain_plugin_actions(mut plugin_mgr, 50_000_000, mut ed, mut lsp_ui, mut picker, mut host, clip_provider, in_tmux)
+                                    let (next_tp_p2, _) = drain_plugin_actions(mut plugin_mgr, 50_000_000, mut ed, mut lsp_ui, mut picker, move term_pane, mut term_flags, mut host, plug_env, scr.cols.to_u64(), scr.rows.to_u64(), cfg_rt.settings.tabline)
+                                    term_pane = move next_tp_p2
                                 } else {
                                     ed.set_message("Not an editor command: $name", true)
                                 }
@@ -2009,24 +2016,92 @@ pub fn build_plugin_context(ed: bvim.core.Editor, cwd: str, include_last_visual:
     }
 }
 
+priv struct PluginHostEnv {
+    clip_provider: NativeClipboard,
+    in_tmux: bool,
+    cwd: str,
+}
+
+/// Host side-effects requested by plugin actions that require live terminal/PTY/clipboard I/O.
+pub struct PluginSideEffects {
+    pub clipboard: Option<str> = .None,
+    pub open_terminal: Option<(str, bool)> = .None,
+    pub send_terminal: Vec<str> = [],
+    pub focus_terminal: bool = false,
+}
+
+/// Reload an open unmodified buffer matching `path` from disk.
+pub fn reload_open_file(mut ed: bvim.core.Editor, path: str, cwd: str) -> bool needs { std.sys.Fs } {
+    let target_abs = resolve_abs_path(cwd, path)
+    let i: u64 = 0
+    while i < ed.buffers.len() {
+        if ed.buffers[i].path is .Some(bp) && resolve_abs_path(cwd, bp) == target_abs {
+            if ed.buffers[i].buf.is_dirty() {
+                return false
+            }
+            if (try std.sys.Fs.read_text(target_abs)).ok() is .Some(content) {
+                return ed.reload_buffer_at_idx(i, content)
+            }
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
 priv fn drain_plugin_actions(
     mut mgr: bvim.plugin.Manager,
     timeout_ns: u64,
     mut ed: bvim.core.Editor,
     mut lsp_ui: LspUiState,
     mut picker: Option<bvim.picker.State>,
+    move term_pane: Option<bvim.term_pane.Pane>,
+    mut term_flags: TermFlags,
     mut host: terminal.Host,
-    clip_provider: NativeClipboard,
-    in_tmux: bool,
-) -> bool needs { std.sys.Fs, std.sys.Process, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    env: PluginHostEnv,
+    scr_cols: u64,
+    scr_rows: u64,
+    tabline_cfg: bvim.config.TablineSettings,
+) -> (Option<bvim.term_pane.Pane>, bool) needs { std.sys.Env, std.sys.Fs, std.sys.Process, terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup } {
     let acts = mgr.poll_all(timeout_ns)
     if acts.is_empty() {
-        return false
+        return (move term_pane, false)
     }
-    if apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move acts) is .Some(clip_text) {
-        write_system_clipboard(mut host, mut ed, clip_provider, in_tmux, clip_text)
+    let fx = apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move acts, env.cwd)
+    let cur_tp = move term_pane
+    if fx.clipboard is .Some(clip_text) {
+        write_system_clipboard(mut host, mut ed, env.clip_provider, env.in_tmux, clip_text)
     }
-    true
+    if fx.open_terminal is .Some((cmd, vertical)) {
+        let cmd_opt: Option<str> = if cmd.trim().is_empty() { .None } else { .Some(cmd) }
+        let top_h: u64 = if tabline_visible(ed, tabline_cfg, scr_rows) { 1 } else { 0 }
+        cur_tp = open_term_pane(move cur_tp, mut term_flags, cmd_opt, vertical, env.cwd, scr_cols, scr_rows, top_h, mut ed)
+    }
+    if !fx.send_terminal.is_empty() {
+        match move cur_tp {
+            .Some(tp) => {
+                for chunk in fx.send_terminal {
+                    let bytes = std.bytes.of_str(chunk)
+                    let _ = tp.send_bytes(bytes.view_of())
+                }
+                cur_tp = .Some(move tp)
+            },
+            .None => {
+                cur_tp = .None
+                ed.set_message("No running terminal split (run :Agent first)", true)
+            },
+        }
+    }
+    if fx.focus_terminal {
+        if cur_tp is .Some(_) {
+            term_flags.focused = true
+            term_flags.insert = true
+            term_flags.ctrl_bslash = false
+        } else {
+            ed.set_message("No running terminal split", false)
+        }
+    }
+    (move cur_tp, true)
 }
 
 pub fn apply_plugin_actions(
@@ -2034,8 +2109,9 @@ pub fn apply_plugin_actions(
     mut lsp_ui: LspUiState,
     mut picker: Option<bvim.picker.State>,
     move actions: Vec<bvim.plugin.TaggedAction>,
-) -> Option<str> needs { std.sys.Fs } {
-    let clip_out: Option<str> = .None
+    cwd: str = "",
+) -> PluginSideEffects needs { std.sys.Fs } {
+    let fx = PluginSideEffects {}
     actions.reverse()
     while (try actions.pop()).ok() is .Some(tagged) {
         let pname = tagged.plugin
@@ -2059,9 +2135,11 @@ pub fn apply_plugin_actions(
                 ed.goto_position(line, col)
             },
             .OpenFile { path } => {
+                let _ = reload_open_file(mut ed, path, cwd)
                 open_file_into(mut ed, path)
             },
             .OpenSplit { path, vertical } => {
+                let _ = reload_open_file(mut ed, path, cwd)
                 ed.split_active_window(if vertical { .Vertical } else { .Horizontal })
                 open_file_into(mut ed, path)
             },
@@ -2122,15 +2200,27 @@ pub fn apply_plugin_actions(
                 lsp_ui.set_plugin_badge(pname, text)
             },
             .SetClipboard { text } => {
-                clip_out = .Some(text)
+                fx.clipboard = .Some(text)
             },
             .ExecCommand { command } => {
                 let req = ed.exec_ex_command(command)
                 let _ = execute_io_request(mut ed, req)
             },
+            .OpenTerminal { cmd, vertical } => {
+                fx.open_terminal = .Some((cmd, vertical))
+            },
+            .SendTerminal { text } => {
+                fx.send_terminal.push(text)
+            },
+            .FocusTerminal => {
+                fx.focus_terminal = true
+            },
+            .ReloadFile { path } => {
+                let _ = reload_open_file(mut ed, path, cwd)
+            },
         }
     }
-    clip_out
+    fx
 }
 
 priv fn format_active_buffer(

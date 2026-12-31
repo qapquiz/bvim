@@ -124,6 +124,17 @@ To react asynchronously to an event (or push actions at any time), the plugin se
 | `"replace_range"` | `"start_byte": u64`, `"end_byte": u64`, `"text": string` |
 | `"goto"` | `"line": u64`, `"col": u64` (0-based line, UTF-16 column) |
 | `"open_file"` | `"path": string` |
+| `"open_split"` | `"path": string`, `"vertical": bool` |
+| `"open_picker"` | `"title": string`, `"items": [{ "label", "path", "line", "col" }]` |
+| `"set_extmarks"` | `"ns": string`, `"marks": [{ "start_byte", "end_byte", "kind" }]` |
+| `"clear_extmarks"` | `"ns": string` |
+| `"set_status_badge"` | `"text": string` |
+| `"set_clipboard"` | `"text": string` |
+| `"exec_command"` | `"command": string` |
+| `"open_terminal"` | `"cmd": string`, `"vertical": bool` |
+| `"send_terminal"` | `"text": string` |
+| `"focus_terminal"` | *(none)* |
+| `"reload_file"` | `"path": string` |
 
 ## Shutdown (`plugin/shutdown`)
 

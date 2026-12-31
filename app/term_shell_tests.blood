@@ -802,8 +802,8 @@ test "plugin v2 context actions picker extmarks status badge clipboard and keyma
             },
             bvim.plugin.TaggedAction { plugin: "wordcount", action: .SetClipboard { text: "from-plugin" } },
         ]
-        let clip = apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move acts)
-        assert clip == .Some("from-plugin")
+        let fx = apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move acts)
+        assert fx.clipboard == .Some("from-plugin")
         assert lsp_ui.plugin_badge_tag() == " [3W]"
         assert picker is .Some(pst) && pst.display_title() == "TODOs" && pst.filtered.len() == 1
 
@@ -1129,4 +1129,43 @@ test "vertical terminal split layout renders side-by-side with divider and statu
     assert bar.contains("left.blood")
     assert bar.contains("TERMINAL")
     assert bar.contains("agy")
+}
+
+test "plugin OpenTerminal SendTerminal FocusTerminal and ReloadFile respect clean vs dirty buffers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/a.blood", "v1\n")?
+        let ed = bvim.core.Editor.new()
+        open_file_into(mut ed, "/repo/a.blood")
+        assert ed.text() == "v1\n"
+        let rev0 = ed.buffers[ed.active_buf].buf.rev
+
+        // External agent edits file on disk -> ReloadFile refreshes clean buffer and bumps rev
+        std.sys.write_text("/repo/a.blood", "v2\nline2\n")?
+        let lsp_ui = LspUiState.new()
+        let picker: Option<bvim.picker.State> = .None
+        let acts: Vec<bvim.plugin.TaggedAction> = [
+            bvim.plugin.TaggedAction { plugin: "agent", action: .OpenTerminal { cmd: "agy", vertical: true } },
+            bvim.plugin.TaggedAction { plugin: "agent", action: .SendTerminal { text: "review a.blood\n" } },
+            bvim.plugin.TaggedAction { plugin: "agent", action: .FocusTerminal },
+            bvim.plugin.TaggedAction { plugin: "agent", action: .ReloadFile { path: "a.blood" } },
+        ]
+        let fx = apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move acts, "/repo")
+        assert fx.open_terminal == .Some(("agy", true))
+        assert fx.send_terminal == ["review a.blood\n"]
+        assert fx.focus_terminal
+        assert ed.text() == "v2\nline2\n"
+        assert !ed.is_dirty()
+        assert ed.buffers[ed.active_buf].buf.rev == rev0 + 1
+
+        // Dirty buffer is never clobbered by ReloadFile
+        let _ = ed.feed_keys("ilocal <Esc>")
+        assert ed.is_dirty()
+        std.sys.write_text("/repo/a.blood", "v3 from disk\n")?
+        let reload_only: Vec<bvim.plugin.TaggedAction> = [
+            bvim.plugin.TaggedAction { plugin: "agent", action: .ReloadFile { path: "a.blood" } },
+        ]
+        let _ = apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move reload_only, "/repo")
+        assert ed.text().starts_with("local ")
+    }
 }

@@ -91,6 +91,10 @@ pub enum Action {
     SetStatusBadge { text: str },
     SetClipboard { text: str },
     ExecCommand { command: str },
+    OpenTerminal { cmd: str, vertical: bool },
+    SendTerminal { text: str },
+    FocusTerminal,
+    ReloadFile { path: str },
 }
 
 /// Return all lines in `ctx.text` (splitting on `\n`).
@@ -458,6 +462,25 @@ pub fn encode_actions_json(actions: Vec<Action>) -> str {
                 push_jstr(mut out, command)
                 out.push_byte(125)
             },
+            .OpenTerminal { cmd, vertical } => {
+                out.push_str("{\"kind\":\"open_terminal\",\"cmd\":")
+                push_jstr(mut out, cmd)
+                out.push_str(",\"vertical\":")
+                out.push_str(if vertical { "true}" } else { "false}" })
+            },
+            .SendTerminal { text } => {
+                out.push_str("{\"kind\":\"send_terminal\",\"text\":")
+                push_jstr(mut out, text)
+                out.push_byte(125)
+            },
+            .FocusTerminal => {
+                out.push_str("{\"kind\":\"focus_terminal\"}")
+            },
+            .ReloadFile { path } => {
+                out.push_str("{\"kind\":\"reload_file\",\"path\":")
+                push_jstr(mut out, path)
+                out.push_byte(125)
+            },
         }
         i += 1
     }
@@ -558,6 +581,22 @@ pub fn parse_actions_json(raw: str) -> Vec<Action> {
             let command: str = (try ac.str_or("command", "")).ok() ?? ""
             if !command.is_empty() {
                 out.push(.ExecCommand { command })
+            }
+        } else if kind == "open_terminal" {
+            let cmd: str = (try ac.str_or("cmd", "")).ok() ?? ""
+            let vertical: bool = (try ac.bool_or("vertical", true)).ok() ?? true
+            out.push(.OpenTerminal { cmd, vertical })
+        } else if kind == "send_terminal" {
+            let text: str = (try ac.str_or("text", "")).ok() ?? ""
+            if !text.is_empty() {
+                out.push(.SendTerminal { text })
+            }
+        } else if kind == "focus_terminal" {
+            out.push(.FocusTerminal)
+        } else if kind == "reload_file" {
+            let path: str = (try ac.str_or("path", "")).ok() ?? ""
+            if !path.is_empty() {
+                out.push(.ReloadFile { path })
             }
         }
     }

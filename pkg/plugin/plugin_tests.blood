@@ -42,6 +42,10 @@ test "manifest and actions encode and decode roundtrip cleanly" {
         .SetStatusBadge { text: "42W" },
         .SetClipboard { text: "copied" },
         .ExecCommand { command: "noh" },
+        .OpenTerminal { cmd: "agy --file main.blood", vertical: true },
+        .SendTerminal { text: "explain line 10\n" },
+        .FocusTerminal,
+        .ReloadFile { path: "app/main.blood" },
     ]
     let raw_acts = encode_actions_json(acts)
     let decoded = parse_actions_json(raw_acts)

@@ -1,5 +1,49 @@
 namespace bvim.plugin
 
+priv enum SdkMsg {
+    Init { id: jsonrpc.Id, params: InitParams },
+    Command { id: jsonrpc.Id, name: str, args: str, ctx: Context },
+    Event { kind: str, ctx: Context },
+    UnknownReq { id: jsonrpc.Id },
+    Shutdown,
+    Ignore,
+}
+
+priv fn decode_sdk_message(raw_msg: str) -> SdkMsg {
+    let bytes = std.bytes.of_str(raw_msg)
+    let parsed: Option<jsonrpc.Message> = try jsonrpc.parse_message_bytes(bytes.view_of())
+    let .Some(msg) = parsed else {
+        return .Ignore
+    }
+    match msg {
+        .Request { request } => {
+            if request.method == "plugin/init" {
+                let params = match request.params {
+                    .Some(pjson) => parse_init_params(pjson),
+                    .None => InitParams {},
+                }
+                .Init { id: request.id, params: move params }
+            } else if request.method == "plugin/command" {
+                let (name, args, ctx) = decode_command_params(request.params)
+                .Command { id: request.id, name, args, ctx }
+            } else {
+                .UnknownReq { id: request.id }
+            }
+        },
+        .Notification { notification } => {
+            if notification.method == "plugin/shutdown" {
+                return .Shutdown
+            }
+            if notification.method == "plugin/event" {
+                let (kind, ctx) = decode_event_params(notification.params)
+                return .Event { kind, ctx }
+            }
+            .Ignore
+        },
+        .Response { .. } => .Ignore,
+    }
+}
+
 /// Run a stateful Blood plugin over `Content-Length`-framed JSON-RPC 2.0 on stdin/stdout.
 ///
 /// - `on_init(mut state, params)` runs once on `plugin/init` (receiving `cwd` and `[[plugins]].config`)
@@ -30,50 +74,95 @@ pub fn run_stdio_stateful<S>(
         }
         framer.push(read_buf.view_of())
         while framer.next_message() is .Some(raw_msg) {
-            let bytes = std.bytes.of_str(raw_msg)
-            let parsed: Option<jsonrpc.Message> = try jsonrpc.parse_message_bytes(bytes.view_of())
-            let .Some(msg) = parsed else {
-                continue
-            }
-            match msg {
-                .Request { request } => {
-                    if request.method == "plugin/init" {
-                        let params = match request.params {
-                            .Some(pjson) => parse_init_params(pjson),
-                            .None => InitParams {},
-                        }
-                        write_result(request.id, encode_manifest_json(manifest))
-                        let init_acts = on_init(mut state, move params)
-                        if !init_acts.is_empty() {
-                            write_framed(build_apply_notification(init_acts))
-                        }
-                    } else if request.method == "plugin/command" {
-                        let (name, args, ctx) = decode_command_params(request.params)
-                        let actions = on_command(mut state, move name, move args, move ctx)
-                        write_result(request.id, encode_actions_json(actions))
-                    } else {
-                        let out = std.bytes.Bytes.with_capacity(64)
-                        jsonrpc.encode_result_null_into(request.id, mut out)
-                        write_framed(out.to_str() ?? "")
-                    }
+            match decode_sdk_message(raw_msg) {
+                .Init { id, params } => {
+                    write_result(id, encode_manifest_json(manifest))
+                    write_apply(on_init(mut state, move params))
                 },
-                .Notification { notification } => {
-                    if notification.method == "plugin/shutdown" {
-                        running = false
-                        break
-                    }
-                    if notification.method == "plugin/event" {
-                        let (kind, ctx) = decode_event_params(notification.params)
-                        let actions = on_event(mut state, move kind, move ctx)
-                        if !actions.is_empty() {
-                            write_framed(build_apply_notification(actions))
-                        }
-                    }
+                .Command { id, name, args, ctx } => {
+                    let actions = on_command(mut state, move name, move args, move ctx)
+                    write_result(id, encode_actions_json(actions))
                 },
-                .Response { .. } => {},
+                .Event { kind, ctx } => {
+                    write_apply(on_event(mut state, move kind, move ctx))
+                },
+                .UnknownReq { id } => write_null_result(id),
+                .Shutdown => {
+                    running = false
+                    break
+                },
+                .Ignore => {},
             }
         }
     }
+}
+
+/// Run a stateful Blood plugin with a periodic `on_tick` callback (every `tick_ns` nanoseconds
+/// while stdin is idle) so background watchers can push async `editor/apply` actions safely
+/// from a single owner thread without locking `state` or interleaving stdout frames.
+pub fn run_stdio_ticked<S>(
+    manifest: Manifest,
+    mut state: S,
+    tick_ns: u64,
+    on_init: (mut S, move InitParams) -> Vec<Action>,
+    on_command: (mut S, move str, move str, move Context) -> Vec<Action>,
+    on_event: (mut S, move str, move Context) -> Vec<Action>,
+    on_tick: (mut S) -> Vec<Action>,
+) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let msg_ch = std.sync.Channel.unbounded<str>()
+    scope {
+        let reader = fork {
+            let framer = Framer.new()
+            let read_buf = std.bytes.Bytes.with_capacity(8192)
+            loop {
+                read_buf.clear()
+                let read_res = try std.sys.Stdio.read_in(mut read_buf)
+                let n: u64 = match read_res {
+                    .Ok(cnt) => cnt,
+                    .Err(_) => break,
+                }
+                if n == 0 {
+                    break
+                }
+                framer.push(read_buf.view_of())
+                while framer.next_message() is .Some(raw_msg) {
+                    if msg_ch.send(move raw_msg).is_err() {
+                        break
+                    }
+                }
+            }
+            std.sync.Channel.close(msg_ch)
+        }
+
+        let running: bool = true
+        while running {
+            match msg_ch.recv_timeout(tick_ns) {
+                .Ok(raw_msg) => {
+                    match decode_sdk_message(raw_msg) {
+                        .Init { id, params } => {
+                            write_result(id, encode_manifest_json(manifest))
+                            write_apply(on_init(mut state, move params))
+                        },
+                        .Command { id, name, args, ctx } => {
+                            let actions = on_command(mut state, move name, move args, move ctx)
+                            write_result(id, encode_actions_json(actions))
+                        },
+                        .Event { kind, ctx } => {
+                            write_apply(on_event(mut state, move kind, move ctx))
+                        },
+                        .UnknownReq { id } => write_null_result(id),
+                        .Shutdown => running = false,
+                        .Ignore => {},
+                    }
+                },
+                .Err(.Timeout) => write_apply(on_tick(mut state)),
+                .Err(.Closed) => running = false,
+            }
+        }
+        std.sync.Channel.close(msg_ch)
+        std.tasks.Task.join_ok(move reader)
+    }
+    std.sync.Channel.release(move msg_ch)
 }
 
 /// Run a stateless Blood plugin over `Content-Length`-framed JSON-RPC 2.0 on stdin/stdout.
@@ -118,6 +207,18 @@ priv fn decode_event_params(params_opt: Option<str>) -> (str, Context) {
     let root = std.json.Cursor.new(bytes.view_of())
     let kind: str = (try root.str_or("kind", "")).ok() ?? ""
     (kind, parse_context_field(root))
+}
+
+priv fn write_apply(actions: Vec<Action>) needs { std.sys.Stdio } {
+    if !actions.is_empty() {
+        write_framed(build_apply_notification(actions))
+    }
+}
+
+priv fn write_null_result(id: jsonrpc.Id) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    jsonrpc.encode_result_null_into(id, mut out)
+    write_framed(out.to_str() ?? "")
 }
 
 priv fn write_result(id: jsonrpc.Id, result_json: str) needs { std.sys.Stdio } {

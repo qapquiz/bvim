@@ -89,6 +89,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 Runners:
 - `bvim.plugin.run_stdio(manifest, on_command, on_event)` — stateless plugins.
 - `bvim.plugin.run_stdio_stateful<S>(manifest, mut state, on_init, on_command, on_event)` — stateful plugins receiving `InitParams { version, cwd, config }` (from `[[plugins]].config`) and able to emit startup actions.
+- `bvim.plugin.run_stdio_ticked<S>(manifest, mut state, tick_ns, on_init, on_command, on_event, on_tick)` — stateful plugins with periodic background ticks emitting async `editor/apply` actions (see `plugins/agent/`).
 
 | Type | Fields / Variants | Notes |
 |---|---|---|
@@ -111,6 +112,10 @@ Runners:
 | `Action.SetStatusBadge` | `{ text: str }` | Set or clear (`""`) a per-plugin badge in the statusline |
 | `Action.SetClipboard` | `{ text: str }` | Write text to the OS / OSC 52 clipboard |
 | `Action.ExecCommand` | `{ command: str }` | Run a built-in `:Ex` command |
+| `Action.OpenTerminal` | `{ cmd: str, vertical: bool }` | Open an embedded vertical or horizontal terminal split |
+| `Action.SendTerminal` | `{ text: str }` | Send raw input text to the running terminal split |
+| `Action.FocusTerminal` | *(unit)* | Focus the running terminal split in Terminal-Insert mode |
+| `Action.ReloadFile` | `{ path: str }` | Reload an open unmodified buffer from disk in-place |
 
 Supported lifecycle events: `"BufOpen"`, `"BufSave"`, `"BufChanged"` (debounced), `"BufClose"`, `"CursorMoved"` (debounced).
 
