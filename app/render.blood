@@ -1219,10 +1219,12 @@ priv fn render_vt_pane(
         x = terminal.put_str_clipped(mut g, x0, bar_y, eff_w, pill, pstyle)
     }
     let state_tag = if alive { "" } else { " [exited]" }
-    let info = " $title$state_tag"
+    let scroll_off = term.viewport_offset()
+    let scroll_tag = if scroll_off > 0 { " [↑$scroll_off]" } else { "" }
+    let info = "$scroll_tag $title$state_tag"
     let rem_w = if x0 + eff_w > x { x0 + eff_w - x } else { 0 }
     let x2 = terminal.put_str_clipped(mut g, x, bar_y, rem_w, info, bar_style)
-    let hint = if insert_mode { " <C-\\><C-n> normal " } else { " i:insert  q:close  <Esc>:editor " }
+    let hint = if insert_mode { " <C-q> scroll " } else { " j/k:scroll  i:insert  q:close " }
     if x0 + eff_w >= x2 + hint.len() {
         let _ = terminal.put_str_clipped(mut g, x0 + eff_w - hint.len(), bar_y, hint.len(), hint, bar_style)
     }
@@ -1231,7 +1233,7 @@ priv fn render_vt_pane(
         let vc = term.cursor()
         let cx = x0 + (if vc.col < eff_w { vc.col } else { eff_w - 1 })
         let cy = y0 + (if vc.row < body_h { vc.row } else { body_h - 1 })
-        terminal.set_cursor(mut g, cx, cy, vc.visible)
+        terminal.set_cursor(mut g, cx, cy, vc.visible && scroll_off == 0)
     }
 }
 

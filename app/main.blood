@@ -525,11 +525,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                             }
                         }
                     },
-                    .Mouse { kind, button, col, row, .. } => {
+                    .Mouse { kind, button, col, row, mods, .. } => {
                         keymap_matcher.reset()
-                        if kind == terminal.MOUSE_PRESS && button == 0 && picker is .None && explorer is .None {
+                        if picker is .None && explorer is .None {
                             let m_top: u64 = if tabline_visible(ed, cfg_rt.settings.tabline, scr.rows.to_u64()) { 1 } else { 0 }
-                            if row == 0 && m_top == 1 {
+                            if kind == terminal.MOUSE_PRESS && button == 0 && row == 0 && m_top == 1 {
                                 let layout = compute_tabline(ed, cfg_rt.settings.tabline, scr.cols.to_u64())
                                 match layout.hit_test(col.to_u64()) {
                                     .Buffer { idx } => {
@@ -564,10 +564,22 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                 let mc = col.to_u64()
                                 let mr = row.to_u64()
                                 let in_term = mc >= tl.x0 && mc < tl.x0 + tl.w && mr >= tl.y0 && mr < tl.y0 + tl.h
-                                if in_term != term_flags.focused {
+                                if kind == terminal.MOUSE_PRESS && button == 0 && in_term != term_flags.focused {
                                     term_flags.focused = in_term
                                     rev += 1
                                     scr.dirty = true
+                                }
+                                if in_term && mr + 1 < tl.y0 + tl.h {
+                                    term_pane = match move term_pane {
+                                        .Some(tp) => {
+                                            if handle_term_pane_mouse(mut tp, kind, button, mc - tl.x0, mr - tl.y0, mods) {
+                                                rev += 1
+                                                scr.dirty = true
+                                            }
+                                            .Some(move tp)
+                                        },
+                                        .None => .None,
+                                    }
                                 }
                             }
                         }
@@ -1060,6 +1072,64 @@ priv fn send_term_paste(
     .Some(move tp)
 }
 
+priv fn handle_term_pane_mouse(
+    mut tp: bvim.term_pane.Pane,
+    kind: u8,
+    button: u8,
+    local_col: u64,
+    local_row: u64,
+    mods: u8,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    let is_wheel_up = kind == terminal.MOUSE_SCROLL_UP
+    let is_wheel_down = kind == terminal.MOUSE_SCROLL_DOWN
+    let vt_btn: vt.MouseButton = if is_wheel_up {
+        .WheelUp
+    } else if is_wheel_down {
+        .WheelDown
+    } else if button == 0 {
+        .Left
+    } else if button == 1 {
+        .Middle
+    } else if button == 2 {
+        .Right
+    } else {
+        .None
+    }
+    let vt_act: vt.MouseAction = if kind == terminal.MOUSE_RELEASE {
+        .Release
+    } else if kind == terminal.MOUSE_MOVE || kind == terminal.MOUSE_DRAG {
+        .Move
+    } else {
+        .Press
+    }
+    let encoded = tp.vt.encode_mouse(vt.MouseEvent {
+        button: vt_btn,
+        action: vt_act,
+        mods: vt.KeyMods {
+            shift: (mods & terminal.MOD_SHIFT) != 0,
+            alt: (mods & terminal.MOD_ALT) != 0,
+            ctrl: (mods & terminal.MOD_CTRL) != 0,
+        },
+        col: local_col,
+        row: local_row,
+    })
+    if !encoded.is_empty() {
+        let _ = tp.send_bytes(encoded.view_of())
+        return true
+    }
+    if is_wheel_up || is_wheel_down {
+        if !tp.vt.is_alt_screen() {
+            tp.vt.scroll(if is_wheel_up { .Delta(3) } else { .Delta(-3) })
+        } else {
+            // Alt-screen TUI without mouse tracking: forward 3x Up/Down arrows (alternate scroll).
+            let bytes = std.bytes.of_str(if is_wheel_up { "\x1b[A\x1b[A\x1b[A" } else { "\x1b[B\x1b[B\x1b[B" })
+            let _ = tp.send_bytes(bytes.view_of())
+        }
+        return true
+    }
+    false
+}
+
 priv fn handle_term_pane_key(
     move tp_opt: Option<bvim.term_pane.Pane>,
     key: bvim.core.KeyEvent,
@@ -1107,35 +1177,37 @@ priv fn handle_term_pane_key(
             flags.insert = false
             return .Some(move tp)
         }
+        tp.vt.scroll(.Bottom)
         let _ = tp.send_key(key)
         return .Some(move tp)
     }
 
-    // Terminal-Normal mode
+    // Terminal-Normal mode: scrollback navigation + mode/focus transitions
     if key.code == .Escape || (key.ctrl && key.code == (.Char { ch: 119 })) {
         flags.focused = false
-        return .Some(move tp)
-    }
-    if key.code is .Char { ch } && !key.ctrl && !key.alt {
+    } else if key.code == .PageUp || (key.ctrl && key.code == (.Char { ch: 117 })) {
+        tp.vt.scroll(.PageUp)
+    } else if key.code == .PageDown || (key.ctrl && key.code == (.Char { ch: 100 })) {
+        tp.vt.scroll(.PageDown)
+    } else if key.code == .Up || (!key.ctrl && !key.alt && key.code == (.Char { ch: 107 })) {
+        tp.vt.scroll(.Delta(1))
+    } else if key.code == .Down || (!key.ctrl && !key.alt && key.code == (.Char { ch: 106 })) {
+        tp.vt.scroll(.Delta(-1))
+    } else if key.code == .Enter || (!key.ctrl && !key.alt && (key.code == (.Char { ch: 105 }) || key.code == (.Char { ch: 97 }))) {
+        tp.vt.scroll(.Bottom)
+        flags.insert = true
+    } else if key.code is .Char { ch } && !key.ctrl && !key.alt {
         if ch == 104 && flags.vertical {
-            // h in vertical terminal-normal returns focus to left editor split
             flags.focused = false
-            return .Some(move tp)
-        }
-        if ch == 105 || ch == 97 {
-            // i / a: re-enter Terminal-Insert
-            flags.insert = true
-            return .Some(move tp)
-        }
-        if ch == 113 {
-            // q: close terminal pane
+        } else if ch == 103 {
+            tp.vt.scroll(.Top)
+        } else if ch == 71 {
+            tp.vt.scroll(.Bottom)
+        } else if ch == 113 {
             tp.close()
             flags.focused = false
             return .None
         }
-    }
-    if key.code == .Enter {
-        flags.insert = true
     }
     .Some(move tp)
 }

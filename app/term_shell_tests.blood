@@ -1129,6 +1129,16 @@ test "vertical terminal split layout renders side-by-side with divider and statu
     assert bar.contains("left.blood")
     assert bar.contains("TERMINAL")
     assert bar.contains("agy")
+
+    // Scrolling up into primary scrollback renders older lines and shows [↑N] on status bar
+    let sb_term = vt.Terminal.new(3, 36)
+    sb_term.feed_str("L1\r\nL2\r\nL3\r\nL4\r\nL5\r\n")
+    assert sb_term.scrollback_len() >= 2
+    sb_term.scroll(.Delta(2))
+    let g2 = terminal.new_grid(36, 4)
+    render_vt_pane(mut g2, sb_term, "term: agy", true, true, false, 0, 0, 36, 4, pal)
+    assert grid_row_text(g2, 0).contains("L1") || grid_row_text(g2, 0).contains("L2")
+    assert grid_row_text(g2, 3).contains("[↑2]")
 }
 
 test "plugin OpenTerminal SendTerminal FocusTerminal and ReloadFile respect clean vs dirty buffers" {
