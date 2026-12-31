@@ -7,6 +7,8 @@ priv const CLIPBOARD_TIMEOUT_NS: u64 = 1_000_000_000
 @derive(std.Eq, std.Show, Copy)
 pub enum NativeClipboard {
     None,
+    Win32Yank,
+    ClipExe,
     WlClipboard,
     Xclip,
     Xsel,
@@ -60,6 +62,12 @@ priv fn command_in_path(prog: str) -> bool needs { std.sys.Env, std.sys.Fs } {
 
 /// Detect the preferred native OS clipboard CLI tool without spawning subprocesses.
 pub fn detect_native_clipboard() -> NativeClipboard needs { std.sys.Env, std.sys.Fs } {
+    if command_in_path("win32yank.exe") {
+        return .Win32Yank
+    }
+    if command_in_path("clip.exe") {
+        return .ClipExe
+    }
     if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(w) && !w.is_empty()
         && command_in_path("wl-copy") && command_in_path("wl-paste") {
         return .WlClipboard
@@ -82,6 +90,8 @@ pub fn detect_native_clipboard() -> NativeClipboard needs { std.sys.Env, std.sys
 pub fn write_native_clipboard(prov: NativeClipboard, text: str) -> bool needs { std.sys.Process } {
     let (prog, args): (str, Vec<str>) = match prov {
         .None => return false,
+        .Win32Yank => ("win32yank.exe", ["-i", "--crlf"]),
+        .ClipExe => ("clip.exe", []),
         .WlClipboard => ("wl-copy", []),
         .Xclip => ("xclip", ["-selection", "clipboard"]),
         .Xsel => ("xsel", ["--clipboard", "--input"]),
@@ -106,6 +116,8 @@ pub fn write_native_clipboard(prov: NativeClipboard, text: str) -> bool needs { 
 pub fn read_native_clipboard(prov: NativeClipboard) -> Option<str> needs { std.sys.Process } {
     let (prog, args): (str, Vec<str>) = match prov {
         .None => return .None,
+        .Win32Yank => ("win32yank.exe", ["-o", "--lf"]),
+        .ClipExe => return .None,
         .WlClipboard => ("wl-paste", ["--no-newline"]),
         .Xclip => ("xclip", ["-selection", "clipboard", "-o"]),
         .Xsel => ("xsel", ["--clipboard", "--output"]),
@@ -116,4 +128,101 @@ pub fn read_native_clipboard(prov: NativeClipboard) -> Option<str> needs { std.s
     cmd.timeout_ns = CLIPBOARD_TIMEOUT_NS
     let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
     if res is .Some(out) && !out.timed_out { .Some(out.stdout) } else { .None }
+}
+
+/// Format a buffer path like Vim's `:p` (when `absolute`) or `:~:.` (relative to `cwd`, else `~/...`, else absolute).
+pub fn format_agent_path(cwd: str, home: Option<str>, raw_path: str, absolute: bool) -> str {
+    let abs = resolve_abs_path(cwd, raw_path)
+    if absolute {
+        return abs
+    }
+    let norm_cwd = std.path.normalize(cwd)
+    if abs == norm_cwd {
+        return "."
+    }
+    let cwd_prefix = if norm_cwd == "/" { "/" } else { "$norm_cwd/" }
+    if abs.starts_with(cwd_prefix) {
+        let rel_v: view str = abs[cwd_prefix.len()..abs.len()]
+        return rel_v.to_owned()
+    }
+    if home is .Some(h) && !h.is_empty() {
+        let norm_home = std.path.normalize(h)
+        if abs == norm_home {
+            return "~"
+        }
+        if norm_home != "/" && abs.starts_with("$norm_home/") {
+            let rest_v: view str = abs[norm_home.len()..abs.len()]
+            return "~${rest_v.to_owned()}"
+        }
+    }
+    abs
+}
+
+priv fn dynamic_code_fence(lines: Vec<str>) -> str {
+    let max_ticks: u64 = 0
+    for line in lines {
+        let run: u64 = 0
+        for i in 0u64..line.len() {
+            if line.byte(i) == '`' {
+                run += 1
+                if run > max_ticks {
+                    max_ticks = run
+                }
+            } else {
+                run = 0
+            }
+        }
+    }
+    let width: u64 = if max_ticks + 1 > 3 { max_ticks + 1 } else { 3 }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in 0u64..width {
+        out.push_byte('`')
+    }
+    out.to_str() ?? "```"
+}
+
+/// Handle `IoRequest.CopyPathRef` (`<Space>af` / `<Space>aF`): populate `"`/`+` registers, queue clipboard write, and notify.
+pub fn handle_copy_path_ref(mut ed: bvim.core.Editor, cwd: str, home: Option<str>, absolute: bool) {
+    let .Some(raw_path) = ed.buffers[ed.active_buf].path else {
+        return
+    }
+    let formatted = format_agent_path(cwd, home, raw_path, absolute)
+    let ref_str = "$formatted#L${ed.cursor_position().line + 1}"
+    ed.store_clipboard_register(ref_str, .Charwise)
+    ed.set_message(ref_str, false)
+}
+
+/// Handle `IoRequest.CopyCodeBlock` (`<Space>ac`): copy whole selected lines as a fenced markdown block and notify.
+pub fn handle_copy_code_block(
+    mut ed: bvim.core.Editor,
+    cwd: str,
+    home: Option<str>,
+    start_line: u64,
+    end_line: u64,
+) {
+    let .Some(raw_path) = ed.buffers[ed.active_buf].path else {
+        return
+    }
+    let lines: Vec<str> = []
+    for ln in start_line..=end_line {
+        lines.push(ed.buffers[ed.active_buf].buf.rope.line_str(ln))
+    }
+    let relpath = format_agent_path(cwd, home, raw_path, false)
+    let raw_lang = bvim.highlight.language_for_path(ed.buffers[ed.active_buf].path)
+    let lang: str = match raw_lang {
+        "bash" => "sh",
+        "javascript" => "js",
+        "javascriptreact" => "jsx",
+        "typescript" => "ts",
+        "typescriptreact" => "tsx",
+        "" => "text",
+        _ => raw_lang,
+    }
+    let from_1 = start_line + 1
+    let to_1 = end_line + 1
+    let line_spec = if from_1 == to_1 { "$from_1" } else { "$from_1-$to_1" }
+    let fence = dynamic_code_fence(lines)
+    let block = "$fence$lang filename=\"$relpath\" line=$line_spec\n${std.text.join(lines, "\n")}\n$fence"
+    ed.store_clipboard_register(block, .Charwise)
+    ed.set_message("Copied code block ($relpath#L$line_spec)", false)
 }

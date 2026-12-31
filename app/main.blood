@@ -3,6 +3,7 @@ namespace bvim
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     provide { terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, walk.DarwinBulkSys } {
         let cwd = std.sys.Env.var("PWD") ?? "."
+        let home = std.sys.Env.var("HOME")
         let cli = parse_cli_args(std.os.args())
         let cfg_path: Option<str> = if cli.clean {
             .None
@@ -595,6 +596,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                             let sys_text = read_native_clipboard(clip_provider) ?? ""
                                             ed.paste_clipboard(sys_text, after, count, reg)
                                         },
+                                        .CopyPathRef { absolute } => {
+                                            handle_copy_path_ref(mut ed, cwd, home, absolute)
+                                        },
+                                        .CopyCodeBlock { start_line, end_line } => {
+                                            handle_copy_code_block(mut ed, cwd, home, start_line, end_line)
+                                        },
                                         .Open { path } => {
                                             open_file_into(mut ed, path)
                                             plugin_mgr.broadcast_event("BufOpen", build_plugin_context(ed, cwd, false))
@@ -657,7 +664,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                         refresh_cmdline_completion(ed, mut lsp_ui, plugin_mgr.command_names(), cwd)
                                     }
                                     if ed.take_clipboard_write() is .Some(clip_text) {
-                                        write_system_clipboard(mut host, clip_provider, in_tmux, clip_text)
+                                        write_system_clipboard(mut host, mut ed, clip_provider, in_tmux, clip_text)
                                     }
                                     if !running {
                                         break
@@ -1739,16 +1746,28 @@ priv fn resolve_plugin_program(cmd: str, cwd: str) -> str needs { std.sys.Env } 
 
 priv fn write_system_clipboard(
     mut host: terminal.Host,
+    mut ed: bvim.core.Editor,
     clip_provider: NativeClipboard,
     in_tmux: bool,
     text: str,
 ) needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Process } {
     let osc = osc52_sequence(text, in_tmux)
-    if !osc.is_empty() {
+    let osc_sent: bool = !osc.is_empty()
+    if osc_sent {
         let osc_b = std.bytes.of_str(osc)
         let _ = host.write(osc_b.view_of())
     }
-    let _ = write_native_clipboard(clip_provider, text)
+    if clip_provider != .None {
+        if !write_native_clipboard(clip_provider, text) {
+            if clip_provider == .Win32Yank || clip_provider == .ClipExe {
+                ed.set_message("Copy to Windows clipboard failed", true)
+            } else if !osc_sent {
+                ed.set_message("Copy to system clipboard failed", true)
+            }
+        }
+    } else if !osc_sent {
+        ed.set_message("No system clipboard provider found (copied to unnamed register only)", true)
+    }
 }
 
 priv fn start_configured_plugins(
@@ -1842,7 +1861,7 @@ priv fn drain_plugin_actions(
         return false
     }
     if apply_plugin_actions(mut ed, mut lsp_ui, mut picker, move acts) is .Some(clip_text) {
-        write_system_clipboard(mut host, clip_provider, in_tmux, clip_text)
+        write_system_clipboard(mut host, mut ed, clip_provider, in_tmux, clip_text)
     }
     true
 }

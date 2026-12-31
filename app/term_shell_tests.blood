@@ -955,3 +955,54 @@ test "Editor.apply_complete_item places snippet cursor and groups with Insert un
     let _ = ed.feed_keys("u")
     assert ed.text() == "let v = "
 }
+
+test "agent copy path formatting dynamic fences language mapping and host handlers" {
+    // Path formatting outside cwd: ~/... under HOME, absolute outside both
+    assert format_agent_path("/home/u/repo", .Some("/home/u"), "/home/u/other/file.rs", false) == "~/other/file.rs"
+    assert format_agent_path("/home/u/repo", .Some("/home/u"), "/etc/hosts", false) == "/etc/hosts"
+
+    // End-to-end <Space>af / <Space>aF host handler
+    let ed = bvim.core.Editor.from_str("first\nsecond\nthird\n", .Some("/home/u/repo/app/main.blood"))
+    assert ed.feed_keys("j<Space>af") == .CopyPathRef { absolute: false }
+    handle_copy_path_ref(mut ed, "/home/u/repo", .Some("/home/u"), false)
+    assert ed.register_text(34) == "app/main.blood#L2"
+    assert ed.take_clipboard_write() == .Some("app/main.blood#L2")
+    assert ed.status_msg == "app/main.blood#L2"
+    assert !ed.status_is_err
+
+    assert ed.feed_keys("<Space>aF") == .CopyPathRef { absolute: true }
+    handle_copy_path_ref(mut ed, "/home/u/repo", .Some("/home/u"), true)
+    assert ed.register_text(34) == "/home/u/repo/app/main.blood#L2"
+    assert ed.take_clipboard_write() == .Some("/home/u/repo/app/main.blood#L2")
+
+    // End-to-end <Space>ac host handler with embedded triple backticks -> 4-backtick fence
+    let md = bvim.core.Editor.from_str("# Doc\n```rs\nfn hi() {}\n```\nend\n", .Some("/home/u/repo/docs/note.md"))
+    assert md.feed_keys("jV2j<Space>ac") == .CopyCodeBlock { start_line: 1, end_line: 3 }
+    assert md.mode == .Normal
+    handle_copy_code_block(mut md, "/home/u/repo", .Some("/home/u"), 1, 3)
+    let want_block = "````md filename=\"docs/note.md\" line=2-4\n```rs\nfn hi() {}\n```\n````"
+    assert md.register_text(34) == want_block
+    assert md.take_clipboard_write() == .Some(want_block)
+    assert md.status_msg == "Copied code block (docs/note.md#L2-4)"
+
+    // Single-line code block + language aliases (bash -> sh, extensionless -> text)
+    let sh_ed = bvim.core.Editor.from_str("echo hi\n", .Some("/home/u/repo/run.bash"))
+    handle_copy_code_block(mut sh_ed, "/home/u/repo", .Some("/home/u"), 0, 0)
+    assert sh_ed.status_msg == "Copied code block (run.bash#L1)"
+    assert sh_ed.register_text(34) == "```sh filename=\"run.bash\" line=1\necho hi\n```"
+
+    let plain_ed = bvim.core.Editor.from_str("notes\n", .Some("/home/u/repo/README"))
+    handle_copy_code_block(mut plain_ed, "/home/u/repo", .Some("/home/u"), 0, 0)
+    assert plain_ed.register_text(34) == "```text filename=\"README\" line=1\nnotes\n```"
+
+    // WSL clipboard detection priority: win32yank.exe > clip.exe
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/winbin")?
+        std.sys.write_text("/winbin/clip.exe", "")?
+        std.sys.Env.Test.set("PATH", "/winbin")
+        assert detect_native_clipboard() == .ClipExe
+
+        std.sys.write_text("/winbin/win32yank.exe", "")?
+        assert detect_native_clipboard() == .Win32Yank
+    }
+}
