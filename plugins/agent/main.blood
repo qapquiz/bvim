@@ -1,0 +1,402 @@
+namespace bvim_agent
+
+priv const WATCH_TICK_NS: u64 = 500_000_000
+
+priv struct AgentConfig {
+    cmd: str = "agy",
+    prompt_flag: Option<str> = .None,
+    vertical: bool = true,
+    auto_watch: bool = true,
+    auto_reload: bool = true,
+    auto_follow: bool = false,
+    scratch_dir: str = "/tmp",
+}
+
+priv struct PluginState {
+    cwd: str,
+    cfg: AgentConfig,
+    watch: WatchState,
+    diff_split_opened: bool = false,
+}
+
+priv fn manifest() -> bvim.plugin.Manifest {
+    bvim.plugin.Manifest {
+        name: "agent",
+        version: "0.1.0",
+        commands: [
+            bvim.plugin.CommandSpec { name: "Agent", description: "Launch coding agent (default: agy) in a split with buffer context" },
+            bvim.plugin.CommandSpec { name: "AgentSend", description: "Send active file or visual selection context to the running agent split" },
+            bvim.plugin.CommandSpec { name: "AgentChanges", description: "Open a picker of files created/modified/deleted by the agent" },
+            bvim.plugin.CommandSpec { name: "AgentDiff", description: "Open a unified diff of agent changes against the watch baseline" },
+            bvim.plugin.CommandSpec { name: "AgentWatch", description: "Toggle live workspace watch mode on or off" },
+            bvim.plugin.CommandSpec { name: "AgentReset", description: "Reset watch baseline snapshot to current disk state" },
+            bvim.plugin.CommandSpec { name: "AgentFocus", description: "Focus the running agent terminal split" },
+        ],
+        events: ["BufOpen"],
+        keymaps: [
+            bvim.plugin.KeymapSpec { mode: "normal", lhs: "<Space>aa", rhs: ":Agent<CR>", description: "Launch agent split with current file context" },
+            bvim.plugin.KeymapSpec { mode: "visual", lhs: "<Space>aa", rhs: ":'<,'>Agent<CR>", description: "Launch agent split with visual selection context" },
+            bvim.plugin.KeymapSpec { mode: "normal", lhs: "<Space>as", rhs: ":AgentSend<CR>", description: "Send current file context to agent" },
+            bvim.plugin.KeymapSpec { mode: "visual", lhs: "<Space>as", rhs: ":'<,'>AgentSend<CR>", description: "Send visual selection to agent" },
+            bvim.plugin.KeymapSpec { mode: "normal", lhs: "<Space>ac", rhs: ":AgentChanges<CR>", description: "Pick files changed by the agent" },
+            bvim.plugin.KeymapSpec { mode: "normal", lhs: "<Space>ad", rhs: ":AgentDiff<CR>", description: "View unified diff of agent changes" },
+            bvim.plugin.KeymapSpec { mode: "normal", lhs: "<Space>aw", rhs: ":AgentWatch<CR>", description: "Toggle agent watch mode" },
+            bvim.plugin.KeymapSpec { mode: "normal", lhs: "<Space>at", rhs: ":AgentFocus<CR>", description: "Focus agent split" },
+        ],
+    }
+}
+
+priv fn parse_bool_cfg(val: Option<str>, fallback: bool) -> bool {
+    match val {
+        .Some("true") => true,
+        .Some("false") => false,
+        _ => fallback,
+    }
+}
+
+priv fn shell_single_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte(39) // '
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 39 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(39) // '
+    out.to_str() ?? "''"
+}
+
+priv fn build_agent_shell_cmd(cfg: AgentConfig, prompt: str) -> str {
+    if prompt.trim().is_empty() {
+        return cfg.cmd.clone()
+    }
+    let flag: str = match cfg.prompt_flag {
+        .Some(f) => f.trim(),
+        .None => {
+            let parts = cfg.cmd.split(" ")
+            let first = if parts.is_empty() { "" } else { parts[0] }
+            let base = (try std.path.file_name(first)).ok() ?? first
+            if base == "agy" { "-i" } else { "" }
+        },
+    }
+    let quoted = shell_single_quote(prompt)
+    if flag.is_empty() { "${cfg.cmd} $quoted" } else { "${cfg.cmd} $flag $quoted" }
+}
+
+priv fn rel_path_in_cwd(cwd: str, raw_path: str) -> str {
+    let p = std.path.normalize(raw_path)
+    if p.starts_with("./") {
+        let v: view str = p[2..p.len()]
+        return v.to_owned()
+    }
+    if !cwd.is_empty() {
+        let prefix = "${std.path.normalize(cwd)}/"
+        if p.starts_with(prefix) {
+            let v: view str = p[prefix.len()..p.len()]
+            return v.to_owned()
+        }
+    }
+    p
+}
+
+priv fn byte_to_line_1based(text: str, byte_off: u64) -> u64 {
+    let line: u64 = 1
+    for i in 0u64..std.num.min(byte_off, text.len()) {
+        if text.byte(i) == 10 {
+            line += 1
+        }
+    }
+    line
+}
+
+/// Write a temporary buffer snapshot when the active buffer is unnamed or has unsaved edits,
+/// returning `.Some(snapshot_path)` so the agent always sees exact in-buffer text.
+priv fn maybe_write_context_snapshot(st: PluginState, ctx: bvim.plugin.Context) -> Option<str> needs { std.sys.Fs } {
+    let need_snap: bool = match ctx.path {
+        .None => !ctx.text.is_empty(),
+        .Some(p) => {
+            let full = if p.starts_with("/") { p.clone() } else { std.path.join(st.cwd, p) }
+            match (try std.sys.Fs.read_text(full)).ok() {
+                .Some(disk) => disk != ctx.text,
+                .None => !ctx.text.is_empty(),
+            }
+        },
+    }
+    if !need_snap {
+        return .None
+    }
+    let ext = if ctx.filetype.is_empty() { "txt" } else { ctx.filetype.clone() }
+    let snap_path = std.path.join(st.cfg.scratch_dir, "bvim-agent-buf-${ctx.buf_id}.$ext")
+    if (try std.sys.Fs.make_dir_all(st.cfg.scratch_dir)).is_ok() && (try std.sys.write_text(snap_path, ctx.text)).is_ok() {
+        .Some(snap_path)
+    } else {
+        .None
+    }
+}
+
+priv fn build_context_prompt(cwd: str, ctx: bvim.plugin.Context, user_args: str, snap_path: Option<str>, for_initial: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let file_desc = match ctx.path {
+        .Some(p) => rel_path_in_cwd(cwd, p),
+        .None => "[unsaved buffer]",
+    }
+    out.push_str("Active buffer: $file_desc (line ${ctx.line + 1}")
+    if !ctx.filetype.is_empty() {
+        out.push_str(", filetype: ${ctx.filetype}")
+    }
+    out.push_str(").")
+    if snap_path is .Some(sp) {
+        out.push_str(" Unsaved buffer contents snapshot: $sp.")
+    }
+    if ctx.selection is .Some(sel) && !sel.text.is_empty() {
+        let start_ln = byte_to_line_1based(ctx.text, sel.start_byte)
+        let end_off = if sel.end_byte > sel.start_byte { sel.end_byte - 1 } else { sel.start_byte }
+        let end_ln = byte_to_line_1based(ctx.text, end_off)
+        out.push_str("\nSelected lines $start_ln-$end_ln:\n```${ctx.filetype}\n${sel.text}\n```")
+    }
+    let trimmed = user_args.trim()
+    if !trimmed.is_empty() {
+        out.push_str("\n\n$trimmed")
+    } else if for_initial {
+        out.push_str(" Keep this file in context and wait for my next instruction.")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn handle_init(mut st: PluginState, params: bvim.plugin.InitParams) -> Vec<bvim.plugin.Action> {
+    if !params.cwd.is_empty() {
+        st.cwd = params.cwd.clone()
+        st.watch.root = params.cwd.clone()
+    }
+    if params.config.lookup("cmd") is .Some(c) && !c.trim().is_empty() {
+        st.cfg.cmd = c.trim()
+    }
+    if params.config.lookup("prompt_flag") is .Some(pf) {
+        st.cfg.prompt_flag = .Some(pf.clone())
+    }
+    if params.config.lookup("layout") is .Some(lay) {
+        let l = lay.trim()
+        if l == "horizontal" || l == "bottom" {
+            st.cfg.vertical = false
+        } else if l == "vertical" || l == "right" {
+            st.cfg.vertical = true
+        }
+    }
+    st.cfg.auto_watch = parse_bool_cfg(params.config.lookup("auto_watch"), st.cfg.auto_watch)
+    st.cfg.auto_reload = parse_bool_cfg(params.config.lookup("auto_reload"), st.cfg.auto_reload)
+    st.cfg.auto_follow = parse_bool_cfg(params.config.lookup("auto_follow"), st.cfg.auto_follow)
+    if params.config.lookup("scratch_dir") is .Some(sd) && !sd.trim().is_empty() {
+        st.cfg.scratch_dir = sd.trim()
+    }
+    []
+}
+
+priv fn summarize_newly_changed(newly: Vec<FileChange>) -> str {
+    if newly.len() == 1 {
+        let c = newly[0]
+        let verb = match c.kind {
+            .Created => "created",
+            .Modified => "edited",
+            .Deleted => "deleted",
+        }
+        return "Agent $verb ${c.rel_path} (+${c.added} -${c.deleted})"
+    }
+    let tot_add: u64 = 0
+    let tot_del: u64 = 0
+    for c in newly {
+        tot_add += c.added
+        tot_del += c.deleted
+    }
+    "Agent updated ${newly.len()} files (+$tot_add -$tot_del)"
+}
+
+priv fn handle_tick(mut st: PluginState) -> Vec<bvim.plugin.Action> needs { std.sys.Fs } {
+    if !st.watch.active {
+        return []
+    }
+    let res = watch_poll(mut st.watch)
+    let acts: Vec<bvim.plugin.Action> = []
+    if res.badge_changed {
+        acts.push(.SetStatusBadge { text: res.badge })
+    }
+    let follow_target: Option<str> = .None
+    for c in res.newly_changed {
+        if c.kind != .Deleted {
+            if st.cfg.auto_reload {
+                acts.push(.ReloadFile { path: c.abs_path.clone() })
+            }
+            if st.cfg.auto_follow {
+                follow_target = .Some(c.abs_path.clone())
+            }
+        }
+    }
+    if follow_target is .Some(fp) {
+        acts.push(.OpenFile { path: fp })
+    }
+    if !res.newly_changed.is_empty() {
+        acts.push(.Notify { message: summarize_newly_changed(res.newly_changed), is_error: false })
+    }
+    acts
+}
+
+priv fn handle_command(mut st: PluginState, name: str, args: str, ctx: bvim.plugin.Context) -> Vec<bvim.plugin.Action> needs { std.sys.Fs } {
+    if !ctx.cwd.is_empty() {
+        st.cwd = ctx.cwd.clone()
+    }
+
+    if name == "Agent" {
+        let snap = maybe_write_context_snapshot(st, ctx)
+        let prompt = build_context_prompt(st.cwd, ctx, args, snap, true)
+        let acts: Vec<bvim.plugin.Action> = [
+            .OpenTerminal { cmd: build_agent_shell_cmd(st.cfg, prompt), vertical: st.cfg.vertical },
+        ]
+        if st.cfg.auto_watch {
+            watch_capture_baseline(mut st.watch, st.cwd)
+            acts.push(.SetStatusBadge { text: st.watch.last_badge.clone() })
+        }
+        acts.push(.Notify { message: "Agent (${st.cfg.cmd}) started with buffer context", is_error: false })
+        return acts
+    }
+
+    if name == "AgentSend" {
+        let snap = maybe_write_context_snapshot(st, ctx)
+        let msg = build_context_prompt(st.cwd, ctx, args, snap, false)
+        return [
+            .SendTerminal { text: "$msg\n" },
+            .FocusTerminal,
+            .Notify { message: "Sent buffer context to agent", is_error: false },
+        ]
+    }
+
+    if name == "AgentWatch" {
+        if st.watch.active {
+            st.watch.active = false
+            st.watch.last_badge = ""
+            return [
+                .SetStatusBadge { text: "" },
+                .ClearExtmarks { ns: "agent_diff" },
+                .Notify { message: "Agent watch mode: OFF", is_error: false },
+            ]
+        }
+        watch_capture_baseline(mut st.watch, st.cwd)
+        return [
+            .SetStatusBadge { text: st.watch.last_badge.clone() },
+            .Notify { message: "Agent watch mode: ON (${st.watch.baseline.len()} files baselined)", is_error: false },
+        ]
+    }
+
+    if name == "AgentReset" {
+        watch_capture_baseline(mut st.watch, st.cwd)
+        return [
+            .SetStatusBadge { text: st.watch.last_badge.clone() },
+            .ClearExtmarks { ns: "agent_diff" },
+            .Notify { message: "Agent baseline reset (${st.watch.baseline.len()} files)", is_error: false },
+        ]
+    }
+
+    if name == "AgentFocus" {
+        return [.FocusTerminal]
+    }
+
+    if name == "AgentChanges" {
+        if !st.watch.active {
+            return [.Notify { message: "Agent watch mode is off (run :Agent or :AgentWatch first)", is_error: false }]
+        }
+        let res = watch_poll(mut st.watch)
+        let acts: Vec<bvim.plugin.Action> = []
+        if res.badge_changed {
+            acts.push(.SetStatusBadge { text: res.badge })
+        }
+        if res.all_changes.is_empty() {
+            acts.push(.Notify { message: "Agent: no file changes since baseline", is_error: false })
+            return acts
+        }
+        let items: Vec<bvim.plugin.PickerItem> = []
+        for c in res.all_changes {
+            let tag = match c.kind {
+                .Created => "A",
+                .Modified => "M",
+                .Deleted => "D",
+            }
+            items.push(bvim.plugin.PickerItem {
+                label: "[$tag] ${c.rel_path} (+${c.added} -${c.deleted})",
+                path: c.abs_path.clone(),
+                line: c.first_line,
+                col: 0,
+            })
+        }
+        acts.push(.OpenPicker { title: "Agent Changes (${res.all_changes.len()})", items: move items })
+        return acts
+    }
+
+    if name == "AgentDiff" {
+        if !st.watch.active {
+            return [.Notify { message: "Agent watch mode is off (run :Agent or :AgentWatch first)", is_error: false }]
+        }
+        let res = watch_poll(mut st.watch)
+        let acts: Vec<bvim.plugin.Action> = []
+        if res.badge_changed {
+            acts.push(.SetStatusBadge { text: res.badge })
+        }
+        let trimmed = args.trim()
+        let filter: Option<str> = if trimmed.is_empty() { .None } else { .Some(rel_path_in_cwd(st.cwd, trimmed)) }
+        let unified = watch_build_unified_diff(st.watch, filter)
+        if unified.is_empty() {
+            let scope = if trimmed.is_empty() { "workspace" } else { trimmed }
+            acts.push(.Notify { message: "AgentDiff: no changes in $scope since baseline", is_error: false })
+            return acts
+        }
+        let diff_path = std.path.join(st.cfg.scratch_dir, "bvim-agent.diff")
+        if (try std.sys.Fs.make_dir_all(st.cfg.scratch_dir)).is_err() || (try std.sys.write_text(diff_path, unified)).is_err() {
+            acts.push(.ShowPopup { title: "Agent Diff", text: unified })
+            return acts
+        }
+        if st.diff_split_opened {
+            acts.push(.OpenFile { path: diff_path })
+        } else {
+            st.diff_split_opened = true
+            acts.push(.OpenSplit { path: diff_path, vertical: false })
+        }
+        acts.push(.Notify { message: "AgentDiff: showing ${res.all_changes.len()} changed file(s)", is_error: false })
+        return acts
+    }
+
+    [.Notify { message: "agent: unknown command '$name'", is_error: true }]
+}
+
+priv fn handle_event(mut st: PluginState, kind: str, ctx: bvim.plugin.Context) -> Vec<bvim.plugin.Action> {
+    if !ctx.cwd.is_empty() {
+        st.cwd = ctx.cwd.clone()
+    }
+    if kind == "BufOpen" && st.watch.active {
+        if ctx.path is .Some(p) {
+            let marks = watch_changed_line_extmarks(st.watch, rel_path_in_cwd(st.cwd, p), ctx.text)
+            if !marks.is_empty() {
+                return [.SetExtmarks { ns: "agent_diff", marks: move marks }]
+            }
+            return [.ClearExtmarks { ns: "agent_diff" }]
+        }
+    }
+    []
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let cwd = std.sys.Env.var("PWD") ?? "."
+        let tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let st = PluginState { cwd: cwd.clone(), cfg: AgentConfig { scratch_dir: tmp }, watch: WatchState { root: cwd } }
+        bvim.plugin.run_stdio_ticked(
+            manifest(),
+            mut st,
+            WATCH_TICK_NS,
+            { mut s, move params => handle_init(mut s, params) },
+            { mut s, move name, move args, move ctx => handle_command(mut s, name, args, ctx) },
+            { mut s, move kind, move ctx => handle_event(mut s, kind, ctx) },
+            { mut s => handle_tick(mut s) },
+        )
+    }
+    0
+}

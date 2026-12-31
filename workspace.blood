@@ -15,5 +15,6 @@ Workspace {
         "pkg/format"
         "pkg/complete"
         "plugins/wordcount"
+        "plugins/agent"
     ]
 }

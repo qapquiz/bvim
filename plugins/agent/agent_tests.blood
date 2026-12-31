@@ -1,0 +1,135 @@
+namespace bvim_agent
+
+priv fn sample_ctx(cwd: str, path: Option<str>, text: str, line: u64, sel: Option<bvim.plugin.Selection>) -> bvim.plugin.Context {
+    bvim.plugin.Context {
+        buf_id: 1,
+        path: path.clone(),
+        line,
+        col: 0,
+        text: text.clone(),
+        cwd: cwd.clone(),
+        filetype: "blood",
+        mode: if sel is .Some(_) { "visual" } else { "normal" },
+        selection: sel.clone(),
+    }
+}
+
+test "default config uses agy with -i flag and safe single-quote escaping" {
+    let cfg = AgentConfig {}
+    assert cfg.cmd == "agy" && cfg.vertical && cfg.auto_watch && cfg.auto_reload && !cfg.auto_follow
+    assert build_agent_shell_cmd(cfg, "Fix 'foo' in app/main.blood") == "agy -i 'Fix '\\''foo'\\'' in app/main.blood'"
+    assert build_agent_shell_cmd(AgentConfig { cmd: "claude" }, "review") == "claude 'review'"
+    assert build_agent_shell_cmd(AgentConfig { cmd: "my-agent", prompt_flag: .Some("--ask") }, "hello") == "my-agent --ask 'hello'"
+}
+
+test "Agent command passes active file context visual selection and unsaved snapshot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.write_text("/repo/src/lib.blood", "pub fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n")?
+
+        let st = PluginState { cwd: "/repo", cfg: AgentConfig {}, watch: WatchState { root: "/repo" } }
+        let ctx_clean = sample_ctx("/repo", .Some("/repo/src/lib.blood"), "pub fn add(a: u64, b: u64) -> u64 {\n    a + b\n}\n", 1, .None)
+        let acts = handle_command(mut st, "Agent", "add doc comment", ctx_clean)
+        assert st.watch.active
+        assert acts.len() == 3
+        assert acts[0] is .OpenTerminal { vertical: true, .. }
+        if acts[0] is .OpenTerminal { cmd, .. } {
+            assert cmd.starts_with("agy -i ")
+            assert cmd.contains("src/lib.blood") && cmd.contains("line 2") && cmd.contains("add doc comment")
+            assert !cmd.contains("bvim-agent-buf-")
+        }
+        assert acts[1] == .SetStatusBadge { text: "Agent: watching" }
+
+        // Dirty unsaved buffer writes a snapshot file and includes visual selection
+        let dirty_text = "line1\nlet x = 99\nline3\n"
+        let sel = bvim.plugin.Selection { start_byte: 6, end_byte: 16, text: "let x = 99" }
+        let ctx_dirty = sample_ctx("/repo", .Some("/repo/src/lib.blood"), dirty_text, 1, .Some(sel))
+        let send_acts = handle_command(mut st, "AgentSend", "check x", ctx_dirty)
+        assert send_acts[0] is .SendTerminal { .. }
+        if send_acts[0] is .SendTerminal { text } {
+            assert text.contains("bvim-agent-buf-1.blood") && text.contains("Selected lines 2-2") && text.contains("let x = 99") && text.contains("check x")
+        }
+        assert std.sys.Fs.read_text("/tmp/bvim-agent-buf-1.blood")? == dirty_text
+    }
+}
+
+test "watch mode tracks created modified deleted files reloads clean buffers and builds unified diff" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/src")?
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.write_text("/repo/src/a.blood", "line 1\nline 2\nline 3\n")?
+        std.sys.write_text("/repo/src/old.blood", "remove me\n")?
+        std.sys.write_text("/repo/.git/HEAD", "ref: refs/heads/main\n")?
+
+        let st = PluginState { cwd: "/repo", cfg: AgentConfig {}, watch: WatchState { root: "/repo" } }
+        let cfg = Map.new<str, str>()
+        cfg.insert("auto_follow", "false")
+        let _ = handle_init(mut st, bvim.plugin.InitParams { version: 2, cwd: "/repo", config: move cfg })
+
+        let ctx = sample_ctx("/repo", .Some("/repo/src/a.blood"), "line 1\nline 2\nline 3\n", 0, .None)
+        let _ = handle_command(mut st, "AgentWatch", "", ctx)
+        assert st.watch.active && st.watch.baseline.len() == 2 // .git/HEAD skipped
+        assert handle_tick(mut st).is_empty()
+
+        // Simulate agent editing a.blood, creating b.blood, deleting old.blood
+        std.sys.write_text("/repo/src/a.blood", "line 1\nline 2 edited\nline 2b\nline 3\n")?
+        std.sys.write_text("/repo/src/b.blood", "pub fn brand_new() {}\n")?
+        std.sys.Fs.remove("/repo/src/old.blood")?
+
+        let tick_acts = handle_tick(mut st)
+        let saw_badge = false
+        let reload_cnt: u64 = 0
+        let opened_file = false
+        for a in tick_acts {
+            match a {
+                .SetStatusBadge { text } => {
+                    assert text.contains("3 files") && text.contains("+3") && text.contains("-2")
+                    saw_badge = true
+                },
+                .ReloadFile { .. } => reload_cnt += 1,
+                .OpenFile { .. } => opened_file = true,
+                _ => {},
+            }
+        }
+        assert saw_badge && reload_cnt == 2 && !opened_file
+        assert handle_tick(mut st).is_empty()
+
+        // :AgentChanges opens picker with all 3 changes sorted
+        let picker_acts = handle_command(mut st, "AgentChanges", "", ctx)
+        assert picker_acts.len() == 1 && picker_acts[0] is .OpenPicker { .. }
+        if picker_acts[0] is .OpenPicker { title, items } {
+            assert title == "Agent Changes (3)" && items.len() == 3
+            assert items[0].label == "[M] src/a.blood (+2 -1)" && items[0].line == 1
+            assert items[1].label == "[A] src/b.blood (+1 -0)"
+            assert items[2].label == "[D] src/old.blood (+0 -1)"
+        }
+
+        // :AgentDiff writes unified diff against baseline and opens a horizontal split
+        let diff_acts = handle_command(mut st, "AgentDiff", "", ctx)
+        assert diff_acts[0] == .OpenSplit { path: "/tmp/bvim-agent.diff", vertical: false }
+        let patch = std.sys.Fs.read_text("/tmp/bvim-agent.diff")?
+        assert patch.contains("--- a/src/a.blood") && patch.contains("+line 2 edited")
+        assert patch.contains("--- /dev/null") && patch.contains("+++ b/src/b.blood") && patch.contains("+++ /dev/null")
+
+        // BufOpen highlights agent-changed lines in modified file
+        let updated_ctx = sample_ctx("/repo", .Some("/repo/src/a.blood"), "line 1\nline 2 edited\nline 2b\nline 3\n", 0, .None)
+        let ev_acts = handle_event(mut st, "BufOpen", updated_ctx)
+        assert ev_acts.len() == 1 && ev_acts[0] is .SetExtmarks { ns: "agent_diff", .. }
+
+        // :AgentReset resets baseline and auto_follow opt-in emits OpenFile on subsequent edits
+        let reset_acts = handle_command(mut st, "AgentReset", "", updated_ctx)
+        assert reset_acts[0] == .SetStatusBadge { text: "Agent: watching" }
+        assert st.watch.changes.is_empty()
+
+        st.cfg.auto_follow = true
+        std.sys.write_text("/repo/src/a.blood", "v2\n")?
+        let follow_acts = handle_tick(mut st)
+        let saw_open = false
+        for a in follow_acts {
+            if a == (.OpenFile { path: "/repo/src/a.blood" }) {
+                saw_open = true
+            }
+        }
+        assert saw_open
+    }
+}

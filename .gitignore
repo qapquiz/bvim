@@ -1,6 +1,7 @@
 .blood/
 /bvim
 /plugins/wordcount/wordcount
+/plugins/agent/agent
 *.exe
 *.dll
 *.pdb

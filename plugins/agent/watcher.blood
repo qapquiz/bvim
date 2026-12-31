@@ -1,0 +1,267 @@
+namespace bvim_agent
+
+priv const MAX_WATCH_FILES: u64 = 2000
+priv const MAX_WATCH_FILE_BYTES: u64 = 524_288
+
+@derive(std.Eq, std.Show, Copy)
+priv enum ChangeKind {
+    Created,
+    Modified,
+    Deleted,
+}
+
+@derive(std.Eq, std.Show)
+priv struct FileChange {
+    rel_path: str,
+    abs_path: str,
+    kind: ChangeKind,
+    added: u64,
+    deleted: u64,
+    first_line: u64,
+}
+
+priv struct PollResult {
+    newly_changed: Vec<FileChange>,
+    all_changes: Vec<FileChange>,
+    badge: str,
+    badge_changed: bool,
+}
+
+priv struct WatchState {
+    root: str,
+    active: bool = false,
+    baseline: Map<str, str> = Map.new<str, str>(),
+    last_seen: Map<str, str> = Map.new<str, str>(),
+    changes: Vec<FileChange> = [],
+    last_badge: str = "",
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == ".hg"
+        || name == ".svn"
+        || name == ".bvim-agent"
+        || name == "target"
+        || name == "node_modules"
+        || name == "dist"
+        || name == "build"
+        || name == "__pycache__"
+        || name == ".venv"
+        || name == "venv"
+        || name == ".next"
+        || name == ".cache"
+}
+
+priv fn count_lines(text: str) -> u64 {
+    if text.is_empty() {
+        return 0
+    }
+    let nl: u64 = 0
+    for i in 0u64..text.len() {
+        if text.byte(i) == 10 {
+            nl += 1
+        }
+    }
+    if text.ends_with("\n") { nl } else { nl + 1 }
+}
+
+/// Recursively scan UTF-8 text files under `root` into a `rel_path -> contents` map.
+priv fn scan_workspace(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out = Map.new<str, str>()
+    let stack_abs: Vec<str> = [root.clone()]
+    let stack_rel: Vec<str> = [""]
+    let seen_files: u64 = 0
+
+    while !stack_abs.is_empty() && seen_files < MAX_WATCH_FILES {
+        let dir_abs = (try stack_abs.pop()).ok() ?? ""
+        let dir_rel = (try stack_rel.pop()).ok() ?? ""
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir_abs)
+        let .Some(entries) = entries_opt else {
+            continue
+        }
+        for entry in entries {
+            if seen_files >= MAX_WATCH_FILES {
+                break
+            }
+            let rel_path = if dir_rel.is_empty() { entry.name.clone() } else { "$dir_rel/${entry.name}" }
+            let full_path = std.path.join(dir_abs, entry.name)
+            if entry.kind == .Dir {
+                if !should_skip_dir(entry.name) {
+                    stack_abs.push(full_path)
+                    stack_rel.push(rel_path)
+                }
+            } else if entry.kind == .File {
+                let n = entry.name
+                if n == ".DS_Store" || n.ends_with(".swp") || n.ends_with(".swo") || n.ends_with("~") || n.starts_with(".bvim-agent") {
+                    continue
+                }
+                let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(full_path)
+                let .Some(raw) = bytes_opt else {
+                    continue
+                }
+                if raw.len() > MAX_WATCH_FILE_BYTES {
+                    continue
+                }
+                let has_nul = for bi in 0u64..std.num.min(raw.len(), 512) {
+                    if raw[bi] == 0 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !has_nul && (try std.text.from_utf8(raw)).ok() is .Some(text) {
+                    out.insert(rel_path, text)
+                    seen_files += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn watch_capture_baseline(mut ws: WatchState, root: str) needs { std.sys.Fs } {
+    ws.root = root.clone()
+    let snap = scan_workspace(root)
+    let copy = Map.new<str, str>()
+    for k in snap.keys_view() {
+        if snap.lookup(k) is .Some(v) {
+            copy.insert(k.clone(), v)
+        }
+    }
+    ws.last_seen = move copy
+    ws.baseline = move snap
+    ws.changes = []
+    ws.active = true
+    ws.last_badge = "Agent: watching"
+}
+
+priv fn compute_changes_between(root: str, base: Map<str, str>, cur: Map<str, str>) -> Vec<FileChange> {
+    let keys: Vec<str> = []
+    for k in cur.keys_view() {
+        keys.push(k.clone())
+    }
+    for k in base.keys_view() {
+        if !cur.contains(k) {
+            keys.push(k.clone())
+        }
+    }
+    keys.sort()
+
+    let out: Vec<FileChange> = []
+    for rel in keys {
+        let abs = std.path.join(root, rel)
+        match (base.lookup(rel), cur.lookup(rel)) {
+            (.None, .Some(after)) => {
+                out.push(FileChange { rel_path: rel.clone(), abs_path: abs, kind: .Created, added: count_lines(after), deleted: 0, first_line: 0 })
+            },
+            (.Some(before), .None) => {
+                out.push(FileChange { rel_path: rel.clone(), abs_path: abs, kind: .Deleted, added: 0, deleted: count_lines(before), first_line: 0 })
+            },
+            (.Some(before), .Some(after)) if before != after => {
+                let a_vec = std.bytes.of_str(before)
+                let b_vec = std.bytes.of_str(after)
+                let edits = diff.diff_lines(a_vec.view_of(), b_vec.view_of())
+                let st = diff.stats(edits.view_of())
+                let first_line: u64 = 0
+                for e in edits {
+                    if e.op != .Equal {
+                        first_line = e.b_start
+                        break
+                    }
+                }
+                out.push(FileChange { rel_path: rel.clone(), abs_path: abs, kind: .Modified, added: st.added, deleted: st.deleted, first_line })
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+priv fn watch_poll(mut ws: WatchState) -> PollResult needs { std.sys.Fs } {
+    let cur = scan_workspace(ws.root)
+    let all_changes = compute_changes_between(ws.root, ws.baseline, cur)
+    let newly_changed = compute_changes_between(ws.root, ws.last_seen, cur)
+    ws.last_seen = move cur
+    ws.changes = all_changes.clone()
+
+    let badge: str = if all_changes.is_empty() {
+        "Agent: watching"
+    } else {
+        let tot_add: u64 = 0
+        let tot_del: u64 = 0
+        for c in all_changes {
+            tot_add += c.added
+            tot_del += c.deleted
+        }
+        let n = all_changes.len()
+        let fword = if n == 1 { "file" } else { "files" }
+        "Agent: $n $fword (+$tot_add -$tot_del)"
+    }
+    let badge_changed = badge != ws.last_badge
+    ws.last_badge = badge.clone()
+    PollResult { newly_changed: move newly_changed, all_changes: move all_changes, badge, badge_changed }
+}
+
+priv fn watch_build_unified_diff(ws: WatchState, filter_rel: Option<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    let matched: u64 = 0
+    for chg in ws.changes {
+        if filter_rel is .Some(want) && chg.rel_path != want {
+            continue
+        }
+        let before = ws.baseline.lookup(chg.rel_path) ?? ""
+        let after = ws.last_seen.lookup(chg.rel_path) ?? ""
+        let label_a = if chg.kind == .Created { "/dev/null" } else { "a/${chg.rel_path}" }
+        let label_b = if chg.kind == .Deleted { "/dev/null" } else { "b/${chg.rel_path}" }
+        let a_vec = std.bytes.of_str(before)
+        let b_vec = std.bytes.of_str(after)
+        let patch = diff.format_unified(a_vec.view_of(), b_vec.view_of(), label_a, label_b, 3)
+        if !patch.is_empty() {
+            if matched > 0 {
+                out.push_byte(10)
+            }
+            out.push_str("diff --agent a/${chg.rel_path} b/${chg.rel_path}\n")
+            out.push_bytes(patch.view_of())
+            matched += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn line_byte_range(text: str, target_line: u64) -> Option<(u64, u64)> {
+    let cur: u64 = 0
+    let start: u64 = 0
+    let n = text.len()
+    for i in 0u64..=n {
+        if i == n || text.byte(i) == 10 {
+            if cur == target_line {
+                return .Some((start, i))
+            }
+            cur += 1
+            start = i + 1
+        }
+    }
+    .None
+}
+
+/// Build extmark specs highlighting lines in `buf_text` that changed compared to the watch baseline.
+priv fn watch_changed_line_extmarks(ws: WatchState, rel_path: str, buf_text: str) -> Vec<bvim.plugin.ExtmarkSpec> {
+    let out: Vec<bvim.plugin.ExtmarkSpec> = []
+    let before = ws.baseline.lookup(rel_path) ?? ""
+    if before == buf_text {
+        return out
+    }
+    let a_vec = std.bytes.of_str(before)
+    let b_vec = std.bytes.of_str(buf_text)
+    for e in diff.diff_lines(a_vec.view_of(), b_vec.view_of()) {
+        if e.op == .Insert {
+            for k in 0u64..e.b_len {
+                if line_byte_range(buf_text, e.b_start + k) is .Some((lo, hi)) && hi > lo {
+                    out.push(bvim.plugin.ExtmarkSpec { start_byte: lo, end_byte: hi, kind: "user" })
+                }
+            }
+        }
+    }
+    out
+}

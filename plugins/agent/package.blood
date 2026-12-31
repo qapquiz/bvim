@@ -1,0 +1,32 @@
+/// Example out-of-process `bvim` plugin written in Blood.
+///
+/// Launches an interactive AI coding agent (default: `agy`) in a split view
+/// with the active buffer's file/selection as context, and provides a live
+/// watch mode to inspect which files the agent changed and view unified diffs.
+Package {
+    name: "bvim_agent"
+    version: "0.1.0"
+    entry: "bvim_agent.main"
+    caps: [.Env, .Fs, .Process, .Stdio, .Scheduler]
+    test_caps: [.Env, .Fs, .Process, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "bvim.plugin", caps: [.Process, .Stdio] }
+        Dep {
+            name: "diff"
+            source: .Blood
+            allow_ffi: true
+            allow_callbacks: [
+                "blood_diff_abi_version",
+                "blood_diff_lines",
+                "blood_diff_patch",
+                "blood_diff_unified",
+                "blood_differ_free",
+                "blood_differ_lines",
+                "blood_differ_new",
+                "blood_differ_unified",
+                "blood_edit_find",
+                "blood_edit_replace",
+            ]
+        }
+    ]
+}

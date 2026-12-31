@@ -18,9 +18,9 @@ A fast, batteries-included, Neovim-inspired modal text editor written in **[Bloo
 - **Async LSP Client (`bvim.lsp`):** Stdio Language Server Protocol client on `pkg/jsonrpc` + `std.sys.PipeChild` with automatic `blood lsp` startup (plus Rust, Python, TypeScript, and C/C++ defaults), live diagnostics (`E`/`W` gutter signs + SGR undercurl + active-line messages + diagnostics picker & float), floating Hover cards, go-to-definition, references, document/workspace symbols, multi-file Rename, interactive Code Actions menu, rich completion (kinds, docs, snippets, `textEdit`), and Signature Help popups.
 - **Built-In Completion Engine (`bvim.complete`):** `blink.cmp`-style auto-triggered completion combining LSP (`LSP`), filesystem paths (`PATH`), and open-buffer words (`BUF`) with smart-case fuzzy ranking (`pkg/fuzzy`), inline ghost text, snippet tabstop expansion (`$1`/`$0`/`${1:default}`), side documentation cards, Insert-mode Signature Help on `(` / `,`, and `:` command-line Tab completion (Ex commands, plugins, file paths, buffers, and `:set` options).
 - **Declarative TOML Config (`bvim.config`, `caps: []`):** Schema-validated `config.toml` (`pkg/toml`) with live hot-reload and safe fallback to the last valid configuration on syntax/validation errors.
-- **Embedded `:terminal` (`bvim.term_pane`):** Interactive bottom split terminal powered by `pkg/pty` and pure-Blood `pkg/vt` VT500/xterm emulation with Terminal-Insert and Terminal-Normal modes.
+- **Embedded `:terminal` / `:vterm` (`bvim.term_pane`):** Interactive horizontal or right-hand vertical split terminal powered by `pkg/pty` and pure-Blood `pkg/vt` VT500/xterm emulation with Terminal-Insert and Terminal-Normal modes, mouse click focus, and `<C-w>t` refocusing.
 - **Code Formatter (`bvim.format`):** `conform.nvim`-style external stdin/stdout formatter runner (`<Space>fm`, `:Format`, `:fmt`, `:FormatToggle`) with per-filetype `[format.<lang>]` config, built-in presets (`rustfmt`, `ruff`, `prettier`, `gofmt`, `clang-format`, `shfmt`, `taplo`), zero-dependency built-in JSON pretty-printer, optional `format_on_save`, and atomic undoable edits.
-- **Blood Plugin System (`bvim.plugin`):** Write native Blood plugins compiled with `blood build` and running out-of-process over `Content-Length`-framed JSON-RPC 2.0 stdio — crash-isolated, non-blocking, and declared via `[[plugins]]` in `config.toml`. Includes an example plugin under `plugins/wordcount/` (`:WordCount`, `:SortLines`).
+- **Blood Plugin System (`bvim.plugin`):** Write native Blood plugins compiled with `blood build` and running out-of-process over `Content-Length`-framed JSON-RPC 2.0 stdio — crash-isolated, non-blocking, and declared via `[[plugins]]` in `config.toml`. Includes example plugins under `plugins/wordcount/` (`:WordCount`, `:SortLines`, `:FindTodos`) and `plugins/agent/` (`:Agent`, `:AgentSend`, `:AgentWatch`, `:AgentChanges`, `:AgentDiff`).
 
 ## Quick Start
 
@@ -199,6 +199,29 @@ If a formatter is missing, times out, or exits non-zero (e.g. due to a syntax er
    - With `config = { status_badge = true }`, `wordcount` also maintains a live `[NW]` word-count badge in the statusline on `BufOpen`/`BufChanged`/`BufSave`.
    - Any plugin command can take arguments (`:MyCommand foo bar`), which are passed to the plugin as `args`.
 
+### Bundled Agent Split Plugin (`plugins/agent`)
+
+`plugins/agent` is a full example plugin using `bvim.plugin.run_stdio_ticked` that runs an interactive coding agent (default: `agy`) in a right-hand vertical split seeded with the active buffer's file/selection context, plus a live workspace watch mode:
+
+```sh
+blood build bvim_agent.main -o ./plugins/agent/agent
+```
+
+```toml
+[[plugins]]
+name = "agent"
+command = "./plugins/agent/agent"
+config = { cmd = "agy", layout = "vertical", auto_watch = "true", auto_reload = "true", auto_follow = "false" }
+```
+
+- `:Agent [prompt]` / `:'<,'>Agent [prompt]` (`<Space>aa`) — open the configured agent in a vertical split with the current file (or a temp snapshot if unnamed/dirty) + visual line range as initial context, and capture a watch baseline.
+- `:AgentSend [note]` / `:'<,'>AgentSend [note]` (`<Space>as`) — send the active file/selection into the running agent split.
+- `:AgentChanges` (`<Space>ac`) — open `bvim.picker` listing every Created (`[A]`), Modified (`[M]`), and Deleted (`[D]`) file since the baseline with `+added -deleted` counts and jump-to-hunk preview.
+- `:AgentDiff [path]` (`<Space>ad`) — open a syntax-highlighted `.diff` split showing exact agent edits against the baseline.
+- `:AgentWatch` (`<Space>aw`) — toggle live watch mode on/off (updates the statusline badge `Agent: N files (+A -D)` and reloads clean open buffers automatically).
+- `:AgentReset` — snapshot current disk state as the new baseline between turns.
+- `:AgentFocus` (`<Space>at`) — refocus the running agent terminal split.
+
 ### Developing a Plugin in Blood
 
 #### 1. Create a Blood package
@@ -292,6 +315,7 @@ command = "./plugins/hello/hello"
 - **Runners:**
   - `bvim.plugin.run_stdio(manifest, on_command, on_event)` — stateless plugins.
   - `bvim.plugin.run_stdio_stateful<S>(manifest, mut state, on_init, on_command, on_event)` — stateful plugins receiving `InitParams { version, cwd, config }` (from `[[plugins]].config`) and able to emit startup actions.
+  - `bvim.plugin.run_stdio_ticked<S>(manifest, mut state, tick_ns, on_init, on_command, on_event, on_tick)` — stateful plugins with a periodic `on_tick` loop for background watchers pushing async `editor/apply` actions.
 - **`Manifest` fields:** `name`, `version`, `commands: Vec<CommandSpec>`, `events: Vec<str>`, and optional `keymaps: Vec<KeymapSpec>` (`mode`: `"normal"|"insert"|"visual"`, `lhs` supporting single-key and multi-key sequences such as `"<Space>wc"` or `"<Leader>sl"`, `rhs`, `description`; user `[keys.*]` entries in `config.toml` always take precedence).
 - **`Context` fields** passed to command and event handlers (with helpers `ctx.lines()`, `ctx.current_line()`, `ctx.word_under_cursor()`, `ctx.selected_text()`):
   - `buf_id: u64`, `path: Option<str>`, `line: u64`, `col: u64`, `text: str`
@@ -309,9 +333,11 @@ command = "./plugins/hello/hello"
   - `.SetStatusBadge { text }` — show or clear (`""`) a per-plugin badge in the statusline
   - `.SetClipboard { text }` — write text to the OS / OSC 52 clipboard
   - `.ExecCommand { command }` — invoke a built-in `:Ex` command
+  - `.OpenTerminal { cmd, vertical }` / `.SendTerminal { text }` / `.FocusTerminal` — launch, send input to, and focus an embedded vertical or horizontal terminal split
+  - `.ReloadFile { path }` — reload an open unmodified buffer from disk in-place
 - **Lifecycle events:** `"BufOpen"`, `"BufSave"`, `"BufChanged"` (debounced), `"BufClose"`, `"CursorMoved"` (debounced).
 
-See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete working example, [docs/plugin-plan.md](docs/plugin-plan.md) for the wire-level JSON-RPC 2.0 specification (any executable speaking this protocol over stdio can also act as a `bvim` plugin), and the bundled AI agent skill at [.agents/skills/bvim-plugin/SKILL.md](.agents/skills/bvim-plugin/SKILL.md) for guided plugin scaffolding and verification.
+See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) and [plugins/agent/main.blood](plugins/agent/main.blood) for complete working examples, [docs/plugin-plan.md](docs/plugin-plan.md) for the wire-level JSON-RPC 2.0 specification (any executable speaking this protocol over stdio can also act as a `bvim` plugin), and the bundled AI agent skill at [.agents/skills/bvim-plugin/SKILL.md](.agents/skills/bvim-plugin/SKILL.md) for guided plugin scaffolding and verification.
 
 ## Keybindings & Commands
 
@@ -330,8 +356,8 @@ See [plugins/wordcount/main.blood](plugins/wordcount/main.blood) for a complete 
 | **LSP** | `K` / `:Hover`, `gd` / `:Def`, `gr` / `:Refs`, `<Space>rn` / `:Rename <name>`, `<Space>ca` / `:CodeAction`, `gO` / `<Space>fs` / `:Symbols`, `<Space>fS` / `:WSymbols`, `<Space>fd` / `:Diagnostics`, `<Space>d` / `<C-w>d` (line diagnostic float), `]d` / `[d` (next/prev diagnostic) |
 | **Formatter** | `<Space>fm` / `:Format` / `:fmt` (format active buffer), `:FormatToggle` (toggle format-on-save), `:w!` (save without formatting) |
 | **Search, Substitute & Ex** | `/pattern`, `?pattern`, `n`, `N`, `*`, `:noh`, `:[range]s/pat/repl/[g][i][c][n]` (with live preview & `:'<,'>s`), `:w [file]`, `:wa`, `:q`, `:q!`, `:wq`, `:qa[!]`, `:<line>`, `:set nu\|nonu\|rnu\|nornu`, `:set clipboard=unnamedplus\|off`, `:set theme=light\|dark\|ansi`, `:reload` |
-| **Embedded Terminal** | `:term [cmd]` / `:terminal [cmd]`, `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close), `<Esc>` (focus editor) |
-| **Plugins** | `:Plugins` (list loaded plugins & commands), plus any plugin-registered `:Command [args]` (e.g. `:WordCount`, `:SortLines`) |
+| **Embedded Terminal** | `:term [cmd]` / `:terminal [cmd]` (bottom split), `:vterm [cmd]` / `:vterminal [cmd]` (right vertical split), `<C-w>t` / `:termfocus` (refocus terminal), `<C-\><C-n>` or `<C-q>` (Terminal-Normal), `i`/`a` (Terminal-Insert), `q` (close), `<Esc>` / `h` (focus editor) |
+| **Plugins** | `:Plugins` (list loaded plugins & commands), plus any plugin-registered `:Command [args]` (e.g. `:WordCount`, `:SortLines`, `:Agent`, `:AgentChanges`, `:AgentDiff`, `:AgentWatch`) |
 
 ## Workspace Layout
 
@@ -353,7 +379,8 @@ bvim/
     ├── complete/            # bvim.complete — blink.cmp-style multi-source completion engine
     └── plugin/              # bvim.plugin — JSON-RPC 2.0 plugin protocol, SDK & host manager
 ├── plugins/
-│   └── wordcount/           # Example Blood plugin (:WordCount, :SortLines)
+│   ├── wordcount/           # Example Blood plugin (:WordCount, :SortLines, :FindTodos)
+│   └── agent/               # Example Blood plugin (:Agent split with agy + live watch mode)
 ├── .agents/skills/
 │   └── bvim-plugin/         # Agent skill for developing & testing bvim plugins
 └── docs/
