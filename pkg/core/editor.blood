@@ -117,7 +117,8 @@ pub enum IoRequest {
     ReloadConfig,
     SetTheme { mode: u8 },
     SetTabline { mode: u8 },
-    OpenTerminal { cmd: Option<str> },
+    OpenTerminal { cmd: Option<str>, vertical: bool = false },
+    FocusTerminal,
     OpenExplorer { from_file: bool },
     PluginCommand { name: str, args: str, has_range: bool = false },
     ListPlugins,
@@ -468,6 +469,51 @@ pub fn Editor.open_buffer(mut ed: Editor, text: str, path: Option<str>) -> BufId
 pub fn Editor.open_empty_file(mut ed: Editor, path: str) {
     let _ = ed.open_buffer("", .Some(path.clone()))
     ed.set_message("\"$path\" [New File]", false)
+}
+
+/// Reload buffer at `idx` from fresh disk text if it is unmodified (`!is_dirty()`).
+/// Preserves cursor/viewport safely and bumps `rev` so git gutter and LSP re-sync.
+pub fn Editor.reload_buffer_at_idx(mut ed: Editor, idx: u64, text: str) -> bool {
+    if idx >= ed.buffers.len() || ed.buffers[idx].buf.is_dirty() {
+        return false
+    }
+    if ed.buffers[idx].buf.rope.to_str() == text {
+        return false
+    }
+    let next_rev = ed.buffers[idx].buf.rev + 1
+    let fresh = bvim.text.Buffer.from_str(text)
+    fresh.rev = next_rev
+    ed.buffers[idx].buf = move fresh
+    let max_b = ed.buffers[idx].buf.rope.byte_len()
+    let max_l = ed.buffers[idx].buf.rope.line_count()
+    if idx == ed.active_buf {
+        if ed.cursor > max_b {
+            ed.cursor = max_b
+        }
+        if ed.top_line >= max_l && max_l > 0 {
+            ed.top_line = max_l - 1
+        }
+        refresh_search_marks(mut ed)
+        sync_active_window(mut ed)
+    } else {
+        if ed.buffers[idx].saved_cursor > max_b {
+            ed.buffers[idx].saved_cursor = max_b
+        }
+        if ed.buffers[idx].saved_top_line >= max_l && max_l > 0 {
+            ed.buffers[idx].saved_top_line = max_l - 1
+        }
+    }
+    for w in mut ed.windows {
+        if w.buf_idx == idx {
+            if w.cursor > max_b {
+                w.cursor = max_b
+            }
+            if w.top_line >= max_l && max_l > 0 {
+                w.top_line = max_l - 1
+            }
+        }
+    }
+    true
 }
 
 pub fn Editor.close_active_buffer(mut ed: Editor, force: bool) -> bool {
@@ -1265,6 +1311,10 @@ priv fn handle_normal(mut ed: Editor, key: KeyEvent) -> IoRequest {
             if key.code is .Char { ch } && !key.ctrl && !key.alt && ch == 100 {
                 // <C-w>d: show diagnostic float for current line
                 return .LspDiagnosticFloat
+            }
+            if key.code is .Char { ch } && !key.ctrl && !key.alt && ch == 116 {
+                // <C-w>t: focus open terminal split
+                return .FocusTerminal
             }
             handle_window_command(mut ed, key)
             return .None
@@ -3241,13 +3291,25 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
         return .OpenExplorer { from_file: true }
     }
     if cmd == "term" || cmd == "terminal" {
-        return .OpenTerminal { cmd: .None }
+        return .OpenTerminal { cmd: .None, vertical: false }
     }
     if cmd.starts_with("term ") || cmd.starts_with("terminal ") {
         let off: u64 = if cmd.starts_with("terminal ") { 9 } else { 5 }
         let rest_v: view str = cmd[off..cmd.len()]
         let arg = rest_v.to_owned().trim()
-        return .OpenTerminal { cmd: if arg.is_empty() { .None } else { .Some(arg) } }
+        return .OpenTerminal { cmd: if arg.is_empty() { .None } else { .Some(arg) }, vertical: false }
+    }
+    if cmd == "vterm" || cmd == "vterminal" {
+        return .OpenTerminal { cmd: .None, vertical: true }
+    }
+    if cmd.starts_with("vterm ") || cmd.starts_with("vterminal ") {
+        let off: u64 = if cmd.starts_with("vterminal ") { 10 } else { 6 }
+        let rest_v: view str = cmd[off..cmd.len()]
+        let arg = rest_v.to_owned().trim()
+        return .OpenTerminal { cmd: if arg.is_empty() { .None } else { .Some(arg) }, vertical: true }
+    }
+    if cmd == "termfocus" {
+        return .FocusTerminal
     }
     if cmd == "ls" || cmd == "buffers" {
         ed.set_message(ed.buffer_list_summary(), false)

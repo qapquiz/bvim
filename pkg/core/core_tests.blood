@@ -240,8 +240,11 @@ test "LSP keybindings emit hover definition completion and diagnostic requests" 
     assert ed.feed_keys(":set tabline=always<CR>") == .SetTabline { mode: 2 }
     assert ed.feed_keys(":set tabline=auto<CR>") == .SetTabline { mode: 1 }
     assert ed.feed_keys(":set tabline=never<CR>") == .SetTabline { mode: 0 }
-    assert ed.feed_keys(":term<CR>") == .OpenTerminal { cmd: .None }
-    assert ed.feed_keys(":terminal echo hi<CR>") == .OpenTerminal { cmd: .Some("echo hi") }
+    assert ed.feed_keys(":term<CR>") == .OpenTerminal { cmd: .None, vertical: false }
+    assert ed.feed_keys(":terminal echo hi<CR>") == .OpenTerminal { cmd: .Some("echo hi"), vertical: false }
+    assert ed.feed_keys(":vterm<CR>") == .OpenTerminal { cmd: .None, vertical: true }
+    assert ed.feed_keys(":vterm agy<CR>") == .OpenTerminal { cmd: .Some("agy"), vertical: true }
+    assert ed.feed_keys("<C-w>t") == .FocusTerminal
     assert ed.feed_keys(" ff") == .OpenPicker { kind: 0 }
     assert ed.feed_keys(" fb") == .OpenPicker { kind: 1 }
     assert ed.feed_keys(" fw") == .OpenPicker { kind: 2 }

@@ -257,7 +257,7 @@ test "render_vt_pane draws embedded terminal output and mode status bar" {
     let term = vt.Terminal.new(4, 50)
     term.feed_str("$ echo hi\r\nHELLO_TERM_UI\r\n")
     let g = terminal.new_grid(50, 6)
-    render_vt_pane(mut g, term, "term: /bin/sh", true, true, true, 0, 5, dark_palette())
+    render_vt_pane(mut g, term, "term: /bin/sh", true, true, true, 0, 0, 50, 5, dark_palette())
 
     assert grid_row_text(g, 0) == "$ echo hi"
     assert grid_row_text(g, 1) == "HELLO_TERM_UI"
@@ -1103,4 +1103,30 @@ test "status message auto-clears after configured timeout and resets on repeat" 
     assert !sync_status_msg_timeout(mut ed, mut last_rev, mut due, ttl_ms, 20_000_000_000)
     assert due == 0
     assert !ed.status_msg.is_empty()
+}
+
+test "vertical terminal split layout renders side-by-side with divider and status" {
+    let tl = compute_term_layout(80, 20, 0, true, true)
+    assert tl.bottom_reserved == 0
+    assert tl.right_reserved == 37
+    assert tl.x0 == 44 && tl.y0 == 0 && tl.w == 36 && tl.h == 19
+
+    let ed = bvim.core.Editor.from_str("fn left_code() {}\n", .Some("left.blood"))
+    ed.set_viewport(18, 43)
+    let term = vt.Terminal.new(18, 36)
+    term.feed_str("AGENT_READY\r\n")
+
+    let g = terminal.new_grid(80, 20)
+    let pal = dark_palette()
+    render_editor_full(mut g, ed, Map.new(), LspUiState.new(), tl.bottom_reserved, bvim.config.TablineSettings.default(), pal, tl.right_reserved)
+    render_vt_pane(mut g, term, "term: agy", true, true, true, tl.x0, tl.y0, tl.w, tl.h, pal)
+
+    let row0 = grid_row_text(g, 0)
+    assert row0.contains("left_code")
+    assert row0.contains("│")
+    assert row0.contains("AGENT_READY")
+    let bar = grid_row_text(g, 18)
+    assert bar.contains("left.blood")
+    assert bar.contains("TERMINAL")
+    assert bar.contains("agy")
 }

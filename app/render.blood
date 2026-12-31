@@ -126,6 +126,7 @@ pub fn render_editor_full(
     bottom_reserved: u64,
     tabline_cfg: bvim.config.TablineSettings,
     palette: Palette,
+    right_reserved: u64 = 0,
 ) {
     let cols = g.cols
     let rows = g.rows
@@ -148,7 +149,12 @@ pub fn render_editor_full(
     } else {
         total_above_cmd
     }
-    let rects = ed.window_rects(cols, panes_h)
+    let panes_w: u64 = if right_reserved > 0 && cols > right_reserved + 20 {
+        cols - right_reserved
+    } else {
+        cols
+    }
+    let rects = ed.window_rects(panes_w, panes_h)
     let active_id = ed.active_win_id()
 
     let cursor_col: u64 = 0
@@ -180,7 +186,7 @@ pub fn render_editor_full(
         }
 
         // Draw 1-column vertical separator on the right edge when another pane follows.
-        if shifted_rect.x + shifted_rect.w < cols {
+        if shifted_rect.x + shifted_rect.w < panes_w {
             let sep_x = shifted_rect.x + shifted_rect.w
             let sy: u64 = shifted_rect.y
             let max_sy = top_reserved + panes_h
@@ -188,6 +194,16 @@ pub fn render_editor_full(
                 let _ = terminal.put_str_clipped(mut g, sep_x, sy, 1, "│", palette.gutter)
                 sy += 1
             }
+        }
+    }
+
+    // Draw vertical divider separating the editor area from a right-docked `:vterm` pane.
+    if panes_w < cols {
+        let sy: u64 = top_reserved
+        let max_sy = top_reserved + total_above_cmd
+        while sy < max_sy {
+            let _ = terminal.put_str_clipped(mut g, panes_w, sy, 1, "│", palette.gutter)
+            sy += 1
         }
     }
 
@@ -1109,7 +1125,8 @@ priv fn vt_color_to_term(c: vt.Color, fallback: terminal.Color) -> terminal.Colo
     }
 }
 
-/// Render an embedded `:terminal` (`vt.Terminal`) split pane into rows `[y0 .. y0 + h)`.
+/// Render an embedded `:terminal` / `:vterm` (`vt.Terminal`) pane into rectangle
+/// `[x0 .. x0 + w)` × `[y0 .. y0 + h)`.
 priv fn render_vt_pane(
     mut g: terminal.Grid,
     term: vt.Terminal,
@@ -1117,30 +1134,34 @@ priv fn render_vt_pane(
     alive: bool,
     focused: bool,
     insert_mode: bool,
+    x0: u64,
     y0: u64,
+    w: u64,
     h: u64,
     palette: Palette,
 ) {
     let cols = g.cols
     let rows = g.rows
-    if cols == 0 || h < 2 || y0 >= rows {
+    if cols == 0 || w == 0 || h < 2 || x0 >= cols || y0 >= rows {
         return
     }
+    let eff_w = if x0 + w > cols { cols - x0 } else { w }
     let eff_h = if y0 + h > rows { rows - y0 } else { h }
     let body_h = eff_h - 1
-    let area = ui.tokens.Area.new(0, y0.to_u16(), cols.to_u16(), body_h.to_u16())
+    let area = ui.tokens.Area.new(x0.to_u16(), y0.to_u16(), eff_w.to_u16(), body_h.to_u16())
     terminal.clear_rect(mut g, area, palette.text)
 
     let vt_rows = term.rows()
     let vt_cols = term.cols()
     let draw_rows = if body_h < vt_rows { body_h } else { vt_rows }
-    let draw_cols = if cols < vt_cols { cols } else { vt_cols }
+    let draw_cols = if eff_w < vt_cols { eff_w } else { vt_cols }
 
     let r: u64 = 0
     while r < draw_rows {
         let screen_y = y0 + r
         let c: u64 = 0
         while c < draw_cols {
+            let screen_x = x0 + c
             let cell = term.cell(r, c)
             if cell.width() == .WideTail {
                 c += 1
@@ -1158,25 +1179,25 @@ priv fn render_vt_pane(
             match cell.content() {
                 .Scalar(cp) => {
                     let s = bvim.core.scalar_to_str(cp)
-                    let _ = terminal.put_str_clipped(mut g, c, screen_y, draw_cols - c, s, st)
+                    let _ = terminal.put_str_clipped(mut g, screen_x, screen_y, draw_cols - c, s, st)
                 },
                 .Grapheme(_) => {
                     let txt = term.grapheme_at(r, c)
                     if !txt.is_empty() {
-                        let _ = terminal.put_str_clipped(mut g, c, screen_y, draw_cols - c, txt, st)
+                        let _ = terminal.put_str_clipped(mut g, screen_x, screen_y, draw_cols - c, txt, st)
                     }
                 },
                 .BgPalette(idx) => {
                     let bg_st = terminal.style_fg_bg(fg, terminal.Color.Palette { idx })
-                    let _ = terminal.put_str_clipped(mut g, c, screen_y, 1, " ", bg_st)
+                    let _ = terminal.put_str_clipped(mut g, screen_x, screen_y, 1, " ", bg_st)
                 },
                 .BgRgb { r: br, g: bg_c, b: bb } => {
                     let bg_st = terminal.style_fg_bg(fg, terminal.Color.Rgb { r: br, g: bg_c, b: bb })
-                    let _ = terminal.put_str_clipped(mut g, c, screen_y, 1, " ", bg_st)
+                    let _ = terminal.put_str_clipped(mut g, screen_x, screen_y, 1, " ", bg_st)
                 },
                 .Empty => {
                     if bg != palette.text.bg || attr != terminal.ATTR_NONE {
-                        let _ = terminal.put_str_clipped(mut g, c, screen_y, 1, " ", st)
+                        let _ = terminal.put_str_clipped(mut g, screen_x, screen_y, 1, " ", st)
                     }
                 },
             }
@@ -1187,27 +1208,28 @@ priv fn render_vt_pane(
 
     // Terminal pane status bar
     let bar_y = y0 + eff_h - 1
-    let bar_area = ui.tokens.Area.new(0, bar_y.to_u16(), cols.to_u16(), 1)
+    let bar_area = ui.tokens.Area.new(x0.to_u16(), bar_y.to_u16(), eff_w.to_u16(), 1)
     let bar_style = if focused { palette.status_bg } else { palette.gutter }
     terminal.clear_rect(mut g, bar_area, bar_style)
 
-    let x: u64 = 0
+    let x: u64 = x0
     if focused {
         let pill = if insert_mode { " TERMINAL " } else { " T-NORMAL " }
         let pstyle = if insert_mode { palette.status_insert } else { palette.status_visual }
-        x = terminal.put_str_clipped(mut g, 0, bar_y, cols, pill, pstyle)
+        x = terminal.put_str_clipped(mut g, x0, bar_y, eff_w, pill, pstyle)
     }
     let state_tag = if alive { "" } else { " [exited]" }
     let info = " $title$state_tag"
-    let x2 = terminal.put_str_clipped(mut g, x, bar_y, if cols > x { cols - x } else { 0 }, info, bar_style)
+    let rem_w = if x0 + eff_w > x { x0 + eff_w - x } else { 0 }
+    let x2 = terminal.put_str_clipped(mut g, x, bar_y, rem_w, info, bar_style)
     let hint = if insert_mode { " <C-\\><C-n> normal " } else { " i:insert  q:close  <Esc>:editor " }
-    if cols >= x2 + hint.len() {
-        let _ = terminal.put_str_clipped(mut g, cols - hint.len(), bar_y, hint.len(), hint, bar_style)
+    if x0 + eff_w >= x2 + hint.len() {
+        let _ = terminal.put_str_clipped(mut g, x0 + eff_w - hint.len(), bar_y, hint.len(), hint, bar_style)
     }
 
     if focused {
         let vc = term.cursor()
-        let cx = if vc.col < cols { vc.col } else { cols - 1 }
+        let cx = x0 + (if vc.col < eff_w { vc.col } else { eff_w - 1 })
         let cy = y0 + (if vc.row < body_h { vc.row } else { body_h - 1 })
         terminal.set_cursor(mut g, cx, cy, vc.visible)
     }

@@ -79,9 +79,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
         let lsp_revs = Map.new<u64, u64>()
         let plugin_mgr = bvim.plugin.Manager.new()
         let term_pane: Option<bvim.term_pane.Pane> = .None
-        let term_focused: bool = false
-        let term_insert: bool = true
-        let term_ctrl_bslash: bool = false
+        let term_flags = TermFlags {}
         let clip_provider = detect_native_clipboard()
         let in_tmux = std.sys.Env.var("TMUX") is .Some(tv) && !tv.is_empty()
         let keymap_matcher = KeymapMatcher.new()
@@ -139,8 +137,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                 scr.dirty = true
             }
 
-            let term_h = compute_term_height(scr.rows.to_u64(), term_pane is .Some(_))
-            let (next_tp, term_changed) = pump_term_pane(move term_pane, term_h, scr.cols.to_u64())
+            let loop_top_h: u64 = if tabline_visible(ed, cfg_rt.settings.tabline, scr.rows.to_u64()) { 1 } else { 0 }
+            let term_layout = compute_term_layout(scr.cols.to_u64(), scr.rows.to_u64(), loop_top_h, term_pane is .Some(_), term_flags.vertical)
+            let (next_tp, term_changed) = pump_term_pane(move term_pane, term_layout)
             term_pane = move next_tp
             if term_changed {
                 rev += 1
@@ -260,8 +259,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                     .Rename { .. } => terminal.CursorShape.Bar,
                     _ => terminal.CursorShape.Block,
                 }
-            } else if term_focused && term_pane is .Some(_) {
-                if term_insert { terminal.CursorShape.Bar } else { terminal.CursorShape.Block }
+            } else if term_flags.focused && term_pane is .Some(_) {
+                if term_flags.insert { terminal.CursorShape.Bar } else { terminal.CursorShape.Block }
             } else {
                 cursor_shape_for_mode(ed.mode)
             }
@@ -271,22 +270,26 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
             }
 
             let top_h: u64 = if tabline_visible(ed, cfg_rt.settings.tabline, scr.rows.to_u64()) { 1 } else { 0 }
-            let desired_rows: u64 = if scr.rows.to_u64() > top_h + term_h + 2 {
-                scr.rows.to_u64() - top_h - term_h - 2
+            let render_tl = compute_term_layout(scr.cols.to_u64(), scr.rows.to_u64(), top_h, term_pane is .Some(_), term_flags.vertical)
+            let desired_rows: u64 = if scr.rows.to_u64() > top_h + render_tl.bottom_reserved + 2 {
+                scr.rows.to_u64() - top_h - render_tl.bottom_reserved - 2
             } else {
                 1
             }
-            if ed.viewport_rows != desired_rows || ed.viewport_cols != scr.cols.to_u64() {
-                ed.set_viewport(desired_rows, scr.cols.to_u64())
+            let desired_cols: u64 = if render_tl.right_reserved > 0 && scr.cols.to_u64() > render_tl.right_reserved + 20 {
+                scr.cols.to_u64() - render_tl.right_reserved
+            } else {
+                scr.cols.to_u64()
+            }
+            if ed.viewport_rows != desired_rows || ed.viewport_cols != desired_cols {
+                ed.set_viewport(desired_rows, desired_cols)
                 scr.dirty = true
             }
 
             if scr.dirty || rev != last_rendered_rev {
-                render_editor_full(mut scr.grid, ed, gutters, lsp_ui, term_h, cfg_rt.settings.tabline, palette)
-                if term_pane is .Some(tp) && term_h >= 2 {
-                    let total_above = if scr.rows.to_u64() > 1 { scr.rows.to_u64() - 1 } else { 1 }
-                    let ty0 = if total_above > term_h { total_above - term_h } else { 0 }
-                    render_vt_pane(mut scr.grid, tp.vt, tp.title, tp.alive, term_focused, term_insert, ty0, term_h, palette)
+                render_editor_full(mut scr.grid, ed, gutters, lsp_ui, render_tl.bottom_reserved, cfg_rt.settings.tabline, palette, render_tl.right_reserved)
+                if term_pane is .Some(tp) && render_tl.h >= 2 && render_tl.w > 0 {
+                    render_vt_pane(mut scr.grid, tp.vt, tp.title, tp.alive, term_flags.focused, term_flags.insert, render_tl.x0, render_tl.y0, render_tl.w, render_tl.h, palette)
                 }
                 if picker is .Some(pst) {
                     render_picker_overlay(mut scr.grid, pst, palette)
@@ -400,13 +403,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                 }
                             } else if explorer is .Some(_) {
                                 explorer = handle_explorer_key(mut ed, move explorer, ke)
-                            } else if term_focused && term_pane is .Some(_) {
+                            } else if term_flags.focused && term_pane is .Some(_) {
                                 term_pane = handle_term_pane_key(
                                     move term_pane,
                                     ke,
-                                    mut term_focused,
-                                    mut term_insert,
-                                    mut term_ctrl_bslash,
+                                    mut term_flags,
                                 )
                             } else if lsp_ui.code_actions is .Some(_) {
                                 lsp_ui.code_actions = handle_code_action_key(mut ed, move lsp_ui.code_actions, ke, cwd)
@@ -482,8 +483,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                             lsp_ui.cmdline_complete.close()
                             lsp_ui.signature = .None
                             complete_debounce_due = 0
-                            if term_focused && term_pane is .Some(_) && picker is .None && explorer is .None {
-                                if term_insert {
+                            if term_flags.focused && term_pane is .Some(_) && picker is .None && explorer is .None {
+                                if term_flags.insert {
                                     term_pane = send_term_paste(move term_pane, raw_bytes)
                                     rev += 1
                                     scr.dirty = true
@@ -522,45 +523,57 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                     },
                     .Mouse { kind, button, col, row, .. } => {
                         keymap_matcher.reset()
-                        if kind == terminal.MOUSE_PRESS && button == 0 && row == 0
-                            && picker is .None && explorer is .None
-                            && tabline_visible(ed, cfg_rt.settings.tabline, scr.rows.to_u64()) {
-                            let layout = compute_tabline(ed, cfg_rt.settings.tabline, scr.cols.to_u64())
-                            match layout.hit_test(col.to_u64()) {
-                                .Buffer { idx } => {
-                                    term_focused = false
-                                    ed.switch_buffer_idx(idx)
+                        if kind == terminal.MOUSE_PRESS && button == 0 && picker is .None && explorer is .None {
+                            let m_top: u64 = if tabline_visible(ed, cfg_rt.settings.tabline, scr.rows.to_u64()) { 1 } else { 0 }
+                            if row == 0 && m_top == 1 {
+                                let layout = compute_tabline(ed, cfg_rt.settings.tabline, scr.cols.to_u64())
+                                match layout.hit_test(col.to_u64()) {
+                                    .Buffer { idx } => {
+                                        term_flags.focused = false
+                                        ed.switch_buffer_idx(idx)
+                                        rev += 1
+                                        scr.dirty = true
+                                    },
+                                    .ScrollLeft => {
+                                        let n = ed.buffers.len()
+                                        if n > 1 {
+                                            term_flags.focused = false
+                                            let prev = if ed.active_buf == 0 { n - 1 } else { ed.active_buf - 1 }
+                                            ed.switch_buffer_idx(prev)
+                                            rev += 1
+                                            scr.dirty = true
+                                        }
+                                    },
+                                    .ScrollRight => {
+                                        let n = ed.buffers.len()
+                                        if n > 1 {
+                                            term_flags.focused = false
+                                            ed.switch_buffer_idx((ed.active_buf + 1) % n)
+                                            rev += 1
+                                            scr.dirty = true
+                                        }
+                                    },
+                                    .None => {},
+                                }
+                            } else if term_pane is .Some(_) {
+                                let tl = compute_term_layout(scr.cols.to_u64(), scr.rows.to_u64(), m_top, true, term_flags.vertical)
+                                let mc = col.to_u64()
+                                let mr = row.to_u64()
+                                let in_term = mc >= tl.x0 && mc < tl.x0 + tl.w && mr >= tl.y0 && mr < tl.y0 + tl.h
+                                if in_term != term_flags.focused {
+                                    term_flags.focused = in_term
                                     rev += 1
                                     scr.dirty = true
-                                },
-                                .ScrollLeft => {
-                                    let n = ed.buffers.len()
-                                    if n > 1 {
-                                        term_focused = false
-                                        let prev = if ed.active_buf == 0 { n - 1 } else { ed.active_buf - 1 }
-                                        ed.switch_buffer_idx(prev)
-                                        rev += 1
-                                        scr.dirty = true
-                                    }
-                                },
-                                .ScrollRight => {
-                                    let n = ed.buffers.len()
-                                    if n > 1 {
-                                        term_focused = false
-                                        ed.switch_buffer_idx((ed.active_buf + 1) % n)
-                                        rev += 1
-                                        scr.dirty = true
-                                    }
-                                },
-                                .None => {},
+                                }
                             }
                         }
                     },
                     .Resize { cols: new_c, rows: new_r, .. } => {
-                        let th = compute_term_height(new_r.to_u64(), term_pane is .Some(_))
                         let top_h: u64 = if tabline_visible(ed, cfg_rt.settings.tabline, new_r.to_u64()) { 1 } else { 0 }
-                        let tr: u64 = if new_r.to_u64() > top_h + th + 2 { new_r.to_u64() - top_h - th - 2 } else { 1 }
-                        ed.set_viewport(tr, new_c.to_u64())
+                        let tl = compute_term_layout(new_c.to_u64(), new_r.to_u64(), top_h, term_pane is .Some(_), term_flags.vertical)
+                        let tr: u64 = if new_r.to_u64() > top_h + tl.bottom_reserved + 2 { new_r.to_u64() - top_h - tl.bottom_reserved - 2 } else { 1 }
+                        let tc: u64 = if tl.right_reserved > 0 && new_c.to_u64() > tl.right_reserved + 20 { new_c.to_u64() - tl.right_reserved } else { new_c.to_u64() }
+                        ed.set_viewport(tr, tc)
                         rev += 1
                         scr.dirty = true
                     },
@@ -701,25 +714,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                             .OpenExplorer { from_file } => {
                                 explorer = .Some(open_explorer_for_editor(ed, cwd, from_file))
                             },
-                            .OpenTerminal { cmd } => {
-                                match move term_pane {
-                                    .Some(old_tp) => old_tp.close(),
-                                    .None => {},
-                                }
-                                let th = compute_term_height(scr.rows.to_u64(), true)
-                                let body_r: u16 = if th > 1 { (th - 1).to_u16() } else { 4 }
-                                let spawned_tp = try bvim.term_pane.Pane.spawn_shell(cmd, cwd, body_r, scr.cols)
-                                match move spawned_tp {
-                                    .Ok(tp) => {
-                                        term_pane = .Some(move tp)
-                                        term_focused = true
-                                        term_insert = true
-                                        term_ctrl_bslash = false
-                                    },
-                                    .Err(_) => {
-                                        term_pane = .None
-                                        ed.set_message("Failed to open :terminal", true)
-                                    },
+                            .OpenTerminal { cmd, vertical } => {
+                                let cur_top: u64 = if tabline_visible(ed, cfg_rt.settings.tabline, scr.rows.to_u64()) { 1 } else { 0 }
+                                term_pane = open_term_pane(
+                                    move term_pane,
+                                    mut term_flags,
+                                    cmd,
+                                    vertical,
+                                    cwd,
+                                    scr.cols.to_u64(),
+                                    scr.rows.to_u64(),
+                                    cur_top,
+                                    mut ed,
+                                )
+                            },
+                            .FocusTerminal => {
+                                if term_pane is .Some(_) {
+                                    term_flags.focused = true
+                                    term_flags.insert = true
+                                    term_flags.ctrl_bslash = false
+                                } else {
+                                    ed.set_message("No open terminal split", false)
                                 }
                             },
                             .Write { path, quit_after } => {
@@ -924,24 +939,97 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     }
 }
 
-priv fn compute_term_height(total_rows: u64, has_term: bool) -> u64 {
-    if !has_term || total_rows < 8 {
-        return 0
+@derive(Copy)
+priv struct TermFlags {
+    focused: bool = false,
+    insert: bool = true,
+    ctrl_bslash: bool = false,
+    vertical: bool = false,
+}
+
+@derive(Copy)
+priv struct TermLayout {
+    x0: u64,
+    y0: u64,
+    w: u64,
+    h: u64,
+    bottom_reserved: u64,
+    right_reserved: u64,
+}
+
+priv fn compute_term_layout(cols: u64, rows: u64, top_h: u64, has_term: bool, vertical: bool) -> TermLayout {
+    if !has_term || rows < 8 || cols < 16 {
+        return TermLayout { x0: 0, y0: 0, w: 0, h: 0, bottom_reserved: 0, right_reserved: 0 }
     }
-    let h = total_rows / 3
-    if h < 5 { 5 } else if h > 16 { 16 } else { h }
+    if vertical && cols >= 48 {
+        let term_w = std.num.clamp((cols * 45) / 100, 24, cols - 24)
+        let total_above: u64 = if rows > top_h + 1 { rows - top_h - 1 } else { 2 }
+        return TermLayout {
+            x0: cols - term_w,
+            y0: top_h,
+            w: term_w,
+            h: total_above,
+            bottom_reserved: 0,
+            right_reserved: term_w + 1,
+        }
+    }
+    let term_h = std.num.clamp(rows / 3, 5, 16)
+    let total_above: u64 = if rows > 1 { rows - 1 } else { 1 }
+    let y0: u64 = if total_above > term_h { total_above - term_h } else { 0 }
+    TermLayout {
+        x0: 0,
+        y0,
+        w: cols,
+        h: term_h,
+        bottom_reserved: term_h,
+        right_reserved: 0,
+    }
+}
+
+priv fn open_term_pane(
+    move old_pane: Option<bvim.term_pane.Pane>,
+    mut flags: TermFlags,
+    cmd: Option<str>,
+    vertical: bool,
+    cwd: str,
+    cols: u64,
+    rows: u64,
+    top_h: u64,
+    mut ed: bvim.core.Editor,
+) -> Option<bvim.term_pane.Pane> needs { std.sys.Env, pty.PtySys, std.os.Libc } {
+    match move old_pane {
+        .Some(old_tp) => old_tp.close(),
+        .None => {},
+    }
+    let tl = compute_term_layout(cols, rows, top_h, true, vertical)
+    let body_r: u16 = if tl.h > 1 { (tl.h - 1).to_u16() } else { 4 }
+    let body_c: u16 = if tl.w > 0 { tl.w.to_u16() } else { 80 }
+    let spawned_tp = try bvim.term_pane.Pane.spawn_shell(cmd, cwd, body_r, body_c)
+    match move spawned_tp {
+        .Ok(tp) => {
+            flags.vertical = vertical
+            flags.focused = true
+            flags.insert = true
+            flags.ctrl_bslash = false
+            .Some(move tp)
+        },
+        .Err(_) => {
+            flags.focused = false
+            ed.set_message("Failed to open :terminal", true)
+            .None
+        },
+    }
 }
 
 priv fn pump_term_pane(
     move tp_opt: Option<bvim.term_pane.Pane>,
-    term_h: u64,
-    cols: u64,
+    tl: TermLayout,
 ) -> (Option<bvim.term_pane.Pane>, bool) needs { pty.PtySys, std.os.Libc } {
     let .Some(tp) = tp_opt else {
         return (.None, false)
     }
-    let body_r: u16 = if term_h > 1 { (term_h - 1).to_u16() } else { 4 }
-    let body_c: u16 = if cols > 0 { cols.to_u16() } else { 80 }
+    let body_r: u16 = if tl.h > 1 { (tl.h - 1).to_u16() } else { 4 }
+    let body_c: u16 = if tl.w > 0 { tl.w.to_u16() } else { 80 }
     tp.resize(body_r, body_c)
     let got = tp.poll_output(0)
     (.Some(move tp), got)
@@ -961,12 +1049,10 @@ priv fn send_term_paste(
 priv fn handle_term_pane_key(
     move tp_opt: Option<bvim.term_pane.Pane>,
     key: bvim.core.KeyEvent,
-    mut focused: bool,
-    mut insert_mode: bool,
-    mut ctrl_bslash: bool,
+    mut flags: TermFlags,
 ) -> Option<bvim.term_pane.Pane> needs { pty.PtySys, std.os.Libc } {
     let .Some(tp) = tp_opt else {
-        focused = false
+        flags.focused = false
         return .None
     }
 
@@ -974,30 +1060,30 @@ priv fn handle_term_pane_key(
         // Closed child shell: q or Enter dismisses the pane cleanly.
         if key.code == .Enter || key.code == .Escape || (key.code == (.Char { ch: 113 }) && !key.ctrl) {
             tp.close()
-            focused = false
+            flags.focused = false
             return .None
         }
         return .Some(move tp)
     }
 
-    if insert_mode {
-        if ctrl_bslash {
-            ctrl_bslash = false
+    if flags.insert {
+        if flags.ctrl_bslash {
+            flags.ctrl_bslash = false
             if key.ctrl && key.code == (.Char { ch: 110 }) {
                 // <C-\><C-n>: enter Terminal-Normal mode
-                insert_mode = false
+                flags.insert = false
                 return .Some(move tp)
             }
             let _ = tp.send_bytes([28u8])
         }
         if key.ctrl && key.code == (.Char { ch: 92 }) {
             // <C-\> prefix
-            ctrl_bslash = true
+            flags.ctrl_bslash = true
             return .Some(move tp)
         }
         if key.ctrl && key.code == (.Char { ch: 113 }) {
             // <C-q> quick escape to Terminal-Normal
-            insert_mode = false
+            flags.insert = false
             return .Some(move tp)
         }
         let _ = tp.send_key(key)
@@ -1005,25 +1091,30 @@ priv fn handle_term_pane_key(
     }
 
     // Terminal-Normal mode
-    if key.code == .Escape {
-        focused = false
+    if key.code == .Escape || (key.ctrl && key.code == (.Char { ch: 119 })) {
+        flags.focused = false
         return .Some(move tp)
     }
     if key.code is .Char { ch } && !key.ctrl && !key.alt {
+        if ch == 104 && flags.vertical {
+            // h in vertical terminal-normal returns focus to left editor split
+            flags.focused = false
+            return .Some(move tp)
+        }
         if ch == 105 || ch == 97 {
             // i / a: re-enter Terminal-Insert
-            insert_mode = true
+            flags.insert = true
             return .Some(move tp)
         }
         if ch == 113 {
             // q: close terminal pane
             tp.close()
-            focused = false
+            flags.focused = false
             return .None
         }
     }
     if key.code == .Enter {
-        insert_mode = true
+        flags.insert = true
     }
     .Some(move tp)
 }
