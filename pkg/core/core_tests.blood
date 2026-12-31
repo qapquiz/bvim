@@ -661,3 +661,30 @@ test "visual clipboard yank Space+ay and Space+y across charwise linewise and bl
     let _ = ed_blk.feed_keys("gg$$p")
     assert ed_blk.text() == "abcdab\nefghef\nijkl"
 }
+
+test "Editor.scroll_lines and Ctrl-e/Ctrl-y scroll active and inactive splits while keeping cursor visible" {
+    let ed = Editor.from_str("L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\n", .Some("lines.txt"))
+    ed.set_viewport(4, 40)
+
+    // Scrolling down clamps cursor respecting scrolloff so sync_viewport never snaps back
+    assert ed.scroll_lines(0, 3, 4)
+    assert ed.top_line == 3
+    assert ed.cursor_position().line == 4
+
+    // <C-e> / <C-y> respect counts
+    let _ = ed.feed_keys("2<C-e>")
+    assert ed.top_line == 5
+    assert ed.cursor_position().line == 6
+    let _ = ed.feed_keys("3<C-y>")
+    assert ed.top_line == 2
+    assert ed.cursor_position().line == 4
+
+    // Scrolling an inactive split updates its own top_line without moving active window
+    let _ = ed.feed_keys(":vsplit<CR>")
+    assert ed.windows.len() == 2
+    let inactive_idx: u64 = if ed.active_win == 0 { 1 } else { 0 }
+    let orig_active_top = ed.top_line
+    assert ed.scroll_lines(inactive_idx, 4, 4)
+    assert ed.windows[inactive_idx].top_line == orig_active_top + 4
+    assert ed.top_line == orig_active_top
+}

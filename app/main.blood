@@ -559,8 +559,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                     },
                                     .None => {},
                                 }
-                            } else if term_pane is .Some(_) {
-                                let tl = compute_term_layout(scr.cols.to_u64(), scr.rows.to_u64(), m_top, true, term_flags.vertical)
+                            } else {
+                                let tl = compute_term_layout(scr.cols.to_u64(), scr.rows.to_u64(), m_top, term_pane is .Some(_), term_flags.vertical)
                                 let mc = col.to_u64()
                                 let mr = row.to_u64()
                                 let in_term = mc >= tl.x0 && mc < tl.x0 + tl.w && mr >= tl.y0 && mr < tl.y0 + tl.h
@@ -579,6 +579,24 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                             .Some(move tp)
                                         },
                                         .None => .None,
+                                    }
+                                } else if !in_term && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) {
+                                    let delta: i64 = if kind == terminal.MOUSE_SCROLL_DOWN { 3 } else { -3 }
+                                    let local_y = mr.saturating_sub(m_top)
+                                    let target_win = ed.active_win
+                                    let target_rows = ed.viewport_rows
+                                    for rect in ed.window_rects(ed.viewport_cols, ed.viewport_rows + 1) {
+                                        if mc >= rect.x && mc < rect.x + rect.w && local_y >= rect.y && local_y < rect.y + rect.h {
+                                            if ed.find_window_by_id(rect.win_id) is .Some(widx) {
+                                                target_win = widx
+                                                target_rows = if rect.h > 1 { rect.h - 1 } else { 1 }
+                                            }
+                                            break
+                                        }
+                                    }
+                                    if ed.scroll_lines(target_win, delta, target_rows) {
+                                        rev += 1
+                                        scr.dirty = true
                                     }
                                 }
                             }
