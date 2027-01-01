@@ -1231,3 +1231,37 @@ test "format_lsp_info renders active and inactive LSP server states" {
     assert inactive_none.contains("none configured for 'markdown'")
     assert builtin_ex_commands().contains("LspInfo")
 }
+
+test "parse_cli_args and self-update helpers handle flags, targets, tags, checksums, and install dirs" {
+    let normal = parse_cli_args(["update", "src/main.blood"])
+    assert !normal.update
+    assert normal.files == ["update", "src/main.blood"]
+
+    let upd = parse_cli_args(["--update", "--check", "--version=v0.0.21", "--dir", "/opt/bin", "--no-plugins", "--repo", "org/bvim"])
+    assert upd.update
+    assert upd.update_check
+    assert upd.update_version == .Some("v0.0.21")
+    assert upd.update_dir == .Some("/opt/bin")
+    assert upd.no_plugins
+    assert upd.update_repo == .Some("org/bvim")
+
+    assert detect_release_target("Linux x86_64\n") == .Some("linux-x86_64")
+    assert detect_release_target("Linux aarch64") == .Some("linux-arm64")
+    assert detect_release_target("Darwin arm64") == .Some("macos-arm64")
+    assert detect_release_target("Darwin x86_64") is .None
+
+    assert parse_release_tag_from_url("https://github.com/qapquiz/bvim/releases/tag/v0.0.21\n") == .Some("v0.0.21")
+    assert parse_release_tag_from_url("https://github.com/qapquiz/bvim/releases/tag/v0.0.21?foo=1#top") == .Some("v0.0.21")
+    assert parse_release_tag_from_url("https://github.com/qapquiz/bvim/releases") is .None
+
+    let sums = "aaaa1111  bvim-linux-arm64.tar.gz\nbbbb2222 *bvim-linux-x86_64.tar.gz\n"
+    assert lookup_sha256(sums, "bvim-linux-arm64.tar.gz") == .Some("aaaa1111")
+    assert lookup_sha256(sums, "bvim-linux-x86_64.tar.gz") == .Some("bbbb2222")
+    assert lookup_sha256(sums, "bvim-macos-arm64.tar.gz") is .None
+
+    assert resolve_install_dir(.Some("/custom"), .Some("/env"), .Some("/usr/local/bin/bvim"), .Some("/home/u")) == .Some("/custom")
+    assert resolve_install_dir(.None, .Some("/env"), .Some("/usr/local/bin/bvim"), .Some("/home/u")) == .Some("/env")
+    assert resolve_install_dir(.None, .None, .Some("/usr/local/bin/bvim"), .Some("/home/u")) == .Some("/usr/local/bin")
+    assert resolve_install_dir(.None, .None, .None, .Some("/home/u")) == .Some("/home/u/.local/bin")
+    assert resolve_install_dir(.None, .None, .None, .None) is .None
+}

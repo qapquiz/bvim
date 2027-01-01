@@ -28,11 +28,14 @@ pub fn sync_status_msg_timeout(
     false
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cli = parse_cli_args(std.os.args())
+    if cli.update {
+        return run_self_update(cli)
+    }
     provide { terminal.HostSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, walk.DarwinBulkSys } {
         let cwd = std.sys.Env.var("PWD") ?? "."
         let home = std.sys.Env.var("HOME")
-        let cli = parse_cli_args(std.os.args())
         let cfg_path: Option<str> = if cli.clean {
             .None
         } else {

@@ -1,0 +1,220 @@
+namespace bvim
+
+priv const DEFAULT_RELEASE_REPO: str = "qapquiz/bvim"
+
+priv struct UpdateError {
+    msg: str,
+}
+
+/// Map `uname -sm` output to a prebuilt GitHub release archive target.
+pub fn detect_release_target(uname_sm: str) -> Option<str> {
+    match uname_sm.trim() {
+        "Linux x86_64" | "Linux amd64" => .Some("linux-x86_64"),
+        "Linux aarch64" | "Linux arm64" => .Some("linux-arm64"),
+        "Darwin arm64" | "Darwin aarch64" => .Some("macos-arm64"),
+        _ => .None,
+    }
+}
+
+/// Extract a release tag from a resolved GitHub `/releases/tag/<tag>` URL.
+pub fn parse_release_tag_from_url(url: str) -> Option<str> {
+    let marker = "/releases/tag/"
+    let idx = (try url.find(marker)).ok() ?? return .None
+    let rest_v: view str = url[(idx + marker.len())..url.len()]
+    let tag = rest_v.to_owned().trim().split("?")[0].split("#")[0].clone()
+    if tag.is_empty() { .None } else { .Some(tag) }
+}
+
+/// Look up the expected SHA-256 hex digest for `filename` in `SHA256SUMS.txt`.
+pub fn lookup_sha256(sums_text: str, filename: str) -> Option<str> {
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim()
+        let .Some(sp) = (try line.find(" ")).ok() else { continue }
+        let hash_v: view str = line[0..sp]
+        let rest_v: view str = line[sp..line.len()]
+        let name = rest_v.to_owned().trim()
+        let clean = if name.starts_with("*") {
+            let nv: view str = name[1..name.len()]
+            nv.to_owned()
+        } else {
+            name
+        }
+        if clean == filename && sp > 0 {
+            return .Some(hash_v.to_owned())
+        }
+    }
+    .None
+}
+
+/// Resolve the target install directory (`--dir` > `$BVIM_INSTALL_DIR` > running `bvim` dir > `$HOME/.local/bin`).
+pub fn resolve_install_dir(
+    explicit: Option<str>,
+    env_dir: Option<str>,
+    exe_path: Option<str>,
+    home: Option<str>,
+) -> Option<str> {
+    if explicit is .Some(d) && !d.is_empty() {
+        return .Some(d.clone())
+    }
+    if env_dir is .Some(d) && !d.is_empty() {
+        return .Some(d.clone())
+    }
+    if exe_path is .Some(exe) && !exe.is_empty() {
+        if (try std.path.parent(exe)).ok() is .Some(dir) && !dir.is_empty() {
+            return .Some(dir)
+        }
+    }
+    if home is .Some(h) && !h.is_empty() {
+        return .Some(std.path.join(h, ".local/bin"))
+    }
+    .None
+}
+
+priv fn println_out(s: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$s\n")
+    if (try std.sys.Stdio.write_out(bytes.view_of())).is_err() {
+        std.sys.Stdio.eprintln(s)
+    }
+}
+
+priv fn run_cmd(prog: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { UpdateError } {
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            let detail = output.stderr.trim()
+            let msg = if detail.is_empty() { "$prog exited with an error" } else { "$prog failed: $detail" }
+            fail UpdateError { msg }
+        },
+        std.sys.IoError { .. } => fail UpdateError { msg: "failed to execute '$prog' (is it installed and on PATH?)" },
+    }
+    out.stdout
+}
+
+priv fn compute_sha256(path: str) -> str needs { std.sys.Process } fails { UpdateError } {
+    let out = run_cmd("sha256sum", [path.clone()]) catch {
+        UpdateError { .. } => run_cmd("shasum", ["-a", "256", path.clone()]) catch {
+            UpdateError { .. } => fail UpdateError { msg: "neither 'sha256sum' nor 'shasum' found" },
+        },
+    }
+    let hash = out.trim().split(" ")[0].clone()
+    if hash.is_empty() {
+        fail UpdateError { msg: "could not parse SHA-256 checksum output" }
+    }
+    hash
+}
+
+priv fn install_binary_atomic(
+    src: str,
+    install_dir: str,
+    name: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UpdateError } {
+    let dest = std.path.join(install_dir, name)
+    let stage = std.path.join(install_dir, ".$name.bvim-update.tmp")
+    let _ = std.sys.Fs.copy_file(src, stage) catch {
+        std.sys.IoError { .. } => fail UpdateError { msg: "failed to stage $name in $install_dir" },
+    }
+    errdefer {
+        if (try std.sys.Fs.remove(stage)).is_err() {
+            std.sys.Stdio.eprintln("bvim update: warning: could not remove temp file $stage")
+        }
+    }
+    let _ = run_cmd("chmod", ["0755", stage.clone()])?
+    std.sys.Fs.rename(stage, dest) catch {
+        std.sys.IoError { .. } => fail UpdateError { msg: "failed to replace $dest (check permissions)" },
+    }
+    dest
+}
+
+priv fn do_self_update(cli: CliArgs) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UpdateError } {
+    let repo = cli.update_repo ?? (std.sys.Env.var("BVIM_REPO") ?? DEFAULT_RELEASE_REPO)
+    let requested = cli.update_version ?? (std.sys.Env.var("BVIM_VERSION") ?? "latest")
+    let with_plugins = !cli.no_plugins && (std.sys.Env.var("BVIM_WITH_PLUGINS") != .Some("0"))
+
+    let version = if requested == "latest" {
+        let url_out = run_cmd(
+            "curl",
+            [
+                "-fsSLI", "-o", "/dev/null", "-w", "%{url_effective}",
+                "--proto", "=https", "--tlsv1.2",
+                "https://github.com/$repo/releases/latest",
+            ],
+        )?
+        parse_release_tag_from_url(url_out) ?? fail UpdateError { msg: "could not determine latest release for $repo" }
+    } else {
+        requested
+    }
+
+    if cli.update_check {
+        println_out("Latest bvim release ($repo): $version")
+        return
+    }
+
+    let uname_sm = run_cmd("uname", ["-sm"])?.trim()
+    let target = detect_release_target(uname_sm)
+        ?? fail UpdateError { msg: "unsupported platform '$uname_sm' (supported: linux-x86_64, linux-arm64, macos-arm64)" }
+
+    let self_exe = (try std.sys.Fs.read_link("/proc/self/exe")).ok()
+    let install_dir = resolve_install_dir(
+        cli.update_dir,
+        std.sys.Env.var("BVIM_INSTALL_DIR"),
+        self_exe,
+        std.sys.Env.var("HOME"),
+    ) ?? fail UpdateError { msg: "could not determine install directory (pass --dir <DIR> or set HOME)" }
+
+    let tmp = run_cmd("mktemp", ["-d"])?.trim()
+    defer {
+        if (try run_cmd("rm", ["-rf", tmp.clone()])).is_err() {
+            std.sys.Stdio.eprintln("bvim update: warning: could not clean up $tmp")
+        }
+    }
+
+    let archive = "bvim-$target.tar.gz"
+    let base = "https://github.com/$repo/releases/download/$version"
+    let archive_path = std.path.join(tmp, archive)
+    let sums_path = std.path.join(tmp, "SHA256SUMS.txt")
+
+    println_out("Downloading $archive ($version) from $repo...")
+    let _ = run_cmd("curl", ["-fsSL", "--proto", "=https", "--tlsv1.2", "$base/$archive", "-o", archive_path.clone()])?
+    let _ = run_cmd("curl", ["-fsSL", "--proto", "=https", "--tlsv1.2", "$base/SHA256SUMS.txt", "-o", sums_path.clone()])?
+
+    let sums_text = (try std.sys.Fs.read_text(sums_path)).ok() ?? fail UpdateError { msg: "failed to read SHA256SUMS.txt" }
+    let expected = lookup_sha256(sums_text, archive) ?? fail UpdateError { msg: "checksum entry for $archive not found in SHA256SUMS.txt" }
+    let actual = compute_sha256(archive_path)?
+    if actual != expected {
+        fail UpdateError { msg: "checksum mismatch for $archive (expected $expected, got $actual)" }
+    }
+
+    let _ = run_cmd("tar", ["-xzf", archive_path, "-C", tmp.clone()])?
+    std.sys.Fs.make_dir_all(install_dir) catch {
+        std.sys.IoError { .. } => fail UpdateError { msg: "failed to create install directory: $install_dir" },
+    }
+
+    let src_dir = std.path.join(tmp, "bvim-$target")
+    let dest = install_binary_atomic(std.path.join(src_dir, "bvim"), install_dir, "bvim")?
+    println_out("Updated bvim ($version) -> $dest")
+
+    if with_plugins {
+        let plugins: Vec<str> = ["bvim-wordcount", "bvim-agent"]
+        for plug in plugins {
+            let psrc = std.path.join(src_dir, plug)
+            if (try std.sys.Fs.exists(psrc)).ok() ?? false {
+                let pdest = install_binary_atomic(psrc, install_dir, plug)?
+                println_out("Updated $plug -> $pdest")
+            }
+        }
+    }
+}
+
+/// Run `bvim --update` (downloads, verifies SHA-256, and atomically replaces `bvim` + bundled plugins).
+pub fn run_self_update(cli: CliArgs) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        do_self_update(cli)?
+        0
+    } catch {
+        UpdateError { msg } => {
+            std.sys.Stdio.eprintln("bvim update: $msg")
+            1
+        },
+    }
+}

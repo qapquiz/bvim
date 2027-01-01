@@ -32,7 +32,15 @@ Install the latest release for **Linux (`x86_64`, `arm64`)** or **macOS (`arm64`
 curl -fsSL https://raw.githubusercontent.com/qapquiz/bvim/main/install.sh | sh
 ```
 
-Customize with flags (`--version v0.1.0`, `--dir /usr/local/bin`, `--no-plugins`) or environment variables (`BVIM_VERSION`, `BVIM_INSTALL_DIR`, `BVIM_WITH_PLUGINS=0`). Archives (including `bvim`, `bvim-wordcount`, and `SHA256SUMS.txt`) are published automatically on every push to `main` and every `v*` tag on the [GitHub Releases](https://github.com/qapquiz/bvim/releases) page.
+Update an existing install in place (SHA-256 verified, replaces `bvim` and bundled plugins atomically):
+
+```sh
+bvim --update                # update to the latest GitHub release
+bvim --update --check        # check latest available release tag
+bvim --update --version v0.0.21
+```
+
+Customize with flags (`--version v0.1.0`, `--dir /usr/local/bin`, `--no-plugins`) or environment variables (`BVIM_VERSION`, `BVIM_INSTALL_DIR`, `BVIM_WITH_PLUGINS=0`). Archives (including `bvim`, `bvim-wordcount`, `bvim-agent`, and `SHA256SUMS.txt`) are published automatically on every push to `main` and every `v*` tag on the [GitHub Releases](https://github.com/qapquiz/bvim/releases) page.
 
 ### Prerequisites (Build from Source)
 

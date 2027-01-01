@@ -1,31 +1,83 @@
 namespace bvim
 
-/// Parsed CLI flags (`--config <path>`, `--clean`, and positional files).
+/// Parsed CLI flags (`--config <path>`, `--clean`, `--update`, and positional files).
 pub struct CliArgs {
     pub files: Vec<str>,
     pub config_path: Option<str>,
     pub clean: bool,
+    pub update: bool,
+    pub update_check: bool,
+    pub update_version: Option<str>,
+    pub update_dir: Option<str>,
+    pub update_repo: Option<str>,
+    pub no_plugins: bool,
+}
+
+priv fn take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Option<str> {
+    let a = args[i]
+    if a == flag && i + 1 < args.len() {
+        let v = args[i + 1].clone()
+        i += 2
+        return .Some(v)
+    }
+    let prefix = "$flag="
+    if a.starts_with(prefix) {
+        let rest: view str = a[prefix.len()..a.len()]
+        i += 1
+        return .Some(rest.to_owned())
+    }
+    .None
 }
 
 pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
     let files: Vec<str> = []
     let config_path: Option<str> = .None
     let clean: bool = false
+    let update: bool = false
+    let update_check: bool = false
+    let update_version: Option<str> = .None
+    let update_dir: Option<str> = .None
+    let update_repo: Option<str> = .None
+    let no_plugins: bool = false
     let i: u64 = 0
     while i < args.len() {
         let a = args[i]
         if a == "--clean" {
             clean = true
             i += 1
-        } else if a == "--config" && i + 1 < args.len() {
-            config_path = .Some(args[i + 1].clone())
-            i += 2
+        } else if a == "--update" {
+            update = true
+            i += 1
+        } else if a == "--check" {
+            update_check = true
+            i += 1
+        } else if a == "--no-plugins" {
+            no_plugins = true
+            i += 1
+        } else if take_flag_val(args, mut i, "--config") is .Some(v) {
+            config_path = .Some(v)
+        } else if take_flag_val(args, mut i, "--version") is .Some(v) {
+            update_version = .Some(v)
+        } else if take_flag_val(args, mut i, "--dir") is .Some(d) {
+            update_dir = .Some(d)
+        } else if take_flag_val(args, mut i, "--repo") is .Some(r) {
+            update_repo = .Some(r)
         } else {
             files.push(a.clone())
             i += 1
         }
     }
-    CliArgs { files: move files, config_path, clean }
+    CliArgs {
+        files: move files,
+        config_path,
+        clean,
+        update,
+        update_check,
+        update_version,
+        update_dir,
+        update_repo,
+        no_plugins,
+    }
 }
 
 /// Resolve default `config.toml` path (`$XDG_CONFIG_HOME/bvim/config.toml` or `~/.config/bvim/config.toml`).
