@@ -571,6 +571,8 @@ test "LSP rename code action symbols diagnostics and wa keybindings" {
     assert ed.feed_keys(":WSymbols foo<CR>") == .LspWorkspaceSymbols { query: "foo" }
     assert ed.feed_keys("<Space>fd") == .OpenDiagnosticsPicker
     assert ed.feed_keys(":Diagnostics<CR>") == .OpenDiagnosticsPicker
+    assert ed.feed_keys(":LspInfo<CR>") == .LspInfo
+    assert ed.feed_keys(":lspinfo<CR>") == .LspInfo
     assert ed.feed_keys("<Space>d") == .LspDiagnosticFloat
     assert ed.feed_keys("<C-w>d") == .LspDiagnosticFloat
     assert ed.feed_keys(":wa<CR>") == .WriteAll

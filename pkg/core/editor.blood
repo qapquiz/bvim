@@ -113,6 +113,7 @@ pub enum IoRequest {
     LspWorkspaceSymbols { query: str },
     OpenDiagnosticsPicker,
     LspDiagnosticFloat,
+    LspInfo,
     WriteAll,
     ReloadConfig,
     SetTheme { mode: u8 },
@@ -3317,6 +3318,9 @@ priv fn execute_ex_command(mut ed: Editor, raw: str) -> IoRequest {
     }
     if cmd == "Diagnostics" || cmd == "diagnostics" || cmd == "Diag" || cmd == "diag" {
         return .OpenDiagnosticsPicker
+    }
+    if cmd == "LspInfo" || cmd == "lspinfo" {
+        return .LspInfo
     }
     if cmd == "reload" {
         return .ReloadConfig

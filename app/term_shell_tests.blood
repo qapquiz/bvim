@@ -1179,3 +1179,55 @@ test "plugin OpenTerminal SendTerminal FocusTerminal and ReloadFile respect clea
         assert ed.text().starts_with("local ")
     }
 }
+
+test "format_lsp_info renders active and inactive LSP server states" {
+    let active = format_lsp_info(
+        .Some(ActiveLspInfo {
+            command: "blood lsp",
+            language_id: "blood",
+            root_dir: "/repo",
+            server_info: "blood-lsp 0.0.23",
+            initialized: true,
+            open_docs: [
+                "file:///repo/app/main.blood",
+                "file:///repo/app/lsp_ui.blood",
+                "file:///repo/pkg/lsp/session.blood",
+                "file:///repo/pkg/core/editor.blood",
+            ],
+        }),
+        "blood",
+        .Some("app/main.blood"),
+        .Some(("blood", ["lsp"])),
+        "/repo",
+    )
+    assert active.contains("Server:   blood-lsp 0.0.23 [ready]")
+    assert active.contains("Command:  blood lsp")
+    assert active.contains("Buffer:   app/main.blood (blood, attached)")
+    assert active.contains("Attached: 4 buffers (app/main.blood, app/lsp_ui.blood, pkg/lsp/session.blood, +1)")
+
+    let starting = format_lsp_info(
+        .Some(ActiveLspInfo {
+            command: "rust-analyzer",
+            language_id: "rust",
+            root_dir: "/repo",
+            server_info: "",
+            initialized: false,
+            open_docs: [],
+        }),
+        "python",
+        .Some("script.py"),
+        .None,
+        "/repo",
+    )
+    assert starting.contains("Server:   rust-analyzer [starting]")
+    assert starting.contains("Buffer:   script.py (python, not attached)")
+    assert starting.contains("Attached: 0 buffers")
+
+    let inactive_cfg = format_lsp_info(.None, "python", .Some("script.py"), .Some(("ty", ["server"])), "/repo")
+    assert inactive_cfg.contains("No active LSP server")
+    assert inactive_cfg.contains("Server:   ty server (not running)")
+
+    let inactive_none = format_lsp_info(.None, "markdown", .Some("README.md"), .None, "/repo")
+    assert inactive_none.contains("none configured for 'markdown'")
+    assert builtin_ex_commands().contains("LspInfo")
+}

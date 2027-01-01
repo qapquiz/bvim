@@ -709,6 +709,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
                                     ed.set_message("No diagnostics on current line", false)
                                 }
                             },
+                            .LspInfo => {
+                                let buf_path = ed.buffers[ed.active_buf].path
+                                let buf_lang = bvim.highlight.language_for_path(buf_path)
+                                let active: Option<ActiveLspInfo> = .None
+                                lsp_client = match move lsp_client {
+                                    .Some(c) => {
+                                        active = .Some(ActiveLspInfo {
+                                            command: c.command.clone(),
+                                            language_id: c.language_id.clone(),
+                                            root_dir: c.root_dir.clone(),
+                                            server_info: c.session.server_info.clone(),
+                                            initialized: c.session.initialized,
+                                            open_docs: c.session.open_doc_uris(),
+                                        })
+                                        .Some(move c)
+                                    },
+                                    .None => .None,
+                                }
+                                let text = format_lsp_info(active, buf_lang, buf_path, resolve_lsp_server(cfg_rt.settings, buf_lang), cwd)
+                                lsp_ui.hover = .Some(HoverPopup { title: "LspInfo", text })
+                            },
                             .WriteAll => {
                                 let saved_cnt = write_all_dirty_buffers(mut ed, mut lsp_client, mut plugin_mgr, cwd)
                                 if saved_cnt == 0 {

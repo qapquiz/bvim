@@ -146,6 +146,7 @@ pub fn builtin_ex_commands() -> Vec<str> {
         "Symbols",
         "WSymbols",
         "Diagnostics",
+        "LspInfo",
         "Ex",
         "Explorer",
         "term",
@@ -662,4 +663,83 @@ pub fn build_workspace_symbol_items(
         })
     }
     out
+}
+
+/// Snapshot of the currently active LSP server for `:LspInfo`.
+pub struct ActiveLspInfo {
+    pub command: str,
+    pub language_id: str,
+    pub root_dir: str,
+    pub server_info: str,
+    pub initialized: bool,
+    pub open_docs: Vec<str>,
+}
+
+/// Format human-readable text for the `:LspInfo` floating popup.
+pub fn format_lsp_info(
+    active: Option<ActiveLspInfo>,
+    buf_lang: str,
+    buf_path: Option<str>,
+    configured: Option<(str, Vec<str>)>,
+    cwd: str,
+) -> str {
+    let lang_label = if buf_lang.is_empty() { "plain text" } else { buf_lang }
+    let buf_display = match buf_path {
+        .Some(p) => {
+            let rel = std.path.relative(cwd, resolve_abs_path(cwd, p))
+            if rel.is_empty() { p } else { rel }
+        },
+        .None => "[No Name]",
+    }
+
+    match active {
+        .Some(info) => {
+            let state = if info.initialized { "ready" } else { "starting" }
+            let title = if info.server_info.is_empty() { info.command } else { info.server_info }
+            let attached = if buf_path is .Some(p) {
+                info.open_docs.contains(bvim.lsp.path_to_uri(resolve_abs_path(cwd, p)))
+            } else {
+                false
+            }
+            let attach_note = if attached { "attached" } else { "not attached" }
+            let n_docs = info.open_docs.len()
+            let doc_word = if n_docs == 1 { "buffer" } else { "buffers" }
+            let out = "Server:   $title [$state]\nCommand:  ${info.command}\nLanguage: ${info.language_id}\nRoot:     ${info.root_dir}\nBuffer:   $buf_display ($lang_label, $attach_note)\nAttached: $n_docs $doc_word"
+            if n_docs > 0 {
+                let names: Vec<str> = []
+                let shown = if n_docs > 3 { 3 } else { n_docs }
+                for i in 0..shown {
+                    let uri = info.open_docs[i]
+                    let label = if bvim.lsp.uri_to_path(uri) is .Some(p) {
+                        let rel = std.path.relative(info.root_dir, p)
+                        if rel.is_empty() { p } else { rel }
+                    } else {
+                        uri.clone()
+                    }
+                    names.push(label)
+                }
+                if n_docs > shown {
+                    names.push("+${n_docs - shown}")
+                }
+                out.push(" (${std.text.join(names, ", ")})")
+            }
+            out
+        },
+        .None => {
+            let server_line = match configured {
+                .Some((prog, args)) => {
+                    let cmd = if args.is_empty() { prog } else { "$prog ${std.text.join(args, " ")}" }
+                    "$cmd (not running)"
+                },
+                .None => {
+                    if buf_lang.is_empty() {
+                        "none (configure [lsp.<lang>] in config.toml)"
+                    } else {
+                        "none configured for '$buf_lang'"
+                    }
+                },
+            }
+            "No active LSP server\nBuffer:   $buf_display ($lang_label)\nServer:   $server_line"
+        },
+    }
 }
