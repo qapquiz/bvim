@@ -6,7 +6,7 @@ Package {
     caps: [.Env, .Fs]
     test_caps: [.Env, .Fs]
     deps: [
-        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
         Dep {
             name: "diff"
             source: .Blood
