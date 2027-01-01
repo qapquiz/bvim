@@ -19,6 +19,7 @@ priv enum PendingKind {
 /// Tracks request IDs, open document versions, initialization state, and cached diagnostics.
 pub struct Session {
     pub initialized: bool,
+    pub server_info: str,
     pub diagnostics: Map<str, Vec<Diagnostic>>,
     priv next_id: i64,
     priv pending: Map<i64, PendingKind>,
@@ -28,6 +29,7 @@ pub struct Session {
 pub fn Session.new() -> Session {
     Session {
         initialized: false,
+        server_info: "",
         diagnostics: Map.new<str, Vec<Diagnostic>>(),
         next_id: 1,
         pending: Map.new<i64, PendingKind>(),
@@ -37,6 +39,14 @@ pub fn Session.new() -> Session {
 
 pub fn Session.is_doc_open(s: Session, uri: str) -> bool {
     s.doc_versions.contains(uri)
+}
+
+pub fn Session.open_doc_uris(s: Session) -> Vec<str> {
+    let out: Vec<str> = []
+    for uri in s.doc_versions.keys_view() {
+        out.push(uri.clone())
+    }
+    out
 }
 
 pub fn Session.diagnostics_for(s: Session, uri: str) -> Vec<Diagnostic> {
@@ -278,6 +288,7 @@ pub fn Session.handle_message(mut s: Session, json_text: str) -> Vec<Event> {
                     match kind {
                         .Initialize => {
                             s.initialized = true
+                            s.server_info = parse_initialize_server_info(raw)
                             events.push(.Initialized)
                         },
                         .Hover => {

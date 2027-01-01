@@ -278,3 +278,17 @@ test "rich completion items and signature help parsing" {
     assert lsp_language_id("ts") == "typescript"
     assert lsp_language_id("blood") == "blood"
 }
+
+test "session records initialize serverInfo and open document URIs" {
+    let s = Session.new()
+    let _ = s.build_initialize("file:///repo")
+    let _ = s.handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{},\"serverInfo\":{\"name\":\"blood-lsp\",\"version\":\"0.0.23\"}}}")
+    assert s.server_info == "blood-lsp 0.0.23"
+
+    let _ = s.build_did_open("file:///repo/a.blood", "blood", "fn a() {}")
+    let _ = s.build_did_open("file:///repo/b.blood", "blood", "fn b() {}")
+    assert s.open_doc_uris().len() == 2
+
+    let _ = s.build_did_close("file:///repo/a.blood")
+    assert s.open_doc_uris() == ["file:///repo/b.blood"]
+}

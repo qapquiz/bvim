@@ -24,6 +24,7 @@ pub fn server_for_language(lang: str) -> Option<(str, Vec<str>)> {
 /// Structurally linear via `child`: call `Client.shutdown(move c)` when done.
 pub struct Client {
     pub session: Session,
+    pub command: str,
     pub root_dir: str,
     pub language_id: str,
     pub alive: bool,
@@ -45,8 +46,10 @@ pub fn Client.spawn(
     let child = std.sys.spawn_stdin(cmd)?
     let session = Session.new()
     let init_json = session.build_initialize(path_to_uri(root_dir))
+    let command = if args.is_empty() { program.clone() } else { "$program ${std.text.join(args, " ")}" }
     let c = Client {
         session: move session,
+        command,
         root_dir: root_dir.clone(),
         language_id: language_id.clone(),
         alive: true,

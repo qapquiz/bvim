@@ -785,3 +785,19 @@ pub fn parse_workspace_symbols_result(raw_json: str) -> Vec<WorkspaceSymbol> {
     }
     out
 }
+
+/// Parse optional `serverInfo.{name, version}` from an LSP `initialize` response.
+pub fn parse_initialize_server_info(raw_json: str) -> str {
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let info_opt: Option<Option<std.json.Cursor>> = try root.opt_field("serverInfo")
+    let .Some(.Some(ic)) = info_opt else {
+        return ""
+    }
+    let name: str = (try ic.str_or("name", "")).ok() ?? ""
+    if name.is_empty() {
+        return ""
+    }
+    let version: str = (try ic.str_or("version", "")).ok() ?? ""
+    if version.is_empty() { name } else { "$name $version" }
+}
